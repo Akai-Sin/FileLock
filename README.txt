@@ -1,0 +1,102 @@
+FILELOCK — HƯỚNG DẪN SỬ DỤNG
+
+Yêu cầu: Windows 10/11, Python 3.10 trở lên có Tkinter; không cần quyền Administrator.
+
+1. Chạy mã nguồn (mở CMD/PowerShell trong thư mục FileLock):
+   python -m pip install -r requirements.txt
+   python FileLock.py
+
+2. Build EXE:
+   python Build_EXE.py
+   Script tạo môi trường build riêng, cài cryptography/PyInstaller và tạo dist\FileLock.exe.
+   Giữ FileLock.ico cùng thư mục với Build_EXE.py và FileLock.py. Icon được tự động
+   nhúng vào EXE và dùng cho cửa sổ ứng dụng.
+   EXE là một tệp độc lập, không cần Python trên máy đích. Cần Internet khi cài thư viện build.
+
+3. Sử dụng:
+   - Chọn thư mục, nhập mật khẩu tối thiểu 8 ký tự (nên dùng 16 ký tự trở lên) và xác nhận.
+   - Chọn KHÓA THƯ MỤC. Sau khi có mật khẩu hợp lệ, quá trình khóa bắt đầu ngay,
+     không hỏi xác nhận Yes/No. FileLock tạo tệp mã hóa cạnh thư mục với đuôi .lock.
+   - Nút DUYỆT mở trực tiếp hộp thoại Windows tại This PC, không có cửa sổ trung gian.
+     Chọn tệp .lock rồi nhấn Chọn tệp .lock (hoặc nhấp đúp). Để chọn thư mục,
+     đánh dấu thư mục hoặc đi vào thư mục đó rồi nhấn nút Chọn thư mục trong
+     cùng hộp thoại. Có thể nhập đường dẫn trực tiếp trên giao diện chính.
+     Khi mở khóa, chọn tệp .lock và nhập mật khẩu.
+   - Lần khóa tiếp theo tại cùng đường dẫn dùng lại mật khẩu đã lưu, không hỏi lại mật khẩu.
+   - Nút ĐỔI MẬT KHẨU khả dụng khi đường dẫn có mật khẩu đã lưu và trạng thái mở/khóa hợp lệ.
+     Nếu đang khóa, ứng dụng yêu cầu mở khóa trước; không mã hóa lại tệp .lock trực tiếp.
+     Sau khi mở khóa, nhấn ĐỔI MẬT KHẨU, nhập mật khẩu hiện tại, mật khẩu mới
+     (tối thiểu 8 ký tự) và xác nhận. Mật khẩu mới được lưu bằng DPAPI và dùng
+     cho lần khóa tiếp theo. Bản sao lưu cũ vẫn dùng mật khẩu cũ.
+   - Để mở Chrome Profile, chọn thư mục Chrome Profile hoặc thư mục profile con có
+     Preferences và thư mục cha có Local State. Có thể để trống đường dẫn chrome.exe.
+   - Đóng Chrome (kể cả tiến trình nền) và mọi ứng dụng đang truy cập thư mục trước khi khóa.
+
+4. Bảo mật và giới hạn:
+   - AES-256-GCM, scrypt (N=131072, r=8, p=1), salt và nonce ngẫu nhiên cho mỗi lần khóa.
+   - Xác thực bản mã hóa và so sánh băm dữ liệu trước khi loại bỏ thư mục gốc.
+   - Windows DPAPI bảo vệ mật khẩu trong %LOCALAPPDATA%\FileLock\settings.json.
+     Người/chương trình chạy dưới cùng tài khoản Windows có thể giải mã mật khẩu đã lưu;
+     đây không phải cơ chế chống người có toàn quyền truy cập tài khoản Windows.
+   - Nếu đổi tài khoản Windows hoặc mất cấu hình, vẫn có thể mở bằng mật khẩu chính xác.
+   - Không có mật khẩu dự phòng hoặc cửa hậu. Luôn giữ mật khẩu và bản sao lưu độc lập.
+   - Không phải mã hóa tại chỗ kiểu BitLocker, không xóa an toàn dữ liệu trên SSD/HDD.
+     Các bản sao, backup, snapshot, pagefile và dữ liệu cũ có thể còn tồn tại.
+   - Tối đa 60 GiB dữ liệu archive (kể cả overhead); không nén. Cần dung lượng trống
+     ít nhất xấp xỉ dung lượng thư mục trong cả quá trình khóa/mở khóa.
+   - Hỗ trợ nội dung file, cây thư mục, thời gian sửa đổi cơ bản; không bảo toàn đầy đủ
+     ACL/owner, thuộc tính NTFS, timestamp tạo file hoặc thông tin hệ thống đặc biệt.
+     Không khóa junction, symlink, hardlink, EFS, offline file hoặc alternate data streams.
+   - Không sử dụng trên thư mục hệ thống, thư mục ứng dụng đang chạy, hoặc thư mục đồng bộ
+     đang thay đổi. Không có snapshot filesystem; mọi ứng dụng ghi dữ liệu cần đóng trước.
+
+5. Nếu bị ngắt điện hoặc lỗi:
+   - Không xóa bất kỳ bản nào nếu đồng thời có thư mục gốc và .lock hoặc .lock-recovery.
+   - .lock-recovery là bản rõ được tạm đổi tên khi dọn dữ liệu sau xác thực. Có thể
+     còn đầy đủ hoặc một phần; giữ cả bản mã hóa và bản phục hồi, kiểm tra trên bản sao.
+   - .lock-restore-* là thư mục tạm khi mở khóa. Có thể chứa dữ liệu rõ nếu bị dừng đột ngột.
+   - Khi cả thư mục và bản mã hóa cùng tồn tại, app báo CẦN KIỂM TRA và không tự ghi đè.
+   - Nếu cần phục hồi, sao lưu tệp .lock vào thư mục khác trước và dùng FileLock mở
+     bản sao ở vị trí không có thư mục trùng tên. So sánh dữ liệu trước khi dọn bản cũ.
+
+Kiểm thử: kiểm tra cú pháp Python, GUI Tk ở kích thước mặc định/tối thiểu trên Linux,
+round-trip dữ liệu, thư mục rỗng, mật khẩu sai, sửa bản mã hóa, lỗi lưu mật khẩu mô phỏng,
+symlink và xung đột bản phục hồi. Chưa chạy DPAPI, Chrome và build EXE trên Windows thực tế.
+
+Kiểm thử cập nhật: popup yêu cầu mở khóa trên Tk/Linux, tệp khóa không bị thay đổi,
+đổi mật khẩu khi thư mục mở (DPAPI mô phỏng), từ chối mật khẩu cũ sai, hủy thao tác,
+khóa lại và khôi phục dữ liệu bằng mật khẩu mới.
+
+6. Tối ưu hiệu năng thích ứng (tự động, không thêm tùy chọn giao diện):
+   - Quét và tính SHA-256 mới cho từng tệp, theo nhóm 32 tệp. Tự điều chỉnh số luồng
+     theo thông lượng của các nhóm thực tế có kích thước trung bình tương đương;
+     tối đa 32 luồng trên SSD (tùy CPU), tối đa 8 nếu chưa nhận diện loại ổ,
+     1 luồng trên HDD nhận diện được. Không chạy đọc bổ sung để benchmark.
+   - Dùng os.scandir, lstat mới và kiểm tra reparse/hardlink/EFS/offline.
+     Khi băm tệp, thử kiểm tra alternate data streams bằng GetFileInformationByHandleEx
+     trên handle đang mở. Nếu API không hỗ trợ hoặc bộ đệm không đủ, dùng lại đầy đủ
+     FindFirstStreamW/FindNextStreamW. Thư mục vẫn được kiểm tra bằng API cũ.
+   - Bộ đệm I/O 4 MiB cho HDD/ổ không rõ loại, 8 MiB cho SSD và 16 MiB cho SSD khi
+     xử lý dữ liệu từ 512 MiB. Đây là lựa chọn theo đặc tính thiết bị/kích thước,
+     không phải benchmark tự động từng kích thước bộ đệm. Bộ đệm TAR đọc 64 KiB.
+   - Pipeline giới hạn: đọc/TAR, mã hóa, ghi tuần tự ở các luồng riêng khi ổ cho phép
+     nhiều luồng; mỗi hàng đợi có 3 bộ đệm tái sử dụng. Prefetch tối đa 2 khối cho
+     tệp lớn. AES dùng update_into và bộ đệm cấp phát sẵn để giảm sao chép (không
+     phải zero-copy hoàn toàn). Không tạo thêm tệp cache bản rõ trên đĩa.
+   - Khôi phục tệp nhỏ song song tối đa 8 luồng, nhóm tối đa 32 tệp hoặc khoảng 8 MiB;
+     tệp lớn được ghi theo luồng. Mọi tệp đều flush và fsync; chờ hết luồng trước khi
+     khôi phục timestamp thư mục hoặc công bố kết quả. Lỗi ghi giữ bản mã hóa.
+   - Scrypt giữ nguyên tham số; chỉ dùng lại khóa dẫn xuất cho cùng salt trong một
+     thao tác khóa/mở khóa. Không lưu khóa dẫn xuất vào cấu hình hoặc cache lâu dài.
+     Python không bảo đảm xóa vật lý toàn bộ bản sao dữ liệu/khóa trong RAM/pagefile.
+   - Giữ nguyên các lượt SHA-256, AES-256-GCM, định dạng .lock và xác thực bản mã hóa
+     trước khi xóa dữ liệu gốc. Xác thực trước khi giải nén, xác thực lại khi đọc và
+     so sánh digest của hai lượt giải mã trước khi công bố thư mục.
+   - 16 nhóm kiểm thử trên Linux đã đạt: tương thích hai chiều với bản ngay trước,
+     khóa/mở khóa tuần tự và song song, mật khẩu sai, tệp sửa, lỗi pipeline/ghi/fsync,
+     lỗi lưu mật khẩu, thay đổi dữ liệu nguồn, đổi tệp giữa hai lần đọc, kiểm tra
+     snapshot/symlink, parser ADS, dọn luồng, tái sử dụng khóa và bộ đệm 16 MiB.
+   - Benchmark Linux (2 lần mỗi bản, trung vị, 1600 tệp 1500 byte + tệp 64 MiB):
+     khóa 1,660 -> 1,144 giây; mở khóa 2,286 -> 1,121 giây. Đây chỉ là một phép đo
+     nhỏ, không cam kết tăng tốc trên Windows. Chưa kiểm tra Windows API theo handle,
+     nhận diện ổ, DPAPI hoặc build EXE thực tế. Luôn thử trên bản sao trước.

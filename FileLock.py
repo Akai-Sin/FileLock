@@ -1,0 +1,1760 @@
+# -*- coding: utf-8 -*-
+"""FileLock — password-protected folders for Windows. Python 3.10+."""
+import base64
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from functools import lru_cache
+import ctypes
+from ctypes import wintypes
+import hashlib
+import io
+import json
+import math
+import zlib
+import os
+from pathlib import Path
+import queue
+import random
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import filedialog, messagebox
+from datetime import datetime
+
+try:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.exceptions import InvalidTag
+except ImportError:
+    Cipher = None
+
+APP = 'FileLock'
+SUFFIX = '.lock'
+RECOVERY = '.lock-recovery'
+MAGIC = b'FILELOCK\x00\x01'
+HEADER_SIZE = len(MAGIC) + 16 + 12
+BLOCK = 4 * 1024 * 1024
+TAR_READ_BUFFER = 64 * 1024  # Avoid quadratic copies in tarfile._Stream for small files.
+PREFETCH_MIN = 16 * 1024 * 1024
+MAX_SCAN_WORKERS = 32
+SCAN_WAVE = 32
+RESTORE_SMALL = 1024 * 1024
+RESTORE_BATCH_BYTES = 8 * 1024 * 1024
+SCAN_BATCH = 32
+MAX_STREAM = 60 * 1024**3  # Conservative bound for one AES-GCM stream.
+COL = {
+    "bg": "#0A101E", "panel": "#111C2D", "raised": "#17263C",
+    "field": "#0D1726", "border": "#25354D", "white": "#F1F6FF",
+    "muted": "#9DAEC4", "soft": "#7288A5", "accent": "#68A7FF",
+    "accent_hover": "#8DBEFF", "green": "#30D6A1", "green_hover": "#5BE6BC",
+    "orange": "#FFC56D", "orange_hover": "#FFDA97", "red": "#FF788A",
+}
+COL['blue'] = COL['accent']
+COL['title'] = '#DDF2FF'
+COL['subtitle'] = '#8FB4DB'
+
+
+def resource_path(name):
+    base = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
+    return base / name
+
+
+def cfg_path():
+    return Path(os.getenv('LOCALAPPDATA') or Path.home() / '.config') / APP / 'settings.json'
+
+
+def load_settings():
+    try:
+        d = json.loads(cfg_path().read_text(encoding='utf-8'))
+        if isinstance(d, dict):
+            return d
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_settings(d):
+    p = cfg_path(); p.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix='settings-', dir=p.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(d, f, ensure_ascii=False, indent=2); f.flush(); os.fsync(f.fileno())
+        os.replace(name, p)
+    finally:
+        if os.path.exists(name): os.unlink(name)
+
+
+class Blob(ctypes.Structure):
+    _fields_ = [('cbData', wintypes.DWORD), ('pbData', ctypes.POINTER(ctypes.c_ubyte))]
+
+
+def dpapi(data, decrypt=False):
+    if os.name != 'nt': raise RuntimeError('DPAPI chỉ có trên Windows.')
+    dll = ctypes.WinDLL('crypt32', use_last_error=True)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    buf = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+    src = Blob(len(data), buf); out = Blob()
+    fn = dll.CryptUnprotectData if decrypt else dll.CryptProtectData
+    fn.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p,
+                   ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob)]
+    fn.restype = wintypes.BOOL
+    if not fn(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try: return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        kernel.LocalFree.argtypes = [ctypes.c_void_p]; kernel.LocalFree.restype = ctypes.c_void_p
+        kernel.LocalFree(out.pbData)
+
+
+def path_key(p): return os.path.normcase(str(p.absolute()))
+
+
+def contained(p, parent):
+    try: p.relative_to(parent); return True
+    except ValueError: return False
+
+
+def reparse(st):
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, 'st_file_attributes', 0) & 0x400)
+
+
+def exists(p): return os.path.lexists(p)
+
+
+def paths(text):
+    text = text.strip().strip('"')
+    if not text: raise ValueError('Hãy chọn thư mục hoặc tệp .lock.')
+    p = Path(os.path.abspath(os.path.expanduser(text)))
+    if str(p).lower().endswith(SUFFIX): p = Path(str(p)[:-len(SUFFIX)])
+    if p == p.parent or not p.name or p.name.lower().endswith((SUFFIX, RECOVERY)):
+        raise ValueError('Đường dẫn thư mục không hợp lệ.')
+    # No traversal through links, junctions, or mount points.
+    for a in (p, *p.parents):
+        if exists(a) and reparse(a.lstat()): raise ValueError(f'Không hỗ trợ liên kết/junction: {a}')
+    for protected in (cfg_path().parent, Path(sys.executable), Path(__file__).absolute(),
+                      Path.home(), Path(os.getenv('SystemRoot', 'C:/Windows')),
+                      Path(os.getenv('ProgramFiles', 'C:/Program Files')),
+                      Path(os.getenv('ProgramFiles(x86)', 'C:/Program Files (x86)'))):
+        protected = protected.absolute()
+        if contained(protected, p) or (protected.is_dir() and protected != Path.home() and contained(p, protected)):
+            raise ValueError('Không khóa thư mục hệ thống, thư mục ứng dụng hoặc toàn bộ hồ sơ người dùng.')
+    return p, Path(str(p) + SUFFIX), Path(str(p) + RECOVERY)
+
+
+class StreamInfo(ctypes.Structure):
+    _fields_ = [('size', ctypes.c_longlong), ('name', wintypes.WCHAR * 296)]
+
+
+@lru_cache(maxsize=1)
+def stream_api():
+    """Initialize signatures once; each scan still checks every object's ADS."""
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    first = k.FindFirstStreamW; first.argtypes = [wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(StreamInfo), wintypes.DWORD]; first.restype = wintypes.HANDLE
+    nxt = k.FindNextStreamW; nxt.argtypes = [wintypes.HANDLE, ctypes.POINTER(StreamInfo)]; nxt.restype = wintypes.BOOL
+    close = k.FindClose; close.argtypes = [wintypes.HANDLE]; close.restype = wintypes.BOOL
+    return first, nxt, close
+
+
+def reject_streams(p):
+    if os.name != 'nt': return
+    first, nxt, close = stream_api()
+    data = StreamInfo(); h = first(str(p), 0, ctypes.byref(data), 0)
+    if h == ctypes.c_void_p(-1).value:
+        error = ctypes.get_last_error()
+        if error in (38, 1, 50): return  # no streams / filesystem lacks stream support
+        raise ctypes.WinError(error)
+    try:
+        while True:
+            if data.name != '::$DATA': raise ValueError(f'Có luồng dữ liệu NTFS bổ sung, không thể khóa an toàn: {p}')
+            if not nxt(h, ctypes.byref(data)):
+                error = ctypes.get_last_error()
+                if error != 38: raise ctypes.WinError(error)
+                break
+    finally: close(h)
+
+
+def storage_seek_penalty(path):
+    """Best-effort Windows storage query; never affects integrity checks."""
+    if os.name != 'nt': return None
+    try:
+        k = ctypes.WinDLL('kernel32', use_last_error=True)
+        volume_path = k.GetVolumePathNameW
+        volume_path.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]; volume_path.restype = wintypes.BOOL
+        volume_name = k.GetVolumeNameForVolumeMountPointW
+        volume_name.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]; volume_name.restype = wintypes.BOOL
+        mount = ctypes.create_unicode_buffer(32768); volume = ctypes.create_unicode_buffer(128)
+        if not volume_path(str(path.absolute()), mount, len(mount)): return None
+        if not volume_name(mount.value, volume, len(volume)): return None
+        create = k.CreateFileW
+        create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        create.restype = wintypes.HANDLE
+        ioctl = k.DeviceIoControl
+        ioctl.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+        ioctl.restype = wintypes.BOOL
+        close = k.CloseHandle; close.argtypes = [wintypes.HANDLE]; close.restype = wintypes.BOOL
+        # Open the volume, not its root directory; no read/write access requested.
+        h = create(volume.value.rstrip('\\'), 0, 7, None, 3, 0, None)
+        if not h or h == ctypes.c_void_p(-1).value: return None
+        try:
+            # STORAGE_PROPERTY_QUERY: StorageDeviceSeekPenaltyProperty (7), PropertyStandardQuery (0).
+            query = struct.pack('<II4x', 7, 0)
+            descriptor = ctypes.create_string_buffer(64); returned = wintypes.DWORD()
+            if not ioctl(h, 0x002D1400, query, len(query), descriptor, len(descriptor), ctypes.byref(returned), None): return None
+            if returned.value < 9: return None
+            version, size, penalty = struct.unpack_from('<IIB', descriptor.raw)
+            if version < 9 or size < 9 or penalty not in (0, 1): return None
+            return bool(penalty)
+        finally: close(h)
+    except (OSError, ValueError, AttributeError, ctypes.ArgumentError):
+        return None
+
+
+def scan_workers(root):
+    cpu = os.cpu_count() or 2
+    penalty = storage_seek_penalty(root)
+    if penalty is True: return 1
+    if penalty is False: return min(MAX_SCAN_WORKERS, max(4, cpu * 2))
+    return min(8, max(2, cpu))
+
+
+def io_block(root, size=0):
+    # Large sequential streams benefit from larger blocks on known SSDs.
+    if storage_seek_penalty(root) is False:
+        return 16 * 1024**2 if size >= 512 * 1024**2 else 8 * 1024**2
+    return BLOCK
+
+
+class AdaptiveScan:
+    """Tune on real, fresh scan batches, never skip checks or reuse hashes."""
+    def __init__(self, limit):
+        self.limit = max(1, min(MAX_SCAN_WORKERS, limit))
+        self.count = min(4, self.limit)
+        self.best = None
+        self.direction = 1
+
+    def observe(self, count, size, elapsed):
+        if count < SCAN_BATCH * 8 or self.limit <= 1: return
+        rate = count / max(elapsed, 1e-6)
+        mean = max(1, size / count)
+        previous = self.best
+        if previous is None or not .5 <= mean / previous[2] <= 2:
+            self.best = (self.count, rate, mean)
+        elif rate >= previous[1] * 1.08:
+            self.best = (self.count, rate, mean)
+        elif self.count != previous[0]:
+            self.count = previous[0]
+            self.direction = -self.direction
+            return
+        else:
+            self.best = (self.count, rate, mean)
+        candidate = min(self.limit, self.count * 2) if self.direction > 0 else max(1, self.count // 2)
+        if candidate == self.count:
+            self.direction = -self.direction
+            candidate = min(self.limit, self.count * 2) if self.direction > 0 else max(1, self.count // 2)
+        self.count = candidate
+
+
+@lru_cache(maxsize=1)
+def handle_stream_api():
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    fn = k.GetFileInformationByHandleEx
+    fn.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    fn.restype = wintypes.BOOL
+    return fn
+
+
+def check_stream_buffer(data, p):
+    # FILE_STREAM_INFO: two DWORDs, two LARGE_INTEGERs, UTF-16 name.
+    offset = 0
+    while True:
+        if offset + 24 > len(data): raise ValueError('Thông tin NTFS không hợp lệ.')
+        nxt, length = struct.unpack_from('<II', data, offset)
+        end = offset + 24 + length
+        if not length or length % 2 or end > len(data): raise ValueError('Thông tin NTFS không hợp lệ.')
+        name = bytes(data[offset+24:end]).decode('utf-16-le')
+        if name != '::$DATA': raise ValueError(f'Có luồng dữ liệu NTFS bổ sung, không thể khóa an toàn: {p}')
+        if not nxt: return
+        if nxt % 8 or offset + nxt < end or offset + nxt >= len(data): raise ValueError('Thông tin NTFS không hợp lệ.')
+        offset += nxt
+
+
+def reject_open_streams(p, f):
+    """Check ADS through the already open handle; fall back to full enumeration."""
+    if os.name != 'nt': return
+    import msvcrt
+    if not hasattr(_hash_local, 'stream_buffer'):
+        _hash_local.stream_buffer = ctypes.create_string_buffer(4096)
+    buf = _hash_local.stream_buffer
+    ctypes.memset(buf, 0, len(buf))
+    try:
+        ok = handle_stream_api()(msvcrt.get_osfhandle(f.fileno()), 7, buf, len(buf))
+    except (OSError, AttributeError, ctypes.ArgumentError):
+        ok = False
+    if ok:
+        check_stream_buffer(buf.raw, p)
+    else:
+        # Including unsupported filesystems or insufficient buffer: never skip ADS checks.
+        reject_streams(p)
+
+def validate_stat(p, s):
+    if reparse(s): raise ValueError(f'Không hỗ trợ liên kết/junction: {p}')
+    directory = stat.S_ISDIR(s.st_mode)
+    if not directory and (not stat.S_ISREG(s.st_mode) or s.st_nlink > 1):
+        raise ValueError(f'Không hỗ trợ tệp đặc biệt/hardlink: {p}')
+    if getattr(s, 'st_file_attributes', 0) & (0x4000 | 0x1000):
+        raise ValueError(f'Không hỗ trợ tệp EFS/offline: {p}')
+    return directory
+
+
+_hash_local = threading.local()
+
+
+def hash_file(f):
+    # One reusable buffer per worker, not one allocation for every small file.
+    if not hasattr(_hash_local, 'buffer'):
+        _hash_local.buffer = bytearray(BLOCK)
+    view = memoryview(_hash_local.buffer); h = hashlib.sha256()
+    while True:
+        n = f.readinto(view)
+        if not n: return h.hexdigest()
+        h.update(view[:n])
+
+
+def snapshot(root, hashes=False, workers=None, tuner=None):
+    """Fresh complete scan, deterministic archive order, bounded adaptive waves."""
+    if workers is None: workers = scan_workers(root)
+    workers = max(1, min(MAX_SCAN_WORKERS, workers))
+    tuner = tuner or AdaptiveScan(workers)
+    if os.name == 'nt': stream_api()
+    result = {}; batch = []; wave = []
+
+    def fingerprint(s):
+        return (s.st_size, s.st_mtime_ns, s.st_ino, s.st_mode, s.st_dev,
+                s.st_nlink, getattr(s, 'st_file_attributes', 0))
+
+    def inspect_file(p):
+        s = p.lstat()
+        if validate_stat(p, s): raise RuntimeError(f'Tệp thay đổi trong lúc kiểm tra: {p}')
+        digest = None
+        if hashes:
+            with p.open('rb') as f:
+                reject_open_streams(p, f)
+                digest = hash_file(f)
+            after = p.lstat()
+            if fingerprint(after) != fingerprint(s): raise RuntimeError(f'Tệp thay đổi trong lúc đọc: {p}')
+        else:
+            reject_streams(p)
+        return (False, s.st_size, s.st_mtime_ns, digest)
+
+    def inspect_batch(items):
+        return [(name, inspect_file(p)) for name, p in items]
+
+    pool_context = (ThreadPoolExecutor(max_workers=workers, thread_name_prefix='FileLockScan')
+                    if workers > 1 else nullcontext(None))
+    with pool_context as pool:
+        def process_wave():
+            if not wave: return
+            start = time.perf_counter(); count = total = 0
+            # Fixed-size waves, variable active concurrency. No extra read for benchmarking.
+            active = min(tuner.count, workers)
+            for i in range(0, len(wave), active):
+                group = wave[i:i+active]
+                futures = [pool.submit(inspect_batch, part) for part in group] if pool else []
+                try:
+                    rows = (future.result() for future in futures) if pool else (inspect_batch(part) for part in group)
+                    for row in rows:
+                        for name, entry in row:
+                            result[name] = entry; count += 1; total += entry[1]
+                except BaseException:
+                    for future in futures: future.cancel()
+                    raise
+            tuner.observe(count, total, time.perf_counter()-start)
+            wave.clear()
+
+        def submit_batch():
+            if batch:
+                wave.append(tuple(batch)); batch.clear()
+                if len(wave) >= SCAN_WAVE: process_wave()
+
+        def walk(p, name, directory_hint):
+            if directory_hint:
+                st = p.lstat()
+                if not validate_stat(p, st): raise RuntimeError(f'Thư mục thay đổi trong lúc kiểm tra: {p}')
+                reject_streams(p)
+                result[name] = (True, 0, st.st_mtime_ns, None)
+                with os.scandir(p) as entries:
+                    children = sorted((e.name, e.is_dir(follow_symlinks=False)) for e in entries)
+                for child, is_dir in children:
+                    walk(p / child, child if not name else name + '/' + child, is_dir)
+            else:
+                result[name] = None
+                batch.append((name,p))
+                if len(batch) >= SCAN_BATCH: submit_batch()
+        walk(root, '', True); submit_batch(); process_wave()
+    return result
+
+
+class PrefetchReader:
+    """Bounded sequential read-ahead for large files; no plaintext temp files."""
+    def __init__(self, source, block=BLOCK):
+        self.source = source; self.block = block; self.queue = queue.Queue(maxsize=2)
+        self.stop = threading.Event(); self.chunk = b''; self.offset = 0; self.eof = False
+        self.thread = threading.Thread(target=self._produce, name='FileLockPrefetch')
+    def _put(self, item):
+        while not self.stop.is_set():
+            try: self.queue.put(item, timeout=.05); return True
+            except queue.Full: pass
+        return False
+    def _produce(self):
+        try:
+            while not self.stop.is_set():
+                data = self.source.read(self.block)
+                if not self._put(data) or not data: return
+        except BaseException as error:
+            self._put(error)
+    def __enter__(self):
+        self.thread.start(); return self
+    def __exit__(self, *_):
+        self.stop.set(); self.thread.join()
+    def read(self, n):
+        if n <= 0: return b''
+        parts = []; left = n
+        while left and not self.eof:
+            if self.offset == len(self.chunk):
+                data = self.queue.get()
+                if isinstance(data, BaseException): raise data
+                if not data: self.eof = True; break
+                self.chunk = data; self.offset = 0
+            take = min(left, len(self.chunk) - self.offset)
+            parts.append(self.chunk[self.offset:self.offset + take]); self.offset += take; left -= take
+        return b''.join(parts)
+
+
+class HashReader:
+    def __init__(self, source): self.source = source; self.h = hashlib.sha256()
+    def read(self, n):
+        data = self.source.read(n); self.h.update(data); return data
+
+
+def key_for(password, salt):
+    return hashlib.scrypt(password.encode('utf-8'), salt=salt, n=2**17, r=8, p=1, dklen=32, maxmem=256*1024*1024)
+
+
+class OperationKeys:
+    """Only reuse a derived key for the same salt within one lock/unlock call."""
+    def __init__(self, password): self.password = password; self.salt = self.key = None
+    def derive(self, salt):
+        if self.salt != salt or self.key is None:
+            self.key = key_for(self.password, salt); self.salt = salt
+        return self.key
+
+
+class QueuedSink(io.RawIOBase):
+    """Bounded ordered pipeline. Each queued buffer has exactly one owner.
+    Worker errors are propagated before publication; no writes remain after close.
+    """
+    def __init__(self, consume, block, depth=3):
+        super().__init__(); self.consume = consume; self.block = block
+        self.free = queue.Queue(); self.work = queue.Queue(); self.error = None; self.pos = 0
+        self.finished = False
+        for _ in range(depth): self.free.put(bytearray(block))
+        self.thread = threading.Thread(target=self._run, name='FileLockPipeline'); self.thread.start()
+    def _run(self):
+        while True:
+            item = self.work.get()
+            if item is None: return
+            buf, n = item
+            try:
+                if self.error is None: self.consume(memoryview(buf)[:n])
+            except BaseException as exc:
+                self.error = exc
+            finally: self.free.put(buf)
+    def writable(self): return True
+    def tell(self): return self.pos
+    def write(self, data):
+        if self.finished: raise ValueError('Pipeline already finished')
+        view = memoryview(data)
+        for i in range(0, len(view), self.block):
+            if self.error: raise self.error
+            buf = self.free.get()
+            if self.error:
+                self.free.put(buf); raise self.error
+            part = view[i:i+self.block]; buf[:len(part)] = part
+            self.work.put((buf, len(part)))
+        self.pos += len(view); return len(view)
+    def finish(self):
+        if not self.finished:
+            self.finished = True; self.work.put(None); self.thread.join()
+        if self.error: raise self.error
+    def close(self):
+        try: self.finish()
+        finally: super().close()
+
+
+def write_all(f, data):
+    view = memoryview(data)
+    while view:
+        n = f.write(view)
+        if not n: raise OSError('Không thể ghi đầy đủ dữ liệu.')
+        view = view[n:]
+
+
+class EncryptedWriter(io.RawIOBase):
+    def __init__(self, f, password, block=BLOCK, keys=None, pipeline=False):
+        super().__init__()
+        salt, nonce = os.urandom(16), os.urandom(12)
+        header = MAGIC + salt + nonce
+        self.f = f; write_all(f, header)
+        self.c = Cipher(algorithms.AES(keys.derive(salt) if keys else key_for(password, salt)), modes.GCM(nonce)).encryptor()
+        self.c.authenticate_additional_data(header); self.hash = hashlib.sha256(); self.pos = 0
+        self.block = block; self.buffer = bytearray(block + 15)
+        self.sink = QueuedSink(lambda data: write_all(f, data), block) if pipeline else None
+    def writable(self): return True
+    def write(self, data):
+        if self.pos + len(data) > MAX_STREAM: raise ValueError('Dung lượng vượt giới hạn 60 GiB của FileLock.')
+        view = memoryview(data)
+        for i in range(0, len(view), self.block):
+            part = view[i:i+self.block]; self.hash.update(part)
+            n = self.c.update_into(part, self.buffer)
+            write_all(self.sink or self.f, memoryview(self.buffer)[:n])
+        self.pos += len(view); return len(view)
+    def tell(self): return self.pos
+    def finish(self):
+        if self.sink: self.sink.finish()
+        write_all(self.f, self.c.finalize()); write_all(self.f, self.c.tag)
+        self.f.flush(); os.fsync(self.f.fileno()); return self.hash.digest()
+    def close(self):
+        try:
+            if self.sink: self.sink.close()
+        finally: super().close()
+
+
+class EncryptedReader(io.RawIOBase):
+    def __init__(self, f, password, block=BLOCK, keys=None):
+        super().__init__(); self.f = f; self.done = False; self.hash = hashlib.sha256()
+        header = f.read(HEADER_SIZE)
+        if len(header) != HEADER_SIZE or not header.startswith(MAGIC): raise ValueError('Tệp FileLock không hợp lệ.')
+        f.seek(0, 2); size = f.tell(); self.left = size - HEADER_SIZE - 16
+        if self.left < 0 or self.left > MAX_STREAM: raise ValueError('Kích thước tệp FileLock không hợp lệ.')
+        f.seek(-16, 2); tag = f.read(16); f.seek(HEADER_SIZE)
+        salt = header[len(MAGIC):len(MAGIC)+16]
+        self.c = Cipher(algorithms.AES(keys.derive(salt) if keys else key_for(password, salt)), modes.GCM(header[-12:], tag)).decryptor()
+        self.c.authenticate_additional_data(header)
+        self.raw_buffer = bytearray(block); self.plain_buffer = bytearray(block + 15)
+    def readable(self): return True
+    def readinto(self, b):
+        if not len(b): return 0
+        if self.left:
+            raw = memoryview(self.raw_buffer)[:min(len(b), self.left, len(self.raw_buffer))]
+            n = self.f.readinto(raw)
+            if not n: raise ValueError('Tệp mã hóa bị cắt ngắn.')
+            self.left -= n
+            count = self.c.update_into(raw[:n], self.plain_buffer)
+            plain = memoryview(self.plain_buffer)[:count]; self.hash.update(plain); b[:count] = plain
+            return count
+        if not self.done:
+            self.c.finalize(); self.done = True
+        return 0
+
+
+def authenticate(archive, password, block=BLOCK, keys=None):
+    with archive.open('rb') as f, EncryptedReader(f, password, block, keys) as reader:
+        buf = bytearray(block)
+        while reader.readinto(buf): pass
+        return reader.hash.digest()
+
+
+def move_new(src, dest):
+    if exists(dest): raise FileExistsError(str(dest))
+    if os.name == 'nt' or src.is_dir(): os.rename(src, dest)
+    else: os.link(src, dest); src.unlink()
+
+
+def cleanup_tree(p):
+    # On Windows read-only files may need chmod before unlinking.
+    def retry(fn, path, exc):
+        if not isinstance(exc[1], PermissionError): raise exc[1]
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD); fn(path)
+    shutil.rmtree(p, onerror=retry)
+
+
+def lock_folder(folder, archive, recovery, password, remember, report):
+    if not folder.is_dir() or exists(archive) or exists(recovery): raise ValueError('Trạng thái thư mục không cho phép khóa.')
+    report('Đang kiểm tra tính toàn vẹn dữ liệu…')
+    workers = scan_workers(folder)
+    tuner = AdaptiveScan(workers)
+    before = snapshot(folder, True, workers, tuner)
+    names = set()
+    for name in before:
+        safe_member(name)
+        if name.casefold() in names: raise ValueError('Có tên tệp trùng khi không phân biệt chữ hoa/thường.')
+        names.add(name.casefold())
+    if sum(e[1] for e in before.values()) > MAX_STREAM: raise ValueError('Dung lượng vượt giới hạn 60 GiB.')
+    fd, tmp_name = tempfile.mkstemp(prefix='.lock-', suffix='.tmp', dir=folder.parent)
+    tmp = Path(tmp_name)
+    try:
+        report('Đang mã hóa AES-256-GCM…')
+        block = io_block(folder, sum(e[1] for e in before.values()))
+        keys = OperationKeys(password)
+        pipeline = workers > 1
+        with os.fdopen(fd, 'wb', buffering=block) as f, EncryptedWriter(f, password, block, keys, pipeline) as writer:
+            # TAR producer -> encryption worker -> ordered disk writer. Bounded RAM only.
+            with (QueuedSink(writer.write, block) if pipeline else nullcontext(writer)) as producer:
+                # Detach so BufferedWriter doesn't close the encryption stage before finish().
+                buffered = io.BufferedWriter(producer, block)
+                try:
+                    with tarfile.open(fileobj=buffered, mode='w', format=tarfile.PAX_FORMAT, copybufsize=block) as tar:
+                        for name, entry in before.items():
+                            p = folder / name
+                            info = tar.gettarinfo(str(p), arcname=name or '.')
+                            if entry[0] and not info.isdir() or not entry[0] and not info.isfile(): raise ValueError('Loại tệp đã thay đổi.')
+                            if entry[0]: tar.addfile(info)
+                            else:
+                                with p.open('rb') as source:
+                                    if pipeline and info.size >= max(PREFETCH_MIN, block*2):
+                                        with PrefetchReader(source, block) as prefetch:
+                                            stream = HashReader(prefetch); tar.addfile(info, stream)
+                                    else:
+                                        stream = HashReader(source); tar.addfile(info, stream)
+                                    if stream.h.hexdigest() != entry[3]: raise RuntimeError(f'Tệp đã thay đổi: {p}')
+                    buffered.flush()
+                finally:
+                    buffered.detach()
+                if pipeline: producer.finish()
+                expected = writer.finish()
+        report('Đang xác thực toàn bộ bản mã hóa…')
+        if authenticate(tmp, password, block, keys) != expected: raise RuntimeError('Bản mã hóa không khớp, đã hủy khóa.')
+        if snapshot(folder, True, workers, tuner) != before: raise RuntimeError('Thư mục đã thay đổi, hãy đóng ứng dụng đang sử dụng rồi thử lại.')
+        remember()  # Persist the password before any plaintext is removed.
+        move_new(tmp, archive)
+        # A verified archive is now safely in place. Stage the source before deletion.
+        move_new(folder, recovery)
+        if snapshot(recovery, True, workers, tuner) != before:
+            if not exists(folder): move_new(recovery, folder)
+            raise RuntimeError('Dữ liệu thay đổi khi khóa. Bản mã hóa được giữ lại; không xóa bản gốc.')
+        report('Đang xóa dữ liệu gốc sau khi xác thực…')
+        cleanup_tree(recovery)
+        report('Đã khóa thư mục.')
+    finally:
+        if exists(tmp): tmp.unlink()
+
+
+def safe_member(name):
+    if name in ('.', ''): return []
+    parts = name.split('/')
+    if any(not x or x in ('.', '..') or any(c in x for c in '\\:<>"|?*') or x[-1] in '. ' or any(ord(c)<32 for c in x) or x.split('.')[0].upper() in {'CON','PRN','AUX','NUL',*(f'COM{i}' for i in '123456789¹²³'),*(f'LPT{i}' for i in '123456789¹²³')} for x in parts):
+        raise ValueError('Tên tệp không an toàn trong bản mã hóa.')
+    return parts
+
+
+def unlock_folder(folder, archive, recovery, password, remember, report):
+    if exists(folder) or exists(recovery) or not archive.is_file() or reparse(archive.lstat()): raise ValueError('Trạng thái thư mục không cho phép mở khóa.')
+    report('Đang kiểm tra mật khẩu và tính toàn vẹn…')
+    block = io_block(archive, archive.stat().st_size)
+    keys = OperationKeys(password)
+    expected = authenticate(archive, password, block, keys)  # Before ANY plaintext is written.
+    stage = Path(tempfile.mkdtemp(prefix='.lock-restore-', dir=folder.parent))
+    published = False
+    try:
+        report('Đang giải mã thư mục…')
+        workers = min(8, scan_workers(archive)); pending = deque(); batch = []; batch_bytes = 0
+        def restore_batch(items):
+            for dest, data, mtime in items:
+                with dest.open('xb') as output:
+                    write_all(output, data); output.flush(); os.fsync(output.fileno())
+                os.utime(dest, (mtime,mtime))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='FileLockRestore') as pool:
+            def submit():
+                nonlocal batch_bytes
+                if batch:
+                    pending.append(pool.submit(restore_batch, tuple(batch))); batch.clear(); batch_bytes = 0
+                    if len(pending) >= workers * 2: pending.popleft().result()
+            with archive.open('rb') as f, io.BufferedReader(EncryptedReader(f, password, block, keys), block) as reader:
+                with tarfile.open(fileobj=reader, mode='r|', bufsize=TAR_READ_BUFFER, copybufsize=block) as tar:
+                    seen = set(); dirs = []
+                    for item in tar:
+                        parts = safe_member(item.name); dest = stage.joinpath(*parts)
+                        key = '/'.join(parts).casefold()
+                        if key in seen: raise ValueError('Trùng đường dẫn trong bản mã hóa.')
+                        seen.add(key)
+                        if item.isdir():
+                            dest.mkdir(parents=True, exist_ok=True); dirs.append((dest, item.mtime))
+                        elif item.isfile() and parts:
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            with tar.extractfile(item) as source:
+                                if workers > 1 and item.size <= RESTORE_SMALL:
+                                    data = source.read(item.size)
+                                    if len(data) != item.size: raise ValueError('Dữ liệu giải mã bị cắt ngắn.')
+                                    batch.append((dest,data,item.mtime)); batch_bytes += len(data)
+                                    if len(batch) >= SCAN_BATCH or batch_bytes >= RESTORE_BATCH_BYTES: submit()
+                                else:
+                                    submit()
+                                    with dest.open('xb') as output:
+                                        shutil.copyfileobj(source, output, block); output.flush(); os.fsync(output.fileno())
+                                    os.utime(dest, (item.mtime, item.mtime))
+                        else: raise ValueError('Loại dữ liệu không được hỗ trợ.')
+                    submit()
+                    while pending: pending.popleft().result()
+                    while reader.read(block): pass  # Check tag again, including data after TAR EOF.
+                    if reader.raw.hash.digest() != expected: raise RuntimeError('Tệp mã hóa thay đổi trong lúc mở khóa.')
+                    for d, m in reversed(dirs): os.utime(d, (m,m))
+        try: remember()
+        except Exception as e: report('Không lưu được mật khẩu cho lần sau: '+str(e))
+        move_new(stage, folder); published = True
+        archive.unlink()
+        report('Đã mở khóa thư mục.')
+    finally:
+        if not published and exists(stage): cleanup_tree(stage)
+
+
+def find_chrome(text):
+    if text.strip():
+        p = Path(text.strip().strip('"'))
+        if not p.is_file() or p.name.lower() != 'chrome.exe': raise ValueError('Hãy chọn đúng chrome.exe.')
+        return str(p)
+    for env in ('PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA'):
+        if os.getenv(env):
+            p = Path(os.environ[env]) / 'Google/Chrome/Application/chrome.exe'
+            if p.is_file(): return str(p)
+    p = shutil.which('chrome.exe')
+    if p: return p
+    raise ValueError('Không tìm thấy Chrome. Hãy chọn chrome.exe thủ công.')
+
+
+def chrome_args(exe, profile):
+    p = Path(profile.strip().strip('"'))
+    if not profile.strip() or not p.is_dir(): raise ValueError('Chọn thư mục Chrome Profile đã mở khóa.')
+    for parent in (p, *p.parents):
+        if exists(Path(str(parent)+SUFFIX)) or exists(Path(str(parent)+RECOVERY)):
+            raise ValueError('Chrome Profile nằm trong thư mục đã khóa hoặc đang cần phục hồi.')
+    if (p / 'Preferences').is_file() and (p.parent / 'Local State').is_file():
+        return [exe, '--user-data-dir='+str(p.parent.resolve()), '--profile-directory='+p.name]
+    if (p / 'Preferences').is_file(): raise ValueError('Hãy chọn thư mục gốc chứa hồ sơ Chrome, không chỉ thư mục profile riêng lẻ.')
+    return [exe, '--user-data-dir='+str(p.resolve())]
+
+
+def blend_color(start, end, amount):
+    """Mix palette colors without adding any imaging dependency."""
+    first = tuple(int(start[i:i + 2], 16) for i in (1, 3, 5))
+    last = tuple(int(end[i:i + 2], 16) for i in (1, 3, 5))
+    return "#" + "".join(f"{round(a + (b - a) * amount):02x}"
+                         for a, b in zip(first, last))
+
+
+def gradient_image(master, width, height, start, end):
+    """Create a smooth horizontal gradient with Tk's built-in PPM reader."""
+    width, height = max(1, width), max(1, height)
+    row = b"".join(bytes.fromhex(blend_color(start, end, x / max(1, width - 1))[1:])
+                   for x in range(width))
+    data = f"P6\n{width} {height}\n255\n".encode("ascii") + row * height
+    return tk.PhotoImage(master=master, data=data, format="PPM")
+
+
+def vertical_gradient_image(master, width, height, start, end):
+    """Opaque gradient image, one Canvas item instead of nested HWNDs."""
+    width, height = max(1, int(width)), max(1, int(height))
+    a = tuple(int(start[i:i+2], 16) for i in (1,3,5))
+    b = tuple(int(end[i:i+2], 16) for i in (1,3,5))
+    rows = []
+    for y in range(height):
+        t = y / max(1, height - 1)
+        pixel = bytes(round(x+(z-x)*t) for x,z in zip(a,b))
+        rows.append(pixel * width)
+    return tk.PhotoImage(master=master,
+                         data=f"P6\n{width} {height}\n255\n".encode('ascii') + b''.join(rows),
+                         format='PPM')
+
+
+class CanvasLabel:
+    """Lightweight text control with the configure() API used by disk workers."""
+    def __init__(self, canvas, text, *, fg, font, anchor='nw', width=None, justify='left'):
+        self.canvas = canvas
+        self.item = canvas.create_text(0, 0, text=text, fill=fg, font=font,
+                                       anchor=anchor, width=width, justify=justify,
+                                       tags=('content', 'canvas-label'))
+
+    def move(self, x, y, width=None):
+        self.canvas.coords(self.item, x, y)
+        if width is not None:
+            self.canvas.itemconfigure(self.item, width=max(20, int(width)))
+
+    def configure(self, **kwargs):
+        options = {}
+        if 'text' in kwargs:
+            options['text'] = kwargs['text']
+        if 'fg' in kwargs:
+            options['fill'] = kwargs['fg']
+        if options:
+            self.canvas.itemconfigure(self.item, **options)
+
+    config = configure
+
+    def cget(self, key):
+        return self.canvas.itemcget(self.item, {'fg':'fill'}.get(key, key))
+
+
+class GradientText:
+    """Simple horizontal gradient title made from per-character Canvas text."""
+    def __init__(self, canvas, text, *, colors, font, anchor='nw'):
+        self.canvas = canvas
+        self.text = text
+        self.colors = colors
+        self.font_spec = font
+        self.anchor = anchor
+        self.font = tkfont.Font(canvas, font=font)
+        self.items = []
+        self._build()
+
+    def _hex_to_rgb(self, value):
+        value = value.lstrip('#')
+        return tuple(int(value[i:i+2], 16) for i in (0, 2, 4))
+
+    def _rgb_to_hex(self, rgb):
+        return '#%02x%02x%02x' % tuple(max(0, min(255, int(v))) for v in rgb)
+
+    def _blend(self, c1, c2, t):
+        a = self._hex_to_rgb(c1)
+        b = self._hex_to_rgb(c2)
+        return self._rgb_to_hex(tuple(a[i] + (b[i] - a[i]) * t for i in range(3)))
+
+    def _palette(self, n):
+        if n <= 1:
+            return [self.colors[-1]]
+        if len(self.colors) == 1:
+            return [self.colors[0]] * n
+        result = []
+        segments = len(self.colors) - 1
+        for i in range(n):
+            t = i / (n - 1)
+            pos = min(segments - 1e-9, t * segments)
+            idx = int(pos)
+            local_t = pos - idx
+            result.append(self._blend(self.colors[idx], self.colors[idx + 1], local_t))
+        return result
+
+    def _build(self):
+        for item in self.items:
+            self.canvas.delete(item)
+        self.items.clear()
+        palette = self._palette(len(self.text))
+        for ch, color in zip(self.text, palette):
+            item = self.canvas.create_text(0, 0, text=ch, fill=color, font=self.font_spec,
+                                           anchor=self.anchor, tags=('content', 'gradient-title'))
+            self.items.append(item)
+
+    def move(self, x, y, width=None):
+        dx = 0
+        for item, ch in zip(self.items, self.text):
+            self.canvas.coords(item, x + dx, y)
+            dx += self.font.measure(ch)
+
+    def configure(self, **kwargs):
+        if 'text' in kwargs and kwargs['text'] != self.text:
+            self.text = kwargs['text']
+            self._build()
+
+    config = configure
+
+
+
+class CanvasButton:
+    """Draw a button on the shared Canvas; no extra Win32 child window."""
+    _counter = 0
+    def __init__(self, canvas, text, command, *, bg, fg=None, hover=None, height=36):
+        CanvasButton._counter += 1
+        self.canvas = canvas
+        self.tag = f'canvas-btn-{CanvasButton._counter}'
+        self.text = text
+        self.command = command
+        self.base = bg
+        self.hover = hover or bg
+        self.fg = fg or COL['bg']
+        self.height = height
+        self.state = 'normal'
+        self.over = False
+        self._position = None
+        self._images = {}
+        self.backdrop = canvas.create_image(0, 0, anchor='nw', tags=('content',self.tag))
+        self.title = canvas.create_text(0,0,text=text,
+                   fill=self.fg, font=('Segoe UI',10,'bold'), anchor='center',
+                   tags=('content',self.tag))
+        canvas.tag_bind(self.tag,'<Enter>', self._enter)
+        canvas.tag_bind(self.tag,'<Leave>', self._leave)
+        canvas.tag_bind(self.tag,'<Button-1>', self._click)
+
+    def _enter(self, _event):
+        self.over = True
+        if self.state != 'disabled':
+            self.canvas.configure(cursor='hand2')
+        self._render()
+
+    def _leave(self, _event):
+        self.over = False
+        self.canvas.configure(cursor='')
+        self._render()
+
+    def _click(self, _event):
+        self.invoke()
+
+    def invoke(self):
+        if self.state == 'normal':
+            self.command()
+
+    def move(self, x, y, w, h=None):
+        h = h or self.height
+        position = (int(x), int(y), max(1,int(w)), max(1,int(h)))
+        if position == self._position:
+            return
+        self._position = position
+        self.canvas.coords(self.backdrop, position[0], position[1])
+        self.canvas.coords(self.title, position[0]+position[2]/2, position[1]+position[3]/2)
+        self._render()
+
+    def configure(self, **kwargs):
+        if 'state' in kwargs:
+            self.state = str(kwargs['state'])
+        if 'text' in kwargs:
+            self.text = kwargs['text']
+            self.canvas.itemconfigure(self.title, text=self.text)
+        self._render()
+
+    config = configure
+
+    def enable(self, value):
+        state = 'normal' if value else 'disabled'
+        if self.state != state:
+            self.configure(state=state)
+
+    def cget(self, key):
+        return {'state':self.state,'text':self.text}.get(key)
+
+    def _render(self):
+        if not self._position:
+            return
+        _,_,w,h = self._position
+        disabled = self.state == 'disabled'
+        color = self.hover if self.over and not disabled else self.base
+        if disabled:
+            color = blend_color(COL['raised'],self.base,0.15)
+        start = blend_color(color,COL['white'],0.07)
+        end = blend_color(color,COL['bg'],0.15)
+        key=(w,h,start,end)
+        image=self._images.get(key)
+        if image is None:
+            image=gradient_image(self.canvas,w,h,start,end)
+            # Bound cache: normal, hover and disabled for each geometry.
+            if len(self._images) >= 6:
+                self._images.clear()
+            self._images[key] = image
+        self.canvas.itemconfigure(self.backdrop, image=image)
+        self.canvas.itemconfigure(self.title, fill=COL['muted'] if disabled else self.fg)
+
+
+
+class PasswordDialog:
+    """Themed modal password dialog rendered on a Canvas."""
+    def __init__(self, master, *, title, message, confirm=False, min_length=0):
+        self.master = master
+        self.confirm = confirm
+        self.min_length = min_length
+        self.result = None
+        self.showing = False
+        self.win = tk.Toplevel(master)
+        self.win.withdraw()
+        self.win.title(APP)
+        self.win.transient(master)
+        self.win.resizable(False, False)
+        self.win.configure(bg=COL['bg'])
+        self.win.protocol('WM_DELETE_WINDOW', self.cancel)
+        width = 456
+        height = 268 if confirm else 220
+        self.win.geometry(f'{width}x{height}')
+        self.canvas = tk.Canvas(self.win, width=width, height=height, highlightthickness=0, bd=0, bg=COL['bg'])
+        self.canvas.pack(fill='both', expand=True)
+        self.bg = vertical_gradient_image(self.canvas, width, height, '#102033', '#09111D')
+        self.canvas.create_image(0, 0, anchor='nw', image=self.bg)
+        self.canvas.create_rectangle(8, 8, width-8, height-8, outline=COL['border'], width=1)
+        self.canvas.create_rectangle(16, 16, width-16, height-16, outline='#355B85', width=1)
+        self.canvas.create_text(28, 22, text=title, fill=COL['white'], font=('Segoe UI', 15, 'bold'), anchor='nw')
+        self.canvas.create_text(28, 50, text=message, fill=COL['muted'], font=('Segoe UI', 9), anchor='nw', width=width-56)
+        self.var1 = tk.StringVar()
+        self.var2 = tk.StringVar()
+        self.error = CanvasLabel(self.canvas, '', fg=COL['red'], font=('Segoe UI', 9), width=width-70)
+
+        def make_entry(var):
+            return tk.Entry(self.canvas, textvariable=var, bg=COL['field'], fg=COL['white'],
+                            insertbackground=COL['white'], relief='flat', bd=0,
+                            highlightthickness=1, highlightbackground=COL['border'],
+                            highlightcolor=COL['accent'], font=('Segoe UI', 10), show='•')
+        self.entry1 = make_entry(self.var1)
+        self.entry2 = make_entry(self.var2)
+        self.w_entry1 = self.canvas.create_window(28, 104, window=self.entry1, anchor='nw', width=width-124, height=38)
+        self.btn_toggle = CanvasButton(self.canvas, 'HIỆN', self.toggle, bg=COL['raised'], fg=COL['white'], hover=COL['border'], height=38)
+        self.btn_toggle.move(width-88, 104, 52, 38)
+        y2 = 156
+        if confirm:
+            self.canvas.create_text(28, 82, text='Mật khẩu mới', fill=COL['soft'], font=('Segoe UI', 9), anchor='nw')
+            self.canvas.create_text(28, 134, text='Nhập lại mật khẩu', fill=COL['soft'], font=('Segoe UI', 9), anchor='nw')
+            self.canvas.coords(self.w_entry1, 28, 98)
+            self.btn_toggle.move(width-88, 98, 52, 38)
+            self.w_entry2 = self.canvas.create_window(28, 150, window=self.entry2, anchor='nw', width=width-124, height=38)
+            y2 = 204
+        else:
+            self.canvas.create_text(28, 82, text='Mật khẩu', fill=COL['soft'], font=('Segoe UI', 9), anchor='nw')
+            self.w_entry2 = None
+        self.error.move(28, y2-2, width-56)
+        self.btn_ok = CanvasButton(self.canvas, 'OK', self.submit, bg=COL['accent'], fg=COL['bg'], hover=COL['accent_hover'], height=38)
+        self.btn_cancel = CanvasButton(self.canvas, 'HỦY', self.cancel, bg=COL['raised'], fg=COL['white'], hover=COL['border'], height=38)
+        self.btn_ok.move(width-180, height-56, 70, 36)
+        self.btn_cancel.move(width-98, height-56, 70, 36)
+        self.entry1.bind('<Return>', lambda e: self.submit())
+        self.entry2.bind('<Return>', lambda e: self.submit())
+        self.win.bind('<Escape>', lambda e: self.cancel())
+
+    def toggle(self):
+        self.showing = not self.showing
+        value = '' if self.showing else '•'
+        self.entry1.configure(show=value)
+        self.entry2.configure(show=value)
+        self.btn_toggle.configure(text='ẨN' if self.showing else 'HIỆN')
+
+    def set_error(self, text):
+        self.error.configure(text=text)
+
+    def submit(self):
+        pw1 = self.var1.get()
+        pw2 = self.var2.get()
+        if not pw1:
+            self.set_error('Hãy nhập mật khẩu.')
+            self.entry1.focus_set()
+            return
+        if self.min_length and len(pw1) < self.min_length:
+            self.set_error(f'Mật khẩu phải có ít nhất {self.min_length} ký tự.')
+            self.entry1.focus_set()
+            return
+        if self.confirm and pw1 != pw2:
+            self.set_error('Hai mật khẩu không khớp.')
+            self.entry2.focus_set()
+            return
+        self.result = pw1
+        self.win.destroy()
+
+    def cancel(self):
+        self.result = None
+        self.win.destroy()
+
+    def show(self):
+        self.win.update_idletasks()
+        parent = self.master
+        try:
+            px = parent.winfo_rootx(); py = parent.winfo_rooty(); pw = parent.winfo_width(); ph = parent.winfo_height()
+            ww = self.win.winfo_width(); wh = self.win.winfo_height()
+            x = max(px + (pw-ww)//2, 0); y = max(py + (ph-wh)//2, 0)
+            self.win.geometry(f'+{x}+{y}')
+        except Exception:
+            pass
+        self.win.deiconify()
+        self.win.grab_set()
+        self.entry1.focus_set()
+        self.win.wait_window()
+        return self.result
+
+
+class ChangePasswordDialog:
+    """Canvas dialog for old password, new password and confirmation."""
+    def __init__(self, master):
+        self.master = master; self.result = None; self.visible = False
+        self.win = tk.Toplevel(master); self.win.withdraw(); self.win.title(APP)
+        self.win.transient(master); self.win.resizable(False, False)
+        self.win.protocol('WM_DELETE_WINDOW', self.cancel)
+        self.width = 480
+        cv = self.canvas = tk.Canvas(self.win, width=self.width, highlightthickness=0, bd=0, bg=COL['bg'])
+        cv.pack(fill='both', expand=True)
+        background = cv.create_image(0, 0, anchor='nw')
+        border = cv.create_rectangle(0, 0, 1, 1, outline=COL['border'])
+        cv.create_text(26, 24, text='ĐỔI MẬT KHẨU', fill=COL['white'], font=('Segoe UI', 15, 'bold'), anchor='nw')
+        message = 'Mật khẩu mới sẽ được dùng cho lần khóa tiếp theo.'
+        body = cv.create_text(26, 58, text=message, width=428, fill=COL['muted'], font=('Segoe UI', 10), anchor='nw')
+        y = cv.bbox(body)[3] + 16
+        self.vars = [tk.StringVar(master=self.win) for _ in range(3)]; self.entries = []
+        for label, var in zip(('Mật khẩu hiện tại', 'Mật khẩu mới (ít nhất 8 ký tự)', 'Nhập lại mật khẩu mới'), self.vars):
+            item = cv.create_text(26, y, text=label, fill=COL['soft'], font=('Segoe UI', 10), anchor='nw')
+            y = cv.bbox(item)[3] + 6
+            e = tk.Entry(cv, textvariable=var, bg=COL['field'], fg=COL['white'], insertbackground=COL['white'], relief='flat', bd=0, highlightthickness=1, highlightbackground=COL['border'], highlightcolor=COL['accent'], font=('Segoe UI', 10), show='•')
+            cv.create_window(26, y, window=e, anchor='nw', width=428, height=36)
+            self.entries.append(e); y += 48
+        self.error = CanvasLabel(cv, '', fg=COL['red'], font=('Segoe UI', 9), width=428)
+        self.error.move(26, y, 428)
+        y += 43
+        self.height = y + 62
+        cv.configure(height=self.height); self.win.geometry(f'{self.width}x{self.height}')
+        self.bg = vertical_gradient_image(cv, self.width, self.height, '#102033', '#09111D')
+        cv.itemconfigure(background, image=self.bg); cv.coords(border, 8, 8, self.width-8, self.height-8)
+        self.toggle_btn = CanvasButton(cv, 'HIỆN', self.toggle, bg=COL['raised'], fg=COL['white'], hover=COL['border']); self.toggle_btn.move(26,y,78)
+        self.ok_btn = CanvasButton(cv, 'ĐỔI MẬT KHẨU', self.submit, bg=COL['accent'], fg=COL['bg'], hover=COL['accent_hover']); self.ok_btn.move(200,y,158)
+        self.cancel_btn = CanvasButton(cv, 'HỦY', self.cancel, bg=COL['raised'], fg=COL['white'], hover=COL['border']); self.cancel_btn.move(368,y,86)
+        self.win.bind('<Return>', lambda e: self.submit()); self.win.bind('<Escape>', lambda e: self.cancel())
+    def toggle(self):
+        self.visible = not self.visible
+        for e in self.entries: e.configure(show='' if self.visible else '•')
+        self.toggle_btn.configure(text='ẨN' if self.visible else 'HIỆN')
+    def submit(self):
+        old, new, confirm = (v.get() for v in self.vars)
+        if not old: msg, i = 'Hãy nhập mật khẩu hiện tại.', 0
+        elif len(new)<8: msg, i = 'Mật khẩu mới phải có ít nhất 8 ký tự.', 1
+        elif old==new: msg, i = 'Mật khẩu mới phải khác mật khẩu hiện tại.', 1
+        elif new!=confirm: msg, i = 'Hai mật khẩu mới không khớp.', 2
+        else:
+            self.result = (old, new); self.win.destroy(); return
+        self.error.configure(text=msg); self.entries[i].focus_set()
+    def cancel(self):
+        self.result = None; self.win.destroy()
+    def show(self):
+        self.win.update_idletasks()
+        x = self.master.winfo_rootx() + (self.master.winfo_width()-self.width)//2
+        y = self.master.winfo_rooty() + (self.master.winfo_height()-self.height)//2
+        self.win.geometry(f'{x:+d}{y:+d}'); self.win.deiconify(); self.win.wait_visibility()
+        self.win.grab_set(); self.entries[0].focus_set(); self.win.wait_window(); return self.result
+
+
+class ThemedMessageDialog:
+    """Canvas-based modal alert or confirmation using the FileLock palette."""
+    def __init__(self, master, *, title, message, tone='accent', button='OK', confirm=False):
+        self.master = master
+        self.confirm = confirm
+        self.result = False
+        self.win = tk.Toplevel(master)
+        self.win.withdraw()
+        self.win.title(APP)
+        self.win.transient(master)
+        self.win.resizable(False, False)
+        self.win.configure(bg=COL['bg'])
+        self.win.protocol('WM_DELETE_WINDOW', self.cancel)
+        width = 470
+        self.canvas = tk.Canvas(self.win, width=width, height=190, highlightthickness=0, bd=0, bg=COL['bg'], takefocus=True)
+        self.canvas.pack(fill='both', expand=True)
+        background = self.canvas.create_image(0, 0, anchor='nw')
+        outer = self.canvas.create_rectangle(0, 0, 1, 1, outline=COL['border'], width=1)
+        inner = self.canvas.create_rectangle(0, 0, 1, 1, outline='#355B85', width=1)
+        self.canvas.create_text(72, 30, text=title, fill=COL['white'], font=('Segoe UI', 15, 'bold'), anchor='nw', width=width-100)
+        tone_color = COL.get(tone, COL['accent'])
+        self.canvas.create_oval(28, 34, 56, 62, fill=tone_color, outline=blend_color(tone_color, COL['white'], 0.2), width=1)
+        if confirm:
+            self.canvas.create_text(42, 48, text='?', fill=COL['bg'], font=('Segoe UI', 15, 'bold'), anchor='center')
+        elif tone == 'orange':
+            self.canvas.create_text(42, 48, text='!', fill=COL['bg'], font=('Segoe UI', 15, 'bold'), anchor='center')
+        else:
+            self.canvas.create_line(36, 42, 48, 54, fill=COL['white'], width=2)
+            self.canvas.create_line(48, 42, 36, 54, fill=COL['white'], width=2)
+        body = self.canvas.create_text(28, 82, text=message, fill=COL['muted'], font=('Segoe UI', 10), anchor='nw', width=width-56)
+        # Measure wrapped text rather than counting explicit line breaks.
+        height = max(190, self.canvas.bbox(body)[3] + 80)
+        self.width, self.height = width, height
+        self.canvas.configure(height=height)
+        self.win.geometry(f'{width}x{height}')
+        self.bg = vertical_gradient_image(self.canvas, width, height, '#102033', '#09111D')
+        self.canvas.itemconfigure(background, image=self.bg)
+        self.canvas.coords(outer, 8, 8, width-8, height-8)
+        self.canvas.coords(inner, 16, 16, width-16, height-16)
+        self.btn_ok = CanvasButton(self.canvas, button, self.accept, bg=COL['orange'] if confirm else COL['accent'], fg=COL['bg'], hover=COL['orange_hover'] if confirm else COL['accent_hover'], height=38)
+        if confirm:
+            self.btn_ok.move(width-252, height-56, 124, 36)
+            self.btn_cancel = CanvasButton(self.canvas, 'HỦY', self.cancel, bg=COL['raised'], fg=COL['white'], hover=COL['border'], height=38)
+            self.btn_cancel.move(width-118, height-56, 88, 36)
+            # Safe keyboard default: Enter cancels until the user selects XÓA.
+            self.focused = self.btn_cancel
+            self.canvas.itemconfigure(self.focused.title, underline=0)
+            self.win.bind('<Tab>', self.cycle_focus)
+            self.win.bind('<Shift-Tab>', self.cycle_focus)
+            self.win.bind('<Return>', lambda e: self.focused.invoke())
+            self.win.bind('<space>', lambda e: self.focused.invoke())
+        else:
+            self.btn_ok.move(width-104, height-56, 74, 36)
+            self.win.bind('<Return>', lambda e: self.accept())
+        self.win.bind('<Escape>', lambda e: self.cancel())
+
+    def cycle_focus(self, _event):
+        self.canvas.itemconfigure(self.focused.title, underline=-1)
+        self.focused = self.btn_ok if self.focused is self.btn_cancel else self.btn_cancel
+        self.canvas.itemconfigure(self.focused.title, underline=0)
+        return 'break'
+
+    def accept(self):
+        self.result = True
+        self.win.destroy()
+
+    def cancel(self):
+        self.result = False
+        self.win.destroy()
+
+    def show(self):
+        self.win.update_idletasks()
+        parent = self.master
+        x = parent.winfo_rootx() + (parent.winfo_width()-self.width)//2
+        y = parent.winfo_rooty() + (parent.winfo_height()-self.height)//2
+        self.win.geometry(f'{x:+d}{y:+d}')
+        self.win.deiconify()
+        self.win.wait_visibility()
+        self.win.grab_set()
+        self.canvas.focus_set()
+        self.win.wait_window()
+        return self.result
+
+
+def pick_lock_from_this_pc(parent):
+    """Native Windows file browser with a second action for picking directories."""
+    if os.name != 'nt':
+        raise OSError('Hộp thoại This PC chỉ có trên Windows.')
+    import uuid
+
+    class GUID(ctypes.Structure):
+        _fields_ = [('data', ctypes.c_ubyte * 16)]
+
+    class Filter(ctypes.Structure):
+        _fields_ = [('name', wintypes.LPCWSTR), ('spec', wintypes.LPCWSTR)]
+
+    def guid(value):
+        return GUID.from_buffer_copy(uuid.UUID(value).bytes_le)
+
+    hr_type = ctypes.c_long
+    ptr = ctypes.c_void_p
+    dword = wintypes.DWORD
+    uint = wintypes.UINT
+    ulong = wintypes.ULONG
+    ole = ctypes.WinDLL('ole32')
+    shell = ctypes.WinDLL('shell32')
+    user = ctypes.WinDLL('user32')
+
+    def check(hr):
+        if hr & 0x80000000:
+            raise OSError(f'Windows Shell: 0x{hr & 0xffffffff:08X}')
+
+    def call(obj, index, result, types, *args):
+        table = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ptr))).contents
+        fn = ctypes.WINFUNCTYPE(result, ptr, *types)(table[index])
+        return fn(obj, *args)
+
+    def release(obj):
+        if obj.value:
+            call(obj, 2, ulong, [])
+
+    def item_path(item):
+        name = ptr()
+        try:
+            check(call(item, 5, hr_type, [dword, ctypes.POINTER(ptr)], 0x80058000, ctypes.byref(name)))
+            return ctypes.wstring_at(name.value) if name.value else ''
+        finally:
+            if name.value:
+                ole.CoTaskMemFree(name)
+
+    def selection(index):
+        item = ptr()
+        try:
+            check(call(dialog, index, hr_type, [ctypes.POINTER(ptr)], ctypes.byref(item)))
+            return item_path(item) if item.value else ''
+        finally:
+            release(item)
+
+    def validated(raw, directory):
+        if not raw:
+            raise ValueError('Hãy chọn một thư mục hoặc tệp .lock trên ổ đĩa.')
+        p = Path(raw)
+        folder, archive, _ = paths(raw)
+        if directory:
+            if not p.is_dir() or path_key(folder) != path_key(p):
+                raise ValueError('Thư mục không hợp lệ.')
+        elif not p.is_file() or reparse(p.lstat()) or path_key(archive) != path_key(p):
+            raise ValueError('Hãy chọn một tệp .lock hợp lệ.')
+        return str(p)
+
+    ole.CoInitializeEx.argtypes = [ptr, dword]
+    ole.CoInitializeEx.restype = hr_type
+    ole.CoUninitialize.argtypes = []
+    ole.CoUninitialize.restype = None
+    ole.CoCreateInstance.argtypes = [ctypes.POINTER(GUID), ptr, dword,
+                                      ctypes.POINTER(GUID), ctypes.POINTER(ptr)]
+    ole.CoCreateInstance.restype = hr_type
+    ole.CoTaskMemFree.argtypes = [ptr]
+    ole.CoTaskMemFree.restype = None
+    shell.SHGetKnownFolderItem.argtypes = [ctypes.POINTER(GUID), dword,
+                                            wintypes.HANDLE, ctypes.POINTER(GUID), ctypes.POINTER(ptr)]
+    shell.SHGetKnownFolderItem.restype = hr_type
+    user.GetAncestor.argtypes = [wintypes.HWND, uint]
+    user.GetAncestor.restype = wintypes.HWND
+    user.GetActiveWindow.argtypes = []
+    user.GetActiveWindow.restype = wintypes.HWND
+    user.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, uint]
+    user.MessageBoxW.restype = ctypes.c_int
+
+    check(ole.CoInitializeEx(None, 2))  # STA
+    dialog, computer, customize = ptr(), ptr(), ptr()
+    cookie = dword()
+    advised = False
+    chosen = None
+    callbacks = []  # Keep COM callbacks/vtables alive until Unadvise and Release.
+    tables = []
+    interfaces = []
+    refs = 1
+    FOLDER_BUTTON = 1001
+    try:
+        clsid = guid('DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7')
+        iid_dialog = guid('D57C7288-D4AD-4768-BE02-9D969532D960')
+        iid_item = guid('43826D1E-E718-42EE-BC55-A1E261C37BFE')
+        computer_id = guid('0AC0837C-BBF8-452A-850D-79D08E667CA7')
+        iid_customize = guid('E6FDD21A-163F-4975-9C8C-A69F1BA37034')
+        check(ole.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid_dialog), ctypes.byref(dialog)))
+        filters = (Filter * 1)(Filter('FileLock (*.lock)', '*.lock'))
+        check(call(dialog, 4, hr_type, [uint, ctypes.POINTER(Filter)], 1, filters))
+        flags = dword()
+        check(call(dialog, 10, hr_type, [ctypes.POINTER(dword)], ctypes.byref(flags)))
+        check(call(dialog, 9, hr_type, [dword], (flags.value | 0x40 | 0x1000 | 0x800 | 0x8) & ~0x20))
+        check(call(dialog, 17, hr_type, [wintypes.LPCWSTR], 'FileLock — Chọn thư mục hoặc tệp .lock'))
+        check(call(dialog, 18, hr_type, [wintypes.LPCWSTR], 'Chọn tệp .lock'))
+        check(shell.SHGetKnownFolderItem(ctypes.byref(computer_id), 0, None, ctypes.byref(iid_item), ctypes.byref(computer)))
+        check(call(dialog, 12, hr_type, [ptr], computer))
+        check(call(dialog, 0, hr_type, [ctypes.POINTER(GUID), ctypes.POINTER(ptr)], ctypes.byref(iid_customize), ctypes.byref(customize)))
+        check(call(customize, 5, hr_type, [dword, wintypes.LPCWSTR], FOLDER_BUTTON, 'Chọn thư mục'))
+        parent.update_idletasks()
+        hwnd = user.GetAncestor(parent.winfo_id(), 2) or parent.winfo_id()
+
+        def warn(error):
+            user.MessageBoxW(user.GetActiveWindow() or hwnd, str(error), APP, 0x30)
+
+        # The same COM object exposes IFileDialogEvents and IFileDialogControlEvents.
+        iid_unknown = uuid.UUID('00000000-0000-0000-C000-000000000046').bytes_le
+        iid_events = uuid.UUID('973510DB-7D7F-452B-8975-74A85828D354').bytes_le
+        iid_controls = uuid.UUID('36116642-D713-4B97-9B83-7484A9D00433').bytes_le
+        mapping = {}
+
+        def add_ref(this):
+            nonlocal refs
+            refs += 1
+            return refs
+
+        def drop_ref(this):
+            nonlocal refs
+            refs = max(0, refs-1)
+            return refs
+
+        def query(this, iid, out):
+            if not out:
+                return -2147467261  # E_POINTER
+            out[0] = None
+            if not iid:
+                return -2147467261
+            target = mapping.get(ctypes.string_at(iid, 16))
+            if target is None:
+                return -2147467262  # E_NOINTERFACE
+            out[0] = target
+            add_ref(this)
+            return 0
+
+        def ok(*args):
+            return 0
+
+        def file_ok(this, pfd):
+            try:
+                # GetResult is valid during OnFileOk, before Show returns.
+                validated(selection(20), False)
+                return 0
+            except Exception as e:
+                warn(e)
+                return 1  # S_FALSE keeps the browser open.
+
+        def response_default(this, pfd, item, response):
+            if response:
+                response[0] = 0
+            return 0
+
+        def button_clicked(this, pfdc, control):
+            nonlocal chosen
+            if control != FOLDER_BUTTON:
+                return 0
+            try:
+                try:
+                    raw = selection(14)  # Highlighted item, if any.
+                except OSError:
+                    raw = ''
+                if not raw or not Path(raw).is_dir():
+                    raw = selection(13)  # Otherwise select the current folder.
+                selected = validated(raw, True)
+                chosen = selected
+                try:
+                    check(call(dialog, 23, hr_type, [hr_type], 0))
+                except Exception:
+                    chosen = None
+                    raise
+            except Exception as e:
+                warn(e)
+            return 0
+
+        def interface(methods):
+            common = [(hr_type, [ctypes.POINTER(GUID), ctypes.POINTER(ptr)], query),
+                      (ulong, [], add_ref), (ulong, [], drop_ref)]
+            methods = common + methods
+            fns = [ctypes.WINFUNCTYPE(ret, ptr, *args)(fn) for ret,args,fn in methods]
+            callbacks.extend(fns)
+            table = (ptr * len(fns))(*(ctypes.cast(fn, ptr).value for fn in fns))
+            obj = (ptr * 1)(ctypes.cast(table, ptr).value)
+            tables.append(table); interfaces.append(obj)
+            return ctypes.cast(obj, ptr).value
+
+        events = interface([(hr_type, [ptr], file_ok),
+                            (hr_type, [ptr, ptr], ok),
+                            (hr_type, [ptr], ok),
+                            (hr_type, [ptr], ok),
+                            (hr_type, [ptr, ptr, ctypes.POINTER(dword)], response_default),
+                            (hr_type, [ptr], ok),
+                            (hr_type, [ptr, ptr, ctypes.POINTER(dword)], response_default)])
+        controls = interface([(hr_type, [ptr, dword, dword], ok),
+                              (hr_type, [ptr, dword], button_clicked),
+                              (hr_type, [ptr, dword, wintypes.BOOL], ok),
+                              (hr_type, [ptr, dword], ok)])
+        mapping.update({iid_unknown: events, iid_events: events, iid_controls: controls})
+        check(call(dialog, 7, hr_type, [ptr, ctypes.POINTER(dword)], events, ctypes.byref(cookie)))
+        advised = True
+        hr = call(dialog, 3, hr_type, [wintypes.HWND], hwnd)
+        if (hr & 0xffffffff) == 0x800704C7:
+            return ''
+        check(hr)
+        if chosen is not None:
+            return chosen
+        return validated(selection(20), False)
+    finally:
+        if advised:
+            call(dialog, 8, hr_type, [dword], cookie.value)
+        release(customize)
+        release(computer)
+        release(dialog)
+        ole.CoUninitialize()
+
+
+class App:
+    def __init__(self, root):
+        self.root=root; root.title(APP); root.geometry('1060x930'); root.minsize(940,650); root.configure(bg=COL['bg'])
+        self.settings=load_settings(); self.settings.setdefault('passwords', {})
+        if not isinstance(self.settings['passwords'],dict): self.settings['passwords']={}
+        self.folder=tk.StringVar(value=self.settings.get('folder','')); self.profile=tk.StringVar(value=self.settings.get('profile',''))
+        self.chrome=tk.StringVar(value=self.settings.get('chrome','')); self.auto=tk.BooleanVar(value=bool(self.settings.get('auto',False)))
+        self.password=tk.StringVar(); self.show=False; self.busy=False; self.events=queue.Queue(); self.buttons=[]; self.inputs=[]
+        self.canvas=tk.Canvas(root,bg=COL['bg'],highlightthickness=0,bd=0,yscrollincrement=1,takefocus=True); self.canvas.pack(fill='both',expand=True)
+        self.size=(0,930); self.last_resize=0; self.last_motion=0; self.layout_job=None; self.particles=[]; self.images={}; self.items={}; self.windows={}; self.art={}
+        self.build(); self.canvas.bind('<Configure>',self.resize)
+        root.bind('<Configure>',self.moving,add='+'); root.bind_all('<MouseWheel>',self.wheel); root.bind_all('<Button-4>',self.wheel); root.bind_all('<Button-5>',self.wheel)
+        self.canvas.bind('<Tab>',self.focus_button); self.canvas.bind('<Shift-Tab>',lambda e:self.focus_button(e,-1)); self.canvas.bind('<Return>',self.invoke_button); self.canvas.bind('<space>',self.invoke_button)
+        self.focused=None
+        self.folder.trace_add('write',self.path_changed)
+        self.refresh(); self.log('Giao diện đã sẵn sàng. Chọn thư mục và bắt đầu.')
+        root.after(100,self.poll); root.after(45,self.animate); root.protocol('WM_DELETE_WINDOW',self.close)
+
+    def build(self):
+        from tkinter import ttk
+        cv=self.canvas
+        self.back=cv.create_image(0,0,anchor='nw')
+        for name in ('status','action','path','password','chrome'):
+            self.art[name]=(cv.create_image(0,0,anchor='nw'),cv.create_rectangle(0,0,1,1,outline=COL['border']),cv.create_image(0,0,anchor='nw'))
+        rng=random.Random(1728); self.sprites={}
+        for _ in range(75):
+            x,y=rng.random(),rng.random(); tint=rng.choice([COL['accent'],COL['green']]); level=rng.choice([2,3,3,4]); speed=rng.uniform(.00015,.00030)
+            item=cv.create_image(0,0,anchor='nw',image=self.particle_sprite(tint,0,0,level))
+            self.particles.append([item,x,y,tint,level,speed,None])
+        # Use the actual application icon in the header when available.
+        logo_path = resource_path('FileLock_header.png')
+        self.logo_item = None
+        if logo_path.is_file():
+            try:
+                self.images['header_icon'] = tk.PhotoImage(master=cv, file=str(logo_path))
+                self.logo_item = cv.create_image(25, 21, anchor='nw', image=self.images['header_icon'])
+            except tk.TclError:
+                self.logo_item = None
+        if self.logo_item is None:
+            cv.create_polygon(29,39,29,34,48,34,54,40,76,40,76,69,29,69,fill='#24496B',outline='#6095C3',width=1)
+            cv.create_polygon(29,45,81,45,73,72,29,72,fill='#5085BB',outline='#8AB7E0',width=1)
+            cv.create_arc(54,39,73,60,start=0,extent=180,style='arc',outline='#C0E2FF',width=3)
+            cv.create_rectangle(52,49,75,70,fill='#153657',outline='#87B7E7',width=1); cv.create_oval(61,54,66,59,fill='#D8EBFF',outline=''); cv.create_rectangle(62,58,65,64,fill='#D8EBFF',outline='')
+        def label(name,text,size=10,color='white',bold=False):
+            result=CanvasLabel(cv,text,fg=COL[color],font=('Segoe UI',size,'bold' if bold else 'normal')); self.items[name]=result; return result
+        def button(name,text,callback,bg='raised',fg='white',hover=None):
+            b=CanvasButton(cv,text,callback,bg=COL[bg],fg=COL[fg],hover=COL[hover] if hover else COL['border'] if bg=='raised' else None); self.items[name]=b; self.buttons.append(b); return b
+        def widget(name,w):
+            self.windows[name]=cv.create_window(0,0,window=w,anchor='nw'); return w
+        def entry(name,var,secret=False):
+            e=tk.Entry(cv,textvariable=var,bg=COL['field'],fg=COL['white'],insertbackground=COL['white'],relief='flat',bd=0,highlightthickness=1,highlightbackground=COL['border'],highlightcolor=COL['accent'],font=('Segoe UI',10),show='•' if secret else '')
+            self.inputs.append(e); return widget(name,e)
+        self.items['title']=GradientText(cv,'FileLock', colors=('#F3FAFF','#C9EEFF','#62C8FF'), font=('Segoe UI',20,'bold')); label('subtitle','BẢO MẬT THƯ MỤC TRÊN WINDOWS',9,'subtitle',True)
+        label('statushead','TRẠNG THÁI THƯ MỤC',9,'soft',True)
+        self.status=label('status','● CHƯA CHỌN THƯ MỤC',17,'soft',True)
+        self.detail=label('detail','Chọn đường dẫn thư mục cần bảo vệ.',10,'muted'); self.current=label('current','',9,'soft')
+        label('actionhead','THAO TÁC THƯ MỤC',12,'white',True); label('actiondesc','Mã hóa và quản lý thư mục được bảo vệ.',9,'muted')
+        self.open_btn=button('open','↗  MỞ THƯ MỤC',self.open_folder,'green','bg','green_hover')
+        self.lock_btn=button('lock','−  KHÓA THƯ MỤC',self.lock,'orange','bg','orange_hover')
+        self.refresh_btn=button('refresh','↻  LÀM MỚI TRẠNG THÁI',self.refresh)
+        label('noticehead','Lưu ý',10,'orange',True); label('notice','Đóng Chrome và mọi tệp đang mở trước khi khóa. Hãy giữ bản sao lưu riêng và ghi nhớ mật khẩu để khôi phục dữ liệu.',9,'muted')
+        label('loghead','NHẬT KÝ HOẠT ĐỘNG',9,'soft',True); button('clear','Xóa nhật ký',self.clear_log,'panel','accent','raised'); self.footer=label('footer','Sẵn sàng',9,'soft')
+        label('pathhead','ĐƯỜNG DẪN THƯ MỤC',12,'white',True); label('pathdesc','Thư mục hoặc tệp .lock',9,'muted'); entry('folder',self.folder)
+        button('browsefolder','DUYỆT',self.browse_folder)
+        label('pwhead','MỞ KHÓA FILELOCK',12,'white',True); self.saved=label('saved','Chưa lưu mật khẩu',9,'soft'); self.forget_btn=button('forget','XÓA ĐÃ LƯU',self.forget); self.change_btn=button('change','ĐỔI MẬT KHẨU',self.change_password)
+        label('pwdesc','Mật khẩu FileLock (nhập khi mở khóa)',9,'muted'); self.pw_entry=entry('password',self.password,True); self.show_btn=button('show','HIỆN',self.toggle_password)
+        label('pwhint','Lần khóa tiếp theo tự dùng mật khẩu đã lưu.',9,'soft'); self.unlock_btn=button('unlock','▣  MỞ KHÓA FILELOCK',self.unlock,'accent','bg','accent_hover')
+        label('chromehead','CHROME PROFILE',12,'white',True); label('profiledesc','Thư mục lưu Chrome Profile',9,'muted'); entry('profile',self.profile); button('browseprofile','DUYỆT',lambda:self.browse_dir(self.profile))
+        label('chromedesc','Ứng dụng Chrome (tự tìm nếu để trống)',9,'muted'); entry('chrome',self.chrome); button('browsechrome','DUYỆT',self.browse_chrome)
+        self.check=widget('check',tk.Checkbutton(cv,text='Tự mở Chrome Profile sau khi mở khóa',variable=self.auto,bg='#17283B',fg=COL['white'],activebackground='#17283B',activeforeground=COL['white'],selectcolor=COL['field'],disabledforeground=COL['soft'],font=('Segoe UI',9),anchor='w',highlightthickness=0,bd=0))
+        label('chromenote','Lưu ý: Đóng toàn bộ cửa sổ Chrome Profile trước khi khóa.',8,'orange'); self.chrome_btn=button('launch','▶  MỞ CHROME PROFILE',self.launch,'accent','bg','accent_hover')
+        self.logs=widget('logs',tk.Text(cv,bg=COL['field'],fg=COL['muted'],relief='flat',bd=0,highlightthickness=1,highlightbackground=COL['border'],font=('Consolas',9),wrap='word',state='disabled',padx=9,pady=8))
+        style=ttk.Style(self.root); style.theme_use('clam'); style.configure('FileLock.Vertical.TScrollbar',background=COL['raised'],troughcolor=COL['field'],bordercolor=COL['border'],lightcolor=COL['raised'],darkcolor=COL['raised'],arrowcolor=COL['muted'],arrowsize=9,width=11,relief='flat',borderwidth=0)
+        style.map('FileLock.Vertical.TScrollbar',background=[('pressed',COL['accent']),('active',COL['border']),('!active',COL['raised'])]); style.layout('FileLock.Vertical.TScrollbar',[('Vertical.Scrollbar.trough',{'sticky':'ns','children':[('Vertical.Scrollbar.thumb',{'expand':'1','sticky':'nswe'})]})])
+        sb=widget('logbar',ttk.Scrollbar(cv,orient='vertical',command=self.logs.yview,style='FileLock.Vertical.TScrollbar')); self.logs.configure(yscrollcommand=sb.set)
+        self.lines=[cv.create_line(0,0,1,0,fill=COL['border']) for _ in range(2)]
+        self.pw_entry.bind('<Return>',lambda e:self.unlock_btn.invoke())
+        self.layout(1060)
+
+    def focus_button(self,event,direction=1):
+        enabled=[b for b in self.buttons if b.state=='normal']
+        if not enabled: return None
+        old=self.focused
+        if old: self.canvas.itemconfigure(old.title,underline=-1)
+        i=enabled.index(old) if old in enabled else (-1 if direction==1 else len(enabled))
+        if not 0<=i+direction<len(enabled): self.focused=None; return None
+        self.focused=enabled[i+direction]; self.canvas.itemconfigure(self.focused.title,underline=0); return 'break'
+    def invoke_button(self,event):
+        if self.focused: self.focused.invoke()
+        return 'break'
+    def moving(self,event):
+        if event.widget==self.root: self.last_motion=time.monotonic()
+    def wheel(self,event):
+        if event.widget.winfo_toplevel()!=self.root: return None
+        if event.widget==self.logs: return None
+        n=-1 if getattr(event,'num',None)==4 else 1 if getattr(event,'num',None)==5 else -event.delta/120
+        self.canvas.yview_scroll(round(n*60),'units'); self.last_motion=time.monotonic(); return 'break'
+    def resize(self,event):
+        w=max(940,event.width)
+        if w==self.size[0]: return
+        self.last_resize=time.monotonic()
+        if self.layout_job: self.root.after_cancel(self.layout_job)
+        self.layout_job=self.root.after(75,lambda:self.layout(w))
+    def layout(self,w):
+        self.layout_job=None; self.size=(w,930); cv=self.canvas; lw=int((w-70)*11/21); rw=w-70-lw; x=26; r=x+lw+18
+        boxes={'status':(x,101,lw,182),'action':(x,298,lw,611),'path':(r,101,rw,149),'password':(r,265,rw,256),'chrome':(r,536,rw,373)}
+        self.images['back']=vertical_gradient_image(cv,w,930,'#101F30','#080F1C'); cv.itemconfigure(self.back,image=self.images['back'])
+        colors={'status':('#1C3046','#192B40'),'action':('#1B2E43','#131F31'),'path':('#1C3046','#192C41'),'password':('#1B2F45','#182A3F'),'chrome':('#1A2D43','#15253A')}
+        for name,(xx,yy,ww,hh) in boxes.items():
+            pic,border,accent=self.art[name]; self.images[name]=vertical_gradient_image(cv,ww,hh,*colors[name]); self.images[name+'accent']=gradient_image(cv,ww,2,'#426C9B','#215B58')
+            cv.coords(pic,xx,yy); cv.itemconfigure(pic,image=self.images[name]); cv.coords(border,xx,yy,xx+ww,yy+hh); cv.coords(accent,xx,yy); cv.itemconfigure(accent,image=self.images[name+'accent'])
+        def L(name,x,y,wrap=None): self.items[name].move(x,y,wrap)
+        def B(name,x,y,w,h=36): self.items[name].move(x,y,w,h)
+        def W(name,x,y,w,h): cv.coords(self.windows[name],x,y); cv.itemconfigure(self.windows[name],width=w,height=h)
+        L('title',98,23); L('subtitle',98,63); p=x+21; q=r+21
+        L('statushead',p,122); L('status',p,162); L('detail',p,205,lw-42); L('current',p,250,lw-42)
+        y=298; L('actionhead',p,y+23); L('actiondesc',p,y+54)
+        B('open',p-3,y+88,lw-36); B('lock',p-3,y+134,lw-36); B('refresh',p-3,y+180,lw-36)
+        cv.coords(self.lines[0],p-3,y+229,x+lw-20,y+229); L('noticehead',p,y+250); L('notice',p,y+279,lw-42)
+        cv.coords(self.lines[1],p-3,y+327,x+lw-20,y+327); L('loghead',p,y+345); B('clear',x+lw-116,y+342,96,23)
+        W('logs',p-3,y+371,lw-51,193); W('logbar',x+lw-37,y+371,15,193); L('footer',p,y+576,lw-42)
+        y=101; L('pathhead',q,y+22); L('pathdesc',q,y+65); W('folder',q,y+90,rw-137,39); B('browsefolder',r+rw-94,y+90,74,39)
+        y=265; L('pwhead',q,y+23); L('saved',q,y+64,rw-290); B('change',r+rw-254,y+58,136,31); B('forget',r+rw-110,y+58,90,31); L('pwdesc',q,y+102); W('password',q,y+123,rw-137,37); B('show',r+rw-94,y+123,74,37); L('pwhint',q,y+176,rw-42); B('unlock',q,y+200,rw-42,37)
+        y=536; L('chromehead',q,y+23); L('profiledesc',q,y+63); W('profile',q,y+85,rw-137,36); B('browseprofile',r+rw-94,y+85,74,36); L('chromedesc',q,y+140); W('chrome',q,y+162,rw-137,36); B('browsechrome',r+rw-94,y+162,74,36)
+        W('check',q,y+211,rw-42,24); L('chromenote',q,y+266,rw-42); B('launch',q,y+305,rw-42,37)
+        cv.configure(scrollregion=(0,0,w,930)); self.paint_particles(False)
+    def particle_sprite(self,tint,fx,fy,level):
+        key=(tint,fx,fy,level)
+        if key not in self.sprites:
+            rgb=bytes.fromhex(tint[1:]); rows=bytearray()
+            for y in range(13):
+                rows.append(0)
+                for x in range(13):
+                    d=(x-6-fx/4)**2+(y-6-fy/4)**2
+                    rows.extend(rgb); rows.append(round(255*(.52*math.exp(-d/1.9)+.10*math.exp(-d/7.2))*level/4))
+            def chunk(kind,data): return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data)&0xffffffff)
+            png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',13,13,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(bytes(rows)))+chunk(b'IEND',b'')
+            self.sprites[key]=tk.PhotoImage(master=self.canvas,data=png,format='PNG')
+        return self.sprites[key]
+    def paint_particles(self,advance):
+        w,h=self.size
+        for part in self.particles:
+            item,u,v,tint,level,speed,old=part
+            if advance: v=(v-speed)%1; part[2]=v
+            x,y=u*w,v*h; ix,iy=int(x),int(y); fx,fy=int((x-ix)*4),int((y-iy)*4)
+            key=(ix,iy,fx,fy)
+            if key!=old:
+                self.canvas.coords(item,ix-6,iy-6); self.canvas.itemconfigure(item,image=self.particle_sprite(tint,fx,fy,level)); part[6]=key
+    def animate(self):
+        if time.monotonic()-max(self.last_resize,self.last_motion)>.25 and self.root.state()!='iconic': self.paint_particles(True)
+        self.root.after(45,self.animate)
+    def log(self,text):
+        self.logs.configure(state='normal'); self.logs.insert('end',f'[{datetime.now():%H:%M:%S}] {text}\n'); self.logs.see('end'); self.logs.configure(state='disabled')
+        self.footer.configure(text=text[:48]+('…' if len(text)>48 else ''))
+    def clear_log(self): self.logs.configure(state='normal'); self.logs.delete('1.0','end'); self.logs.configure(state='disabled')
+    def capture(self):
+        return {**self.settings,'folder':self.folder.get(),'profile':self.profile.get(),'chrome':self.chrome.get(),'auto':self.auto.get(),'passwords':dict(self.settings['passwords'])}
+    def persist(self):
+        self.settings=self.capture(); save_settings(self.settings)
+    def path_changed(self,*_): self.password.set(''); self.refresh()
+    def browse_dir(self,var):
+        p=filedialog.askdirectory(parent=self.root)
+        if p: var.set(p)
+    def browse_folder(self):
+        try:
+            p=pick_lock_from_this_pc(self.root)
+            if p: self.folder.set(p)
+        except (OSError, ValueError) as e:
+            messagebox.showerror(APP,str(e),parent=self.root)
+    def browse_chrome(self):
+        p=filedialog.askopenfilename(parent=self.root,filetypes=[('Chrome','chrome.exe')]);
+        if p: self.chrome.set(p)
+    def toggle_password(self):
+        self.show=not self.show; self.pw_entry.configure(show='' if self.show else '•'); self.show_btn.configure(text='ẨN' if self.show else 'HIỆN')
+    def refresh(self):
+        state='empty'; saved=False; text='Chọn đường dẫn thư mục cần bảo vệ.'
+        try:
+            if self.folder.get().strip():
+                p,a,r=paths(self.folder.get()); saved=path_key(p) in self.settings['passwords']
+                if exists(r) or (exists(p) and exists(a)) or (exists(p) and not p.is_dir()) or (exists(a) and (not a.is_file() or reparse(a.lstat()))):
+                    state='conflict'; text='Có dữ liệu xung đột hoặc bản phục hồi. Giữ lại tất cả để kiểm tra; app không tự xóa.'
+                elif a.is_file(): state='locked'; text='Thư mục đã được mã hóa. Nhập mật khẩu để khôi phục.'
+                elif p.is_dir(): state='open'; text='Dữ liệu đang ở trạng thái mở, chưa được mã hóa.'
+                else: state='missing'; text='Không tìm thấy thư mục hoặc tệp đã khóa.'
+        except (OSError,ValueError) as e: state='missing'; text=str(e)
+        self.state=state
+        status,color={'empty':('CHƯA CHỌN THƯ MỤC','soft'),'locked':('ĐÃ KHÓA','orange'),'open':('ĐÃ MỞ KHÓA','green'),'conflict':('CẦN KIỂM TRA','red'),'missing':('KHÔNG KHẢ DỤNG','red')}[state]
+        self.status.configure(text='● '+status,fg=COL[color]); self.detail.configure(text=text)
+        self.saved.configure(text='● Đã lưu mật khẩu khi khóa' if saved else 'Chưa lưu mật khẩu',fg=COL['green'] if saved else COL['soft'])
+        selected=self.folder.get().strip(); self.current.configure(text='Đang chọn: '+(selected if len(selected)<=65 else '…'+selected[-64:]) if selected else 'Chưa chọn đường dẫn')
+        for b in self.buttons: b.enable(not self.busy)
+        for e in self.inputs: e.configure(state='disabled' if self.busy else 'normal',disabledbackground=COL['field'],disabledforeground=COL['soft'])
+        self.check.configure(state='disabled' if self.busy else 'normal')
+        self.lock_btn.enable(not self.busy and state=='open'); self.unlock_btn.enable(not self.busy and state=='locked'); self.open_btn.enable(not self.busy and state=='open'); self.forget_btn.enable(not self.busy and saved); self.change_btn.enable(not self.busy and saved and state in ('open','locked'))
+    def change_password(self):
+        try:
+            if self.busy: return
+            self.refresh()
+            p,a,r=paths(self.folder.get()); state=self.state
+            saved=self.settings['passwords'].get(path_key(p))
+            if not saved or state not in ('open','locked'): return
+            if state=='locked':
+                ThemedMessageDialog(self.root, title='Yêu cầu mở khóa',
+                    message='Thư mục đang được khóa. Vui lòng mở khóa bằng mật khẩu hiện tại trước khi đổi mật khẩu.',
+                    tone='orange').show()
+                return
+            result=ChangePasswordDialog(self.root).show()
+            if result is None: return
+            old,new=result
+            settings=self.capture(); settings['folder']=str(p)
+            self.password.set(''); self.busy=True; self.refresh()
+            def report(text): self.events.put(('log',text))
+            def task():
+                try:
+                    if not p.is_dir() or exists(a) or exists(r): raise ValueError('Trạng thái thư mục đã thay đổi. Hãy mở khóa trước khi đổi mật khẩu.')
+                    if dpapi(base64.b64decode(saved),True).decode('utf-8') != old:
+                        raise ValueError('Mật khẩu hiện tại không đúng.')
+                    if len(new)<8 or new==old: raise ValueError('Mật khẩu mới phải khác mật khẩu hiện tại và có ít nhất 8 ký tự.')
+                    settings['passwords'][path_key(p)]=base64.b64encode(dpapi(new.encode('utf-8'))).decode('ascii')
+                    if not p.is_dir() or exists(a) or exists(r): raise ValueError('Trạng thái thư mục đã thay đổi. Hãy mở khóa trước khi đổi mật khẩu.')
+                    save_settings(settings)
+                    report('Đã đổi mật khẩu cho lần khóa tiếp theo.')
+                    self.events.put(('done',('change',None,settings['folder'])))
+                except Exception as e:
+                    self.events.put(('done',('change',str(e),None)))
+            threading.Thread(target=task,daemon=False).start()
+        except Exception as e:
+            self.busy=False; self.refresh()
+            ThemedMessageDialog(self.root,title='Không thể đổi mật khẩu',message=str(e),tone='red').show()
+    def forget(self):
+        try:
+            p,_,_=paths(self.folder.get())
+            if ThemedMessageDialog(self.root, title='Xóa mật khẩu đã lưu?', message='Thao tác này chỉ xóa mật khẩu đã lưu trong FileLock, không đổi mật khẩu của tệp đã khóa. Hãy chắc chắn rằng bạn vẫn nhớ mật khẩu.', tone='orange', button='XÓA', confirm=True).show():
+                self.settings['passwords'].pop(path_key(p),None); self.persist(); self.refresh(); self.log('Đã xóa mật khẩu đã lưu.')
+        except Exception as e: messagebox.showerror(APP,str(e),parent=self.root)
+    def lock(self):
+        try:
+            p,a,r=paths(self.folder.get()); saved=self.settings['passwords'].get(path_key(p)); password=None
+            if saved:
+                try: password=dpapi(base64.b64decode(saved),True).decode('utf-8')
+                except Exception: raise ValueError('Không đọc được mật khẩu đã lưu. Hãy xóa mục mật khẩu đã lưu và thiết lập lại khi thư mục đang mở.')
+            else:
+                password=self.password.get() or PasswordDialog(self.root,title='Tạo mật khẩu mới',message='Thiết lập mật khẩu cho thư mục này. Mật khẩu sẽ được lưu lại để những lần khóa sau không cần nhập lại.',confirm=True,min_length=8).show()
+                if password is None: return
+            self.start('lock',p,a,r,password)
+        except Exception as e: messagebox.showerror(APP,str(e),parent=self.root)
+    def unlock(self):
+        try:
+            p,a,r=paths(self.folder.get()); password=self.password.get()
+            if not password: password=PasswordDialog(self.root,title='Mở khóa FileLock',message='Nhập mật khẩu để giải mã và khôi phục thư mục.',confirm=False,min_length=1).show()
+            if not password: return
+            self.start('unlock',p,a,r,password)
+        except Exception as e: messagebox.showerror(APP,str(e),parent=self.root)
+    def start(self,action,p,a,r,password):
+        settings=self.capture(); settings['folder']=str(p); self.password.set(''); self.busy=True; self.refresh()
+        def report(text): self.events.put(('log',text))
+        def remember():
+            settings['passwords'][path_key(p)]=base64.b64encode(dpapi(password.encode('utf-8'))).decode('ascii'); save_settings(settings)
+        def task():
+            try:
+                (lock_folder if action=='lock' else unlock_folder)(p,a,r,password,remember,report)
+                self.events.put(('done',(action,None,str(a if action=='lock' else p))))
+            except InvalidTag: self.events.put(('done',(action,'Mật khẩu không đúng hoặc dữ liệu mã hóa đã bị thay đổi.',None)))
+            except Exception as e: self.events.put(('done',(action,str(e),None)))
+        threading.Thread(target=task,daemon=False).start()
+    def poll(self):
+        try:
+            while True:
+                kind,data=self.events.get_nowait()
+                if kind=='log': self.log(data)
+                else:
+                    action,error,result_path=data; self.busy=False; self.settings=load_settings() or self.settings; self.settings.setdefault('passwords',{})
+                    if error is not None:
+                        self.refresh()
+                        self.log('Lỗi: '+error); ThemedMessageDialog(self.root, title={'change':'Không thể hoàn tất đổi mật khẩu','lock':'Không thể khóa','unlock':'Không thể mở khóa'}.get(action,'Lỗi FileLock'), message=error+'\n\nNếu còn bản .lock-recovery hoặc cả thư mục và tệp mã hóa, hãy giữ lại tất cả để kiểm tra.', tone='red').show()
+                    else:
+                        # Only publish the new path after the worker has completed successfully.
+                        self.folder.set(result_path)  # path_changed refreshes status and selected path.
+                        try: self.persist()
+                        except OSError as e: self.log('Không lưu được đường dẫn mới: '+str(e))
+                        if action=='unlock' and self.auto.get(): self.launch()
+        except queue.Empty: pass
+        self.root.after(100,self.poll)
+    def open_folder(self):
+        try: os.startfile(str(paths(self.folder.get())[0]))
+        except Exception as e: messagebox.showerror(APP,str(e),parent=self.root)
+    def launch(self):
+        try:
+            args=chrome_args(find_chrome(self.chrome.get()),self.profile.get()); self.persist(); subprocess.Popen(args); self.log('Đã gửi lệnh mở Chrome Profile.')
+        except Exception as e:
+            ThemedMessageDialog(self.root, title='Không thể mở Chrome Profile', message=str(e), tone='red').show()
+    def close(self):
+        if self.busy: messagebox.showinfo(APP,'Đang xử lý dữ liệu. Không đóng ứng dụng lúc này.',parent=self.root); return
+        try: self.persist()
+        except Exception as e:
+            if not messagebox.askyesno(APP,f'Không lưu được cấu hình: {e}\nVẫn thoát?',parent=self.root): return
+        self.root.destroy()
+
+
+def main():
+    root=tk.Tk(); root.withdraw()
+    if os.name!='nt': messagebox.showerror(APP,'FileLock được thiết kế cho Windows 10/11.',parent=root); root.destroy(); return
+    # Use the bundled icon for the main window and inherited dialog icons.
+    icon = resource_path('FileLock.ico')
+    if icon.is_file():
+        try: root.iconbitmap(default=str(icon))
+        except tk.TclError: pass  # Keep running if the icon cannot be loaded.
+    if Cipher is None: messagebox.showerror(APP,'Thiếu thư viện cryptography. Chạy: python -m pip install cryptography',parent=root); root.destroy(); return
+    # Single instance to prevent overlapping transactions and configuration writes.
+    import msvcrt
+    p=cfg_path().parent; p.mkdir(parents=True,exist_ok=True); handle=(p/'instance.lock').open('a+b')
+    try:
+        handle.seek(0); msvcrt.locking(handle.fileno(),msvcrt.LK_NBLCK,1)
+    except OSError:
+        messagebox.showinfo(APP,'FileLock đang chạy.',parent=root); root.destroy(); handle.close(); return
+    try:
+        root.deiconify(); App(root); root.mainloop()
+    finally: handle.close()
+
+
+if __name__=='__main__': main()
