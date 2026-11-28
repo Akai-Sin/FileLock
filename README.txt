@@ -100,3 +100,45 @@ khóa lại và khôi phục dữ liệu bằng mật khẩu mới.
      khóa 1,660 -> 1,144 giây; mở khóa 2,286 -> 1,121 giây. Đây chỉ là một phép đo
      nhỏ, không cam kết tăng tốc trên Windows. Chưa kiểm tra Windows API theo handle,
      nhận diện ổ, DPAPI hoặc build EXE thực tế. Luôn thử trên bản sao trước.
+
+7. Bảo vệ chống xóa (tự động, không thay đổi giao diện):
+   - Sau khi xác thực bản mã hóa và trước khi xóa thư mục gốc, FileLock giữ handle
+     đọc trên tệp .lock bằng CreateFileW (chỉ FILE_SHARE_READ), chặn mở handle ghi/xóa
+     không tương thích. Tệp được giữ kể cả khi chọn đường dẫn khác trong ứng dụng.
+   - Trên NTFS, đặt thuộc tính Read-only và thêm ACE từ chối DELETE, WRITE_DATA,
+     APPEND_DATA, WRITE_EA, WRITE_ATTRIBUTES cho Everyone vào DACL của riêng tệp .lock.
+     Giữ các ACE gốc, bảo vệ DACL khỏi kế thừa mới, không thay chủ sở hữu, không sửa
+     ACL thư mục cha hay các tệp khác. Kiểm tra quyền đọc và WRITE_DAC của tài khoản
+     hiện tại trước khi xóa thư mục gốc. Thông thường không cần chạy Administrator;
+     nếu quyền không đủ, dừng trước khi xóa nguồn và thông báo lỗi.
+   - Lưu ACL gốc, trạng thái kế thừa, thuộc tính chỉ đọc và nhận dạng tệp trong
+     %LOCALAPPDATA%\FileLock\archive_protection.json (không chứa mật khẩu). Không xóa
+     tệp cấu hình này. Khi mở app, tái giữ handle cho các tệp NTFS đã ghi nhận nếu
+     nhận dạng còn khớp. Tệp .lock cũ chỉ được giữ handle khi chọn/mở khóa; để áp dụng
+     ACL tự động, hãy mở khóa rồi khóa lại. Ổ không hỗ trợ NTFS chỉ dùng handle trong
+     phiên chạy, có thông báo trong nhật ký; không có bảo vệ ACL bền vững trên ổ đó.
+   - Mật khẩu sai hoặc lỗi xác thực không gỡ bảo vệ. Chỉ sau khi xác thực đủ hai
+     lượt và thư mục đã được khôi phục, app phục hồi ACL gốc, bỏ Read-only nếu cần,
+     nhả handle và dùng DELETE handle có kiểm tra nhận dạng để xóa tệp đã giải mã.
+     Nếu không xóa được, cố khôi phục ACL/Read-only và giữ handle. Nếu cả hai bản
+     tồn tại, giữ lại cả hai và kiểm tra; nếu ACL bị sửa ngoài app thì không tự ghi
+     đè. Lỗi thiết lập ACL NTFS giữ cả thư mục nguồn và bản mã hóa đã xác thực.
+   - Giới hạn: ACL không phải bảo vệ chống xóa tuyệt đối. Chủ sở hữu, Administrator
+     và phần mềm chạy dưới cùng tài khoản có thể đổi ACL; quyền DELETE_CHILD của thư
+     mục cha cũng có thể cho phép xóa dù tệp bị deny DELETE. Read-only bổ sung bảo vệ
+     khỏi xóa nhầm nhưng không tuyệt đối. Handle chỉ có hiệu lực khi FileLock đang
+     chạy; có thể bị mất nếu app bị đóng/kill hoặc Windows khởi động lại. ACL/Read-only
+     vẫn tồn tại trên NTFS khi đóng app, trừ khi bị thay đổi hoặc tệp bị xóa bằng quyền
+     khác. Không bảo vệ khỏi format, hỏng ổ đĩa, truy cập ngoại tuyến hoặc admin.
+   - Nếu mất hồ sơ ACL hay chuyển sang tài khoản/máy khác, mật khẩu vẫn giải mã được
+     dữ liệu nếu có quyền đọc; việc xóa tệp cũ có thể cần chủ sở hữu/admin xử lý.
+     Cách khôi phục an toàn: sao chép tệp .lock sang thư mục riêng có quyền ghi, mở
+     bản sao bằng mật khẩu đúng, kiểm tra đầy đủ dữ liệu; giữ bản gốc cho đến khi xác
+     nhận xong. Không tự reset quyền của thư mục cha hoặc toàn bộ ổ đĩa.
+   - Kiểm thử cập nhật: 11 bài kiểm tra Linux (round-trip, tương thích bản trước,
+     lỗi ACL/xóa mô phỏng, mật khẩu sai, dữ liệu sửa, cấu trúc ACL) và 7 bài kiểm tra
+     logic bảo vệ với Windows API mô phỏng đã đạt. Chưa thực thi CreateFileW,
+     Get/SetSecurityInfo, FileBasicInfo, FileDispositionInfo hay build EXE trên Windows.
+     Trước khi dùng dữ liệu thật, hãy khóa thư mục thử trên NTFS, thử xóa/đổi tên/ghi
+     đè bằng Explorer, thử đóng app và mở lại, nhập sai mật khẩu rồi nhập đúng,
+     kiểm tra nội dung khôi phục. Luôn giữ bản sao lưu độc lập.

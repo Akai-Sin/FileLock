@@ -149,6 +149,337 @@ def paths(text):
     return p, Path(str(p) + SUFFIX), Path(str(p) + RECOVERY)
 
 
+# Windows file-level protection. No directory ACLs or services are modified.
+# The owner/administrator can still override NTFS permissions; a parent with
+# DELETE_CHILD may also bypass the file's DELETE restriction.
+PROTECT_DENY = 0x00010000 | 0x0002 | 0x0004 | 0x0010 | 0x0100
+WORLD_SID = bytes.fromhex('010100000000000100000000')  # S-1-1-0 (Everyone)
+
+
+def acl_with_protection(original):
+    """Prepend an explicit deny ACE; retain the original ACEs byte for byte."""
+    ace = struct.pack('<BBHI', 1, 0, 8 + len(WORLD_SID), PROTECT_DENY) + WORLD_SID
+    if original is None:  # NULL DACL originally grants all rights.
+        allow = struct.pack('<BBHI', 0, 0, 8 + len(WORLD_SID), 0x001f01ff) + WORLD_SID
+        rev, count, body = 2, 1, allow
+    else:
+        rev, _, size, count, _ = struct.unpack_from('<BBHHH', original)
+        if rev not in (2, 4) or size != len(original): raise ValueError('ACL NTFS không hợp lệ.')
+        pos = 8
+        for _ in range(count):
+            if pos + 4 > size: raise ValueError('ACL NTFS bị cắt ngắn.')
+            n = struct.unpack_from('<H', original, pos + 2)[0]
+            if n < 4 or n % 4 or pos + n > size: raise ValueError('ACE NTFS không hợp lệ.')
+            pos += n
+        body = original[8:pos]
+    body = ace + body
+    if len(body) + 8 > 65535: raise ValueError('ACL NTFS quá lớn.')
+    return struct.pack('<BBHHH', rev, 0, len(body) + 8, count + 1, 0) + body
+
+
+def acl_aces(acl):
+    # Compare actual ACEs, not reserved bytes or unused ACL allocation space.
+    if acl is None: return None
+    rev, _, size, count, _ = struct.unpack_from('<BBHHH', acl)
+    if size != len(acl): raise ValueError('ACL NTFS không hợp lệ.')
+    result = []; pos = 8
+    for _ in range(count):
+        if pos + 4 > size: raise ValueError('ACL NTFS bị cắt ngắn.')
+        n = struct.unpack_from('<H', acl, pos + 2)[0]
+        if n < 4 or n % 4 or pos+n > size: raise ValueError('ACE NTFS không hợp lệ.')
+        result.append(acl[pos:pos+n]); pos += n
+    return tuple(result)
+
+
+class WinArchiveProtection:
+    """Owns read-only sharing handles and durable, reversible file ACL records."""
+    READ = 0x80000000
+    READ_CONTROL = 0x20000
+    WRITE_DAC = 0x40000
+    READ_ATTR = 0x80
+    WRITE_ATTR = 0x100
+    DELETE = 0x10000
+    DACL = 4
+    PROTECTED = 0x80000000
+    UNPROTECTED = 0x20000000
+    READONLY = 1
+
+    class Info(ctypes.Structure):
+        _fields_ = [('attrs', wintypes.DWORD), ('creation', wintypes.FILETIME),
+                    ('access', wintypes.FILETIME), ('write', wintypes.FILETIME),
+                    ('volume', wintypes.DWORD), ('sizehi', wintypes.DWORD),
+                    ('sizelo', wintypes.DWORD), ('links', wintypes.DWORD),
+                    ('indexhi', wintypes.DWORD), ('indexlo', wintypes.DWORD)]
+
+    class Basic(ctypes.Structure):
+        _fields_ = [('creation', ctypes.c_int64), ('access', ctypes.c_int64),
+                    ('write', ctypes.c_int64), ('change', ctypes.c_int64),
+                    ('attrs', wintypes.DWORD)]
+
+    def __init__(self):
+        self.lock = threading.RLock(); self.handles = {}
+        self.record_path = cfg_path().with_name('archive_protection.json')
+        self.records = {}
+        self.record_error = None
+        try:
+            if self.record_path.exists():
+                self.records = json.loads(self.record_path.read_text(encoding='utf-8'))
+                if not isinstance(self.records, dict): raise ValueError('Cấu hình bảo vệ không hợp lệ.')
+        except (OSError, ValueError) as e:
+            self.records = {}; self.record_error = str(e)
+        k = ctypes.WinDLL('kernel32', use_last_error=True)
+        a = ctypes.WinDLL('advapi32', use_last_error=True)
+        ptr = ctypes.c_void_p; pp = ctypes.POINTER(ptr); dw = wintypes.DWORD
+        def bind(dll, name, restype, *args):
+            fn = getattr(dll, name); fn.argtypes = args; fn.restype = restype; return fn
+        self.create = bind(k, 'CreateFileW', wintypes.HANDLE, wintypes.LPCWSTR, dw, dw, ptr, dw, dw, wintypes.HANDLE)
+        self.close_handle = bind(k, 'CloseHandle', wintypes.BOOL, wintypes.HANDLE)
+        self.get_info = bind(k, 'GetFileInformationByHandle', wintypes.BOOL, wintypes.HANDLE, ctypes.POINTER(self.Info))
+        self.set_info = bind(k, 'SetFileInformationByHandle', wintypes.BOOL, wintypes.HANDLE, ctypes.c_int, ptr, dw)
+        self.volume_info = bind(k, 'GetVolumeInformationByHandleW', wintypes.BOOL, wintypes.HANDLE, wintypes.LPWSTR, dw, ctypes.POINTER(dw), ctypes.POINTER(dw), ctypes.POINTER(dw), wintypes.LPWSTR, dw)
+        self.get_security = bind(a, 'GetSecurityInfo', dw, wintypes.HANDLE, ctypes.c_int, dw, pp, pp, pp, pp, pp)
+        self.set_security = bind(a, 'SetSecurityInfo', dw, wintypes.HANDLE, ctypes.c_int, dw, ptr, ptr, ptr, ptr)
+        self.get_control = bind(a, 'GetSecurityDescriptorControl', wintypes.BOOL, ptr, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(dw))
+        self.valid_acl = bind(a, 'IsValidAcl', wintypes.BOOL, ptr)
+        self.local_free = bind(k, 'LocalFree', ptr, ptr)
+
+    def _open(self, p, access, share=1):
+        # FILE_FLAG_OPEN_REPARSE_POINT, OPEN_EXISTING. Do not follow symlinks.
+        h = self.create(str(p), access, share, None, 3, 0x00200000, None)
+        if h == ctypes.c_void_p(-1).value: raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            info = self._info(h)
+            if info.attrs & (0x400 | 0x10) or info.links != 1:
+                raise ValueError('Không bảo vệ tệp liên kết, junction hoặc hardlink.')
+            return h
+        except BaseException:
+            self.close_handle(h); raise
+
+    def _info(self, h):
+        i = self.Info()
+        if not self.get_info(h, ctypes.byref(i)): raise ctypes.WinError(ctypes.get_last_error())
+        return i
+
+    def _identity(self, h):
+        i = self._info(h)
+        return ':'.join(f'{v:08x}' for v in (i.volume, i.indexhi, i.indexlo, i.creation.dwHighDateTime, i.creation.dwLowDateTime))
+
+    def _is_ntfs(self, h):
+        fs = ctypes.create_unicode_buffer(64); flags = wintypes.DWORD()
+        if not self.volume_info(h, None, 0, None, None, ctypes.byref(flags), fs, len(fs)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return fs.value.upper() == 'NTFS' and bool(flags.value & 8)  # FILE_PERSISTENT_ACLS
+
+    def _acl(self, h):
+        acl, sd = ctypes.c_void_p(), ctypes.c_void_p()
+        err = self.get_security(h, 1, self.DACL, None, None, ctypes.byref(acl), None, ctypes.byref(sd))
+        if err: raise ctypes.WinError(err)
+        try:
+            control = wintypes.WORD(); rev = wintypes.DWORD()
+            if not self.get_control(sd, ctypes.byref(control), ctypes.byref(rev)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not acl.value: data = None
+            else:
+                if not self.valid_acl(acl): raise ValueError('ACL NTFS không hợp lệ.')
+                size = struct.unpack_from('<H', ctypes.string_at(acl, 8), 2)[0]
+                data = ctypes.string_at(acl, size)
+            return data, bool(control.value & 0x1000)  # SE_DACL_PROTECTED
+        finally:
+            if sd.value: self.local_free(sd)
+
+    def _set_acl(self, h, acl, protected):
+        buf = ctypes.create_string_buffer(acl) if acl is not None else None
+        if buf is not None and not self.valid_acl(buf): raise ValueError('ACL NTFS không hợp lệ.')
+        err = self.set_security(h, 1, self.DACL | (self.PROTECTED if protected else self.UNPROTECTED), None, None, buf, None)
+        if err: raise ctypes.WinError(err)
+
+    def _readonly(self, h, value):
+        attrs = self._info(h).attrs
+        if bool(attrs & self.READONLY) == value: return
+        # FILE_BASIC_INFO: zero times leave timestamps unchanged. NORMAL is exclusive.
+        # Only set flags accepted by FileBasicInfo, preserve other settable attributes.
+        # Archive created by FileLock is a normal file, not compressed/encrypted by this call.
+        attrs = attrs & ~0x80
+        attrs = (attrs | 1) if value else (attrs & ~1)
+        # Strip flags not settable through FileBasicInfo (compression, sparse, etc.).
+        attrs &= 0x00003127  # READONLY,HIDDEN,SYSTEM,ARCHIVE,TEMPORARY,OFFLINE,NOT_CONTENT_INDEXED
+        basic = self.Basic(0, 0, 0, 0, attrs or 0x80)
+        if not self.set_info(h, 0, ctypes.byref(basic), ctypes.sizeof(basic)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    @staticmethod
+    def _encode(data): return None if data is None else base64.b64encode(data).decode('ascii')
+    @staticmethod
+    def _decode(data): return None if data is None else base64.b64decode(data, validate=True)
+
+    def _save(self):
+        if self.record_error: raise RuntimeError('Không đọc được hồ sơ ACL cũ; giữ nguyên tệp cấu hình: '+self.record_error)
+        p = self.record_path; p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix='protection-', dir=p.parent)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump(self.records, f, ensure_ascii=False, indent=2); f.flush(); os.fsync(f.fileno())
+            os.replace(tmp, p)
+        finally:
+            if os.path.exists(tmp): os.unlink(tmp)
+
+    def hold(self, p):
+        """No FILE_SHARE_WRITE or FILE_SHARE_DELETE; allows ordinary reads."""
+        with self.lock:
+            key = path_key(p)
+            if key in self.handles: return self.handles[key][1]
+            h = self._open(p, self.READ)
+            try:
+                with p.open('rb') as f:
+                    if f.read(len(MAGIC)) != MAGIC: raise ValueError('Tệp FileLock không hợp lệ.')
+                ident = self._identity(h)
+                self.handles[key] = (h, ident)
+                return ident
+            except BaseException:
+                self.close_handle(h); raise
+
+    def _release(self, p):
+        held = self.handles.pop(path_key(p), None)
+        if held: self.close_handle(held[0])
+
+    def close(self):
+        with self.lock:
+            for h, _ in self.handles.values(): self.close_handle(h)
+            self.handles.clear()
+
+    def restore_handles(self, report):
+        if self.record_error: report('Không đọc được hồ sơ ACL: '+self.record_error)
+        with self.lock:
+            for ident, record in list(self.records.items()):
+                try:
+                    p = Path(record['path'])
+                    if p.suffix.lower() != SUFFIX or not p.is_file() or reparse(p.lstat()): continue
+                    folder, archive, _ = paths(str(p))
+                    if path_key(archive) != path_key(p): continue
+                    actual = self.hold(p)
+                    if actual != ident:
+                        self._release(p); report('Tệp .lock đã thay đổi vị trí hoặc nhận dạng: '+str(p))
+                except Exception as e: report('Không giữ được handle cho tệp đã khóa: '+str(e))
+
+    def protect_new(self, p, report):
+        """Called only after ciphertext verification, BEFORE removing source."""
+        with self.lock:
+            ident = self.hold(p)
+            h = self.handles[path_key(p)][0]
+            if not self._is_ntfs(h):
+                # No persistent ACL claim on unsupported volumes. Keep handle for this session.
+                report('Ổ đĩa không hỗ trợ bảo vệ NTFS; chỉ giữ tệp khi FileLock đang chạy.')
+                return
+            m = self._open(p, self.READ_CONTROL | self.WRITE_DAC | self.READ_ATTR | self.WRITE_ATTR)
+            original = None; recorded = False
+            try:
+                if self._identity(m) != ident: raise RuntimeError('Nhận dạng tệp .lock thay đổi.')
+                original, was_protected = self._acl(m)
+                was_readonly = bool(self._info(m).attrs & self.READONLY)
+                new = acl_with_protection(original)
+                record = {'path': str(p), 'original': self._encode(original), 'original_protected': was_protected,
+                          'original_readonly': was_readonly, 'applied': self._encode(new), 'applied_protected': True}
+                if ident in self.records: raise RuntimeError('Tệp trùng nhận dạng với hồ sơ bảo vệ cũ.')
+                self.records[ident] = record
+                try: self._save()
+                except BaseException: self.records.pop(ident, None); raise
+                recorded = True
+                # Metadata handle already has permission, before deny ACE takes effect.
+                self._readonly(m, True)
+                self._set_acl(m, new, True)
+                actual, protected = self._acl(m)
+                if (not protected or not acl_aces(actual) or acl_aces(actual)[0] != acl_aces(new)[0]
+                        or not self._info(m).attrs & self.READONLY):
+                    raise RuntimeError('Windows không xác nhận ACL hoặc thuộc tính chỉ đọc.')
+                # Make sure the current account can still read and later restore the DACL.
+                check = self._open(p, self.READ | self.READ_CONTROL | self.WRITE_DAC)
+                try:
+                    if self._identity(check) != ident: raise RuntimeError('Nhận dạng tệp .lock thay đổi.')
+                finally: self.close_handle(check)
+                record['applied'] = self._encode(actual); record['applied_protected'] = protected
+                self._save()
+            except BaseException as e:
+                if recorded:
+                    try:
+                        self._set_acl(m, original, was_protected); self._readonly(m, was_readonly)
+                        self.records.pop(ident, None)
+                        try: self._save()
+                        except BaseException: self.records[ident] = record; raise
+                    except Exception as rollback:
+                        raise RuntimeError(f'Không thiết lập được bảo vệ ({e}); không hoàn tác được ACL ({rollback}). Giữ cả thư mục và tệp .lock.') from e
+                raise RuntimeError(f'Không thiết lập được bảo vệ NTFS: {e}. Giữ nguyên thư mục gốc và tệp .lock. Kiểm tra quyền sở hữu hoặc chạy với quyền phù hợp.') from e
+            finally: self.close_handle(m)
+
+    def delete_verified(self, p, report):
+        """Only call AFTER both authentication passes and successful restore publish."""
+        with self.lock:
+            ident = self.hold(p); record = self.records.get(ident)
+            m = None; original_state = None; changed = False; removed = False
+            try:
+                held = self.handles[path_key(p)][0]
+                readonly = bool(self._info(held).attrs & self.READONLY)
+                if record:
+                    m = self._open(p, self.READ_CONTROL | self.WRITE_DAC | self.READ_ATTR)
+                    if self._identity(m) != ident: raise RuntimeError('Nhận dạng tệp .lock thay đổi.')
+                    actual, protected = self._acl(m)
+                    original = self._decode(record['original']); applied = self._decode(record['applied'])
+                    old_state = (acl_aces(original), bool(record['original_protected']))
+                    new_state = (acl_aces(applied), bool(record['applied_protected']))
+                    if (acl_aces(actual), protected) not in (old_state, new_state):
+                        raise RuntimeError('ACL của tệp đã được sửa bên ngoài. Không tự ghi đè quyền truy cập.')
+                    original_state = (actual, protected, readonly)
+                    changed = True
+                    self._set_acl(m, original, bool(record['original_protected']))
+                    self.close_handle(m); m = None
+                # Copied/legacy read-only archives can be cleared only after successful authentication.
+                if readonly:
+                    m = self._open(p, self.READ_ATTR | self.WRITE_ATTR)
+                    if self._identity(m) != ident: raise RuntimeError('Nhận dạng tệp .lock thay đổi.')
+                    changed = True; self._readonly(m, False)
+                    self.close_handle(m); m = None
+                verified_info = self._info(held)
+                signature = (verified_info.sizehi, verified_info.sizelo, verified_info.write.dwHighDateTime, verified_info.write.dwLowDateTime)
+                self._release(p)
+                # Request DELETE on the verified file itself, then check identity before marking it.
+                d = self._open(p, self.DELETE | self.READ_ATTR)
+                try:
+                    after = self._info(d)
+                    if self._identity(d) != ident or (after.sizehi, after.sizelo, after.write.dwHighDateTime, after.write.dwLowDateTime) != signature:
+                        raise RuntimeError('Tệp .lock đã bị thay thế hoặc thay đổi; không xóa.')
+                    flag = ctypes.c_ubyte(1)  # FILE_DISPOSITION_INFO.DeleteFile is BOOLEAN.
+                    if not self.set_info(d, 4, ctypes.byref(flag), ctypes.sizeof(flag)):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    removed = True
+                finally: self.close_handle(d)
+            except BaseException as e:
+                if m is not None: self.close_handle(m); m = None
+                if not removed:
+                    try:
+                        if self.hold(p) != ident:
+                            self._release(p); raise RuntimeError('Tệp đã thay đổi; không sửa ACL của tệp thay thế.')
+                        if changed:
+                            access = self.READ_ATTR | self.WRITE_ATTR
+                            if original_state: access |= self.READ_CONTROL | self.WRITE_DAC
+                            m = self._open(p, access)
+                            try:
+                                if self._identity(m) != ident: raise RuntimeError('Tệp đã thay đổi.')
+                                if original_state:
+                                    self._readonly(m, original_state[2]); self._set_acl(m, original_state[0], original_state[1])
+                                else: self._readonly(m, readonly)
+                            finally: self.close_handle(m); m = None
+                    except Exception as rollback:
+                        report('Không khôi phục được bảo vệ tệp .lock: '+str(rollback))
+                raise RuntimeError(f'Đã khôi phục thư mục nhưng không xóa được tệp .lock: {e}. Giữ lại cả hai bản, không ghi đè.') from e
+            finally:
+                if m is not None: self.close_handle(m)
+            if record and removed:
+                self.records.pop(ident, None)
+                try: self._save()
+                except Exception as e:
+                    self.records[ident] = record
+                    report('Không dọn được hồ sơ ACL cũ: '+str(e))
+
+
 class StreamInfo(ctypes.Structure):
     _fields_ = [('size', ctypes.c_longlong), ('name', wintypes.WCHAR * 296)]
 
@@ -586,7 +917,7 @@ def cleanup_tree(p):
     shutil.rmtree(p, onerror=retry)
 
 
-def lock_folder(folder, archive, recovery, password, remember, report):
+def lock_folder(folder, archive, recovery, password, remember, report, protection=None):
     if not folder.is_dir() or exists(archive) or exists(recovery): raise ValueError('Trạng thái thư mục không cho phép khóa.')
     report('Đang kiểm tra tính toàn vẹn dữ liệu…')
     workers = scan_workers(folder)
@@ -635,6 +966,7 @@ def lock_folder(folder, archive, recovery, password, remember, report):
         if snapshot(folder, True, workers, tuner) != before: raise RuntimeError('Thư mục đã thay đổi, hãy đóng ứng dụng đang sử dụng rồi thử lại.')
         remember()  # Persist the password before any plaintext is removed.
         move_new(tmp, archive)
+        if protection is not None: protection.protect_new(archive, report)
         # A verified archive is now safely in place. Stage the source before deletion.
         move_new(folder, recovery)
         if snapshot(recovery, True, workers, tuner) != before:
@@ -655,8 +987,9 @@ def safe_member(name):
     return parts
 
 
-def unlock_folder(folder, archive, recovery, password, remember, report):
+def unlock_folder(folder, archive, recovery, password, remember, report, protection=None):
     if exists(folder) or exists(recovery) or not archive.is_file() or reparse(archive.lstat()): raise ValueError('Trạng thái thư mục không cho phép mở khóa.')
+    if protection is not None: protection.hold(archive)
     report('Đang kiểm tra mật khẩu và tính toàn vẹn…')
     block = io_block(archive, archive.stat().st_size)
     keys = OperationKeys(password)
@@ -709,7 +1042,8 @@ def unlock_folder(folder, archive, recovery, password, remember, report):
         try: remember()
         except Exception as e: report('Không lưu được mật khẩu cho lần sau: '+str(e))
         move_new(stage, folder); published = True
-        archive.unlink()
+        if protection is not None: protection.delete_verified(archive, report)
+        else: archive.unlink()
         report('Đã mở khóa thư mục.')
     finally:
         if not published and exists(stage): cleanup_tree(stage)
@@ -1441,6 +1775,8 @@ class App:
     def __init__(self, root):
         self.root=root; root.title(APP); root.geometry('1060x930'); root.minsize(940,650); root.configure(bg=COL['bg'])
         self.settings=load_settings(); self.settings.setdefault('passwords', {})
+        self.protection = WinArchiveProtection() if os.name == 'nt' else None
+        self.guard_attempts = set()
         if not isinstance(self.settings['passwords'],dict): self.settings['passwords']={}
         self.folder=tk.StringVar(value=self.settings.get('folder','')); self.profile=tk.StringVar(value=self.settings.get('profile',''))
         self.chrome=tk.StringVar(value=self.settings.get('chrome','')); self.auto=tk.BooleanVar(value=bool(self.settings.get('auto',False)))
@@ -1453,6 +1789,8 @@ class App:
         self.focused=None
         self.folder.trace_add('write',self.path_changed)
         self.refresh(); self.log('Giao diện đã sẵn sàng. Chọn thư mục và bắt đầu.')
+        if self.protection is not None:
+            self.protection.restore_handles(self.log)
         root.after(100,self.poll); root.after(45,self.animate); root.protocol('WM_DELETE_WINDOW',self.close)
 
     def build(self):
@@ -1623,6 +1961,14 @@ class App:
                 else: state='missing'; text='Không tìm thấy thư mục hoặc tệp đã khóa.'
         except (OSError,ValueError) as e: state='missing'; text=str(e)
         self.state=state
+        if state == 'locked' and not self.busy and self.protection is not None:
+            key = path_key(a)
+            if key not in self.guard_attempts:
+                self.guard_attempts.add(key)
+                try: self.protection.hold(a)
+                except Exception as e: self.log('Không giữ được tệp .lock: '+str(e))
+        elif state == 'open' and not self.busy and self.protection is not None:
+            self.guard_attempts.discard(path_key(a))
         status,color={'empty':('CHƯA CHỌN THƯ MỤC','soft'),'locked':('ĐÃ KHÓA','orange'),'open':('ĐÃ MỞ KHÓA','green'),'conflict':('CẦN KIỂM TRA','red'),'missing':('KHÔNG KHẢ DỤNG','red')}[state]
         self.status.configure(text='● '+status,fg=COL[color]); self.detail.configure(text=text)
         self.saved.configure(text='● Đã lưu mật khẩu khi khóa' if saved else 'Chưa lưu mật khẩu',fg=COL['green'] if saved else COL['soft'])
@@ -1697,7 +2043,7 @@ class App:
             settings['passwords'][path_key(p)]=base64.b64encode(dpapi(password.encode('utf-8'))).decode('ascii'); save_settings(settings)
         def task():
             try:
-                (lock_folder if action=='lock' else unlock_folder)(p,a,r,password,remember,report)
+                (lock_folder if action=='lock' else unlock_folder)(p,a,r,password,remember,report,self.protection)
                 self.events.put(('done',(action,None,str(a if action=='lock' else p))))
             except InvalidTag: self.events.put(('done',(action,'Mật khẩu không đúng hoặc dữ liệu mã hóa đã bị thay đổi.',None)))
             except Exception as e: self.events.put(('done',(action,str(e),None)))
@@ -1733,6 +2079,7 @@ class App:
         try: self.persist()
         except Exception as e:
             if not messagebox.askyesno(APP,f'Không lưu được cấu hình: {e}\nVẫn thoát?',parent=self.root): return
+        if self.protection is not None: self.protection.close()
         self.root.destroy()
 
 
