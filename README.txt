@@ -142,3 +142,27 @@ khóa lại và khôi phục dữ liệu bằng mật khẩu mới.
      Trước khi dùng dữ liệu thật, hãy khóa thư mục thử trên NTFS, thử xóa/đổi tên/ghi
      đè bằng Explorer, thử đóng app và mở lại, nhập sai mật khẩu rồi nhập đúng,
      kiểm tra nội dung khôi phục. Luôn giữ bản sao lưu độc lập.
+
+On-Demand Smart Process Management (Windows)
+   - Chỉ kiểm tra một nhóm nhỏ tệp đặc trưng của Chrome Profile trước khi khóa
+     và trước khi công bố bản mã hóa; không quét toàn bộ tiến trình thường trực.
+   - Khi gặp lỗi truy cập nguồn, thử lại ngắn hạn, sau đó dùng Windows Restart
+     Manager để nhận diện tiến trình giữ tệp nếu có thể. Không tự coi lỗi NTFS
+     là lỗi Chrome. Nếu xác nhận được Chrome trong cùng phiên đăng nhập, hỏi
+     người dùng trước khi yêu cầu Windows đóng bình thường (không force).
+     Chỉ đăng ký PID và thời gian tạo đã xác nhận cho thao tác đóng; không
+     đăng ký tên tệp trong phiên đóng. Cửa sổ dùng chung tiến trình có thể đóng.
+   - Với ứng dụng khác, quyền không đủ, hoặc không xác định được tiến trình:
+     thoát ứng dụng thủ công, kiểm tra quyền truy cập rồi chọn THỬ LẠI.
+     Nếu Chrome không thoát (kể cả chạy ngầm), chọn Exit/Thoát từ menu Chrome
+     hoặc khay hệ thống. Không ép dừng, không đổi cài đặt Chrome, không restart.
+   - Không bỏ qua tệp lỗi. Tối đa ba lượt xử lý xung đột trong bước dò nhanh;
+     nếu gặp lỗi nguồn trong quá trình khóa, có thể bắt đầu lại từ bước quét
+     đầy đủ một lần, nhưng chỉ nếu chưa công bố .lock hoặc tạo .lock-recovery.
+     Nếu không giải phóng được tệp thì dừng. Không tự sửa trạng thái phục hồi.
+   - Các kiểm tra nhanh không bảo đảm phát hiện mọi tiến trình hoặc ngăn tệp
+     được mở lại; giữ nguyên toàn bộ lượt kiểm tra SHA-256, xác thực AES-GCM,
+     fsync và quy trình chống xóa. Không thêm thư viện hoặc tiến trình nền.
+   - Kiểm thử: 17 bài kiểm tra Linux/mô phỏng logic xung đột, 2 chiều tương thích
+     .lock với bản trước đã đạt. Chưa kiểm thử API Restart Manager, Chrome
+     thực tế, popup Tkinter hoặc EXE trên Windows. Hãy thử trên một bản sao.

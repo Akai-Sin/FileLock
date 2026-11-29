@@ -686,7 +686,11 @@ def snapshot(root, hashes=False, workers=None, tuner=None):
         return (False, s.st_size, s.st_mtime_ns, digest)
 
     def inspect_batch(items):
-        return [(name, inspect_file(p)) for name, p in items]
+        rows = []
+        for name, p in items:
+            try: rows.append((name, inspect_file(p)))
+            except OSError as e: raise source_error(e, p)
+        return rows
 
     pool_context = (ThreadPoolExecutor(max_workers=workers, thread_name_prefix='FileLockScan')
                     if workers > 1 else nullcontext(None))
@@ -917,6 +921,239 @@ def cleanup_tree(p):
     shutil.rmtree(p, onerror=retry)
 
 
+
+# On-demand process conflict handling. No background watcher and no forced termination.
+class RMUniqueProcess(ctypes.Structure):
+    _fields_ = [('pid', wintypes.DWORD), ('started', wintypes.FILETIME)]
+
+
+class RMProcessInfo(ctypes.Structure):
+    _fields_ = [('process', RMUniqueProcess), ('app', wintypes.WCHAR * 256),
+                ('service', wintypes.WCHAR * 64), ('kind', ctypes.c_int),
+                ('status', wintypes.ULONG), ('session', wintypes.DWORD),
+                ('restartable', wintypes.BOOL)]
+
+
+@lru_cache(maxsize=1)
+def restart_manager_api():
+    dll = ctypes.WinDLL('Rstrtmgr', use_last_error=True)
+    D, P = wintypes.DWORD, ctypes.POINTER
+    signatures = {
+        'RmStartSession': [P(D), D, wintypes.LPWSTR],
+        'RmEndSession': [D],
+        'RmRegisterResources': [D, wintypes.UINT, P(wintypes.LPCWSTR), wintypes.UINT,
+                                P(RMUniqueProcess), wintypes.UINT, P(wintypes.LPCWSTR)],
+        'RmGetList': [D, P(wintypes.UINT), P(wintypes.UINT), P(RMProcessInfo), P(D)],
+        'RmShutdown': [D, wintypes.ULONG, ctypes.c_void_p],
+    }
+    for name, args in signatures.items():
+        fn = getattr(dll, name); fn.argtypes = args; fn.restype = D
+    return dll
+
+
+class RestartSession:
+    def __enter__(self):
+        self.api = restart_manager_api(); self.handle = wintypes.DWORD()
+        self.key = ctypes.create_unicode_buffer(33)
+        self.check(self.api.RmStartSession(ctypes.byref(self.handle), 0, self.key))
+        return self
+
+    @staticmethod
+    def check(code):
+        if code: raise ctypes.WinError(code)
+
+    def __exit__(self, *_): self.api.RmEndSession(self.handle)
+
+    def register_files(self, paths):
+        names = (wintypes.LPCWSTR * len(paths))(*(str(p) for p in paths))
+        self.check(self.api.RmRegisterResources(self.handle, len(names), names, 0, None, 0, None))
+
+    def register_processes(self, processes):
+        entries = (RMUniqueProcess * len(processes))(*(p.process for p in processes))
+        self.check(self.api.RmRegisterResources(self.handle, 0, None, len(entries), entries, 0, None))
+
+    def list(self):
+        needed, count, reason = wintypes.UINT(), wintypes.UINT(), wintypes.DWORD()
+        rows = None
+        for _ in range(5):
+            code = self.api.RmGetList(self.handle, ctypes.byref(needed), ctypes.byref(count), rows, ctypes.byref(reason))
+            if code == 0: return list(rows[:count.value]) if rows is not None else [], reason.value
+            if code != 234: self.check(code)
+            if needed.value > 1024: raise RuntimeError('Quá nhiều tiến trình đang sử dụng dữ liệu.')
+            count.value = max(needed.value, 1); rows = (RMProcessInfo * count.value)()
+        raise RuntimeError('Danh sách tiến trình thay đổi liên tục.')
+
+    def shutdown(self): self.check(self.api.RmShutdown(self.handle, 0, None))  # NEVER RmForceShutdown
+
+
+def process_identity(row):
+    p = row.process
+    return (p.pid, p.started.dwHighDateTime, p.started.dwLowDateTime)
+
+
+@lru_cache(maxsize=1)
+def conflict_kernel_api():
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    sig = {
+        'CreateFileW': ([wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE], wintypes.HANDLE),
+        'CloseHandle': ([wintypes.HANDLE], wintypes.BOOL),
+        'OpenProcess': ([wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
+        'GetProcessTimes': ([wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4, wintypes.BOOL),
+        'QueryFullProcessImageNameW': ([wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
+        'ProcessIdToSessionId': ([wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
+    }
+    for name, (args, result) in sig.items():
+        fn = getattr(k, name); fn.argtypes = args; fn.restype = result
+    return k
+
+
+def verified_chrome(row):
+    # Only opt in to shutting down verified Chrome processes in our own session.
+    if row.kind not in (0, 1, 2) or row.service or row.process.pid == os.getpid(): return False
+    k = conflict_kernel_api(); session = wintypes.DWORD()
+    if not k.ProcessIdToSessionId(os.getpid(), ctypes.byref(session)) or row.session != session.value: return False
+    h = k.OpenProcess(0x1000, False, row.process.pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h: return False
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not k.GetProcessTimes(h, *(ctypes.byref(t) for t in times)): return False
+        if (times[0].dwHighDateTime, times[0].dwLowDateTime) != process_identity(row)[1:]: return False
+        buf = ctypes.create_unicode_buffer(32768); n = wintypes.DWORD(len(buf))
+        return bool(k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n))) and Path(buf.value).name.casefold() == 'chrome.exe'
+    finally: k.CloseHandle(h)
+
+
+def access_conflict(e):
+    return isinstance(e, PermissionError) or getattr(e, 'winerror', None) in (5, 32, 33)
+
+
+def source_error(e, p):
+    # ctypes errors may not carry a filename; preserve native winerror and errno.
+    if access_conflict(e) and not getattr(e, 'filename', None): e.filename = str(p)
+    return e
+
+
+def source_conflict_path(e, root):
+    if not access_conflict(e) or not getattr(e, 'filename', None): return None
+    try:
+        path = Path(e.filename); path.relative_to(root)
+        if not path.is_absolute() or not path.is_file(): return None
+        # Do not hand a symlink/junction or a path outside the source to Restart Manager.
+        for parent in (path, *path.parents):
+            if reparse(parent.lstat()): return None
+            if parent == root: return path
+    except (ValueError, OSError, TypeError): pass
+    return None
+
+
+def probe_source(path):
+    # A short-lived read handle denying write/delete sharing detects current writers.
+    # This is only a probe, NOT a claim of exclusive ownership for the whole operation.
+    k = conflict_kernel_api()
+    h = k.CreateFileW(str(path), 0x80000000, 1, None, 3, 0x00200000, None)
+    if h == ctypes.c_void_p(-1).value:
+        err = ctypes.WinError(ctypes.get_last_error()); err.filename = str(path); raise err
+    k.CloseHandle(h)
+
+
+def chrome_probe_paths(root):
+    # Only sample known Chrome files, with no recursive pre-scan or process enumeration.
+    candidates = ('Local State', 'Preferences', 'Secure Preferences', 'History',
+                  'Network/Cookies', 'Cache/Cache_Data/data_0', 'Cache/Cache_Data/index')
+    roots = [root]
+    if (root / 'Local State').is_file():
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.name == 'Default' or entry.name.startswith('Profile '):
+                    if entry.is_dir(follow_symlinks=False): roots.append(root / entry.name)
+                if len(roots) >= 33: break
+    if not (root / 'Local State').is_file() and not (root / 'Preferences').is_file(): return
+    for directory in roots:
+        for name in candidates:
+            p = directory / name
+            try:
+                if p.is_file() and source_conflict_path(PermissionError(13, 'probe', str(p)), root): yield p
+            except OSError: pass
+
+
+def diagnose_conflict(path):
+    with RestartSession() as rm:
+        rm.register_files([path]); return rm.list()
+
+
+def request_chrome_shutdown(rows):
+    # Register only approved PID+creation-time identities, never filenames here:
+    # RmShutdown refreshes its resource list internally. New file users must not be targeted.
+    if not rows or not all(verified_chrome(row) for row in rows): return False
+    approved = {process_identity(row) for row in rows}
+    with RestartSession() as rm:
+        rm.register_processes(rows)
+        current, reason = rm.list()
+        if reason or not current or not {process_identity(row) for row in current} <= approved: return False
+        if not all(verified_chrome(row) for row in current): return False
+        rm.shutdown()
+    return True
+
+
+class LockCancelled(Exception): pass
+
+
+def resolve_conflict(path, report, ask):
+    # Retry briefly before doing expensive diagnostics (e.g. transient antivirus access).
+    for delay in (0.15, 0.4):
+        time.sleep(delay)
+        try: probe_source(path); return
+        except OSError as e:
+            if not access_conflict(e): raise
+    try: rows, reason = diagnose_conflict(path)
+    except Exception as e:
+        rows, reason = [], 1; report('Không thể nhận diện tiến trình: '+str(e))
+    display = '\n'.join(f'• {r.app or "Ứng dụng không xác định"} (PID {r.process.pid})' for r in rows[:5])
+    if len(rows) > 5: display += '\n• Và các tiến trình khác.'
+    try: auto = bool(rows and not reason and all(verified_chrome(r) for r in rows))
+    except Exception: auto = False
+    body = f'Tệp đang không thể truy cập: {path.name}\n'
+    body += (display+'\n\n') if display else '\nChưa xác định được tiến trình; có thể do quyền NTFS hoặc ứng dụng khác.\n\n'
+    if auto:
+        body += 'Hãy lưu công việc và tải xuống đang thực hiện. Cho phép Windows yêu cầu Chrome đóng bình thường? Các cửa sổ dùng chung tiến trình có thể đóng.'
+        if not ask('Phát hiện xung đột truy cập', body, 'ĐÓNG CHROME'): raise LockCancelled()
+        try:
+            if not request_chrome_shutdown(rows): report('Không thể yêu cầu đóng Chrome một cách chắc chắn.')
+        except Exception as e: report('Chrome chưa thể đóng an toàn: '+str(e))
+    else:
+        body += 'Hãy thoát ứng dụng đang sử dụng dữ liệu (Chrome: menu Thoát), hoặc kiểm tra quyền truy cập, rồi chọn THỬ LẠI. Không có tiến trình nào bị tự động đóng.'
+        if not ask('Xung đột quyền truy cập', body, 'THỬ LẠI'): raise LockCancelled()
+    for delay in (0, .2, .4, .8, 1.0, 1.0):
+        if delay: time.sleep(delay)
+        try: probe_source(path); return
+        except OSError as e:
+            if not access_conflict(e): raise
+    raise PermissionError(13, 'Tệp vẫn đang được sử dụng hoặc không có quyền truy cập. Hãy thoát hẳn ứng dụng và kiểm tra quyền NTFS', str(path))
+
+
+def lock_with_conflict_management(folder, archive, recovery, password, remember, report, protection, ask):
+    if os.name != 'nt': return lock_folder(folder, archive, recovery, password, remember, report, protection)
+    if not folder.is_dir() or exists(archive) or exists(recovery): raise ValueError('Trạng thái thư mục không cho phép khóa.')
+    handled = 0
+    for path in chrome_probe_paths(folder):
+        try: probe_source(path)
+        except OSError as e:
+            if not access_conflict(e): raise
+            if handled >= 3: raise
+            handled += 1
+            resolve_conflict(path, report, ask)
+    # Restart from a fresh scan at most once. Never retry after publishing an archive
+    # or staging/removing plaintext; those states require manual recovery.
+    try: return lock_folder(folder, archive, recovery, password, remember, report, protection)
+    except OSError as e:
+        path = source_conflict_path(e, folder)
+        if path is None or not folder.is_dir() or exists(archive) or exists(recovery): raise
+        report('Phát hiện xung đột truy cập; đang kiểm tra tiến trình…')
+        resolve_conflict(path, report, ask)
+        report('Đang thực hiện lại từ bước kiểm tra dữ liệu…')
+        return lock_folder(folder, archive, recovery, password, remember, report, protection)
+
+
 def lock_folder(folder, archive, recovery, password, remember, report, protection=None):
     if not folder.is_dir() or exists(archive) or exists(recovery): raise ValueError('Trạng thái thư mục không cho phép khóa.')
     report('Đang kiểm tra tính toàn vẹn dữ liệu…')
@@ -964,6 +1201,10 @@ def lock_folder(folder, archive, recovery, password, remember, report, protectio
         report('Đang xác thực toàn bộ bản mã hóa…')
         if authenticate(tmp, password, block, keys) != expected: raise RuntimeError('Bản mã hóa không khớp, đã hủy khóa.')
         if snapshot(folder, True, workers, tuner) != before: raise RuntimeError('Thư mục đã thay đổi, hãy đóng ứng dụng đang sử dụng rồi thử lại.')
+        # Recheck likely Chrome writers immediately before publishing the archive.
+        # Never close an application or retry from inside the commit stage.
+        if os.name == 'nt':
+            for candidate in chrome_probe_paths(folder): probe_source(candidate)
         remember()  # Persist the password before any plaintext is removed.
         move_new(tmp, archive)
         if protection is not None: protection.protect_new(archive, report)
@@ -2041,10 +2282,16 @@ class App:
         def report(text): self.events.put(('log',text))
         def remember():
             settings['passwords'][path_key(p)]=base64.b64encode(dpapi(password.encode('utf-8'))).decode('ascii'); save_settings(settings)
+        def ask(title, message, button):
+            reply = queue.Queue(maxsize=1)
+            self.events.put(('conflict', (title, message, button, reply)))
+            return reply.get()
         def task():
             try:
-                (lock_folder if action=='lock' else unlock_folder)(p,a,r,password,remember,report,self.protection)
+                if action=='lock': lock_with_conflict_management(p,a,r,password,remember,report,self.protection,ask)
+                else: unlock_folder(p,a,r,password,remember,report,self.protection)
                 self.events.put(('done',(action,None,str(a if action=='lock' else p))))
+            except LockCancelled: self.events.put(('cancelled',None))
             except InvalidTag: self.events.put(('done',(action,'Mật khẩu không đúng hoặc dữ liệu mã hóa đã bị thay đổi.',None)))
             except Exception as e: self.events.put(('done',(action,str(e),None)))
         threading.Thread(target=task,daemon=False).start()
@@ -2053,6 +2300,14 @@ class App:
             while True:
                 kind,data=self.events.get_nowait()
                 if kind=='log': self.log(data)
+                elif kind=='conflict':
+                    title,message,button,reply=data
+                    accepted=False
+                    try: accepted=ThemedMessageDialog(self.root,title=title,message=message,tone='orange',button=button,confirm=True).show()
+                    except Exception as e: self.log('Không thể hiển thị xác nhận: '+str(e))
+                    finally: reply.put(accepted)
+                elif kind=='cancelled':
+                    self.busy=False; self.refresh(); self.log('Đã hủy khóa do xung đột truy cập.')
                 else:
                     action,error,result_path=data; self.busy=False; self.settings=load_settings() or self.settings; self.settings.setdefault('passwords',{})
                     if error is not None:
