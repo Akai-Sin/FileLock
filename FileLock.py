@@ -2,7 +2,7 @@
 """FileLock — password-protected folders for Windows. Python 3.10+."""
 import base64
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from contextlib import nullcontext
 from functools import lru_cache
 import ctypes
@@ -42,12 +42,14 @@ RECOVERY = '.lock-recovery'
 MAGIC = b'FILELOCK\x00\x01'
 HEADER_SIZE = len(MAGIC) + 16 + 12
 BLOCK = 4 * 1024 * 1024
-TAR_READ_BUFFER = 64 * 1024  # Avoid quadratic copies in tarfile._Stream for small files.
+TAR_READ_BUFFER = 16 * 1024  # Small TAR buffer; large buffered decrypt stream supplies I/O.
 PREFETCH_MIN = 16 * 1024 * 1024
 MAX_SCAN_WORKERS = 32
 SCAN_WAVE = 32
-RESTORE_SMALL = 1024 * 1024
-RESTORE_BATCH_BYTES = 8 * 1024 * 1024
+RESTORE_SMALL = 32 * 1024 * 1024
+RESTORE_BATCH_BYTES = 16 * 1024 * 1024
+RESTORE_BATCH_FILES = 8
+RESTORE_RAM = 256 * 1024 * 1024
 SCAN_BATCH = 32
 MAX_STREAM = 60 * 1024**3  # Conservative bound for one AES-GCM stream.
 COL = {
@@ -900,6 +902,112 @@ class EncryptedReader(io.RawIOBase):
         return 0
 
 
+class DecryptionPipeline(io.RawIOBase):
+    """Ordered read/decrypt/hash producer; bounded reusable plaintext buffers.
+    The consumer must drain to EOF to authenticate the GCM tag. Closing early
+    cancels and joins the producer, never implies successful authentication.
+    """
+    def __init__(self, reader, block, depth=3):
+        super().__init__(); self.reader = reader
+        self.free = queue.Queue(); self.ready = queue.Queue()
+        self.stop = threading.Event(); self.current = None; self.offset = 0
+        self.eof = False
+        for _ in range(depth): self.free.put(bytearray(block))
+        self.thread = threading.Thread(target=self._run, name='FileLockDecrypt')
+        self.thread.start()
+    def _run(self):
+        try:
+            while not self.stop.is_set():
+                try: buf = self.free.get(timeout=.05)
+                except queue.Empty: continue
+                n = self.reader.readinto(buf)
+                if not n:
+                    self.ready.put(None); return
+                self.ready.put((buf, n))
+        except BaseException as exc:
+            self.ready.put(exc)
+    def readable(self): return True
+    def readinto(self, dest):
+        if self.eof or not len(dest): return 0
+        if self.current is None:
+            item = self.ready.get()
+            if isinstance(item, BaseException): raise item
+            if item is None:
+                self.eof = True; return 0
+            self.current = item; self.offset = 0
+        buf, n = self.current
+        count = min(len(dest), n - self.offset)
+        dest[:count] = memoryview(buf)[self.offset:self.offset+count]
+        self.offset += count
+        if self.offset == n:
+            self.current = None; self.free.put(buf)
+        return count
+    def close(self):
+        if not self.closed:
+            self.stop.set(); self.thread.join()
+        super().close()
+
+
+def restore_settings(archive, size):
+    penalty = storage_seek_penalty(archive)
+    cpu = os.cpu_count() or 2
+    if penalty is True: return 1, BLOCK, 0
+    limit = min(32, max(4, cpu * 2)) if penalty is False else min(16, max(2, cpu * 2))
+    block = (32 * 1024**2 if size >= 2 * 1024**3 else 8 * 1024**2) if penalty is False else BLOCK
+    # Bounded queued file payloads; pipeline buffers and Python overhead are extra.
+    return limit, block, RESTORE_RAM
+
+
+class RestoreQueue:
+    """Bound pending plaintext and adapt concurrency on completed write batches.
+    Workers do not touch TAR, archive, or crypto state. Each file is flushed
+    and fsynced independently before its task succeeds.
+    """
+    def __init__(self, pool, limit, budget):
+        self.pool = pool; self.limit = limit; self.budget = budget
+        self.target = min(8, limit); self.pending = {}; self.bytes = 0
+        self.started = time.perf_counter(); self.count = self.total = 0
+        self.best = None; self.direction = 1
+    @staticmethod
+    def write_batch(items):
+        for dest, data, mtime in items:
+            with dest.open('xb') as output:
+                write_all(output, data); output.flush(); os.fsync(output.fileno())
+            os.utime(dest, (mtime, mtime))
+    def reap(self, blocking=False):
+        if not self.pending: return
+        done = wait(self.pending, return_when=FIRST_COMPLETED).done if blocking else {f for f in self.pending if f.done()}
+        for future in done:
+            size, count = self.pending.pop(future); self.bytes -= size
+            future.result(); self.count += count; self.total += size
+        # Compare windows of similar mean file size, without re-reading data.
+        if self.count >= 128 and self.limit > 1:
+            elapsed = time.perf_counter() - self.started
+            mean = max(1, self.total / self.count); rate = self.count / max(elapsed, 1e-6)
+            if self.best is None or not .5 <= mean / self.best[2] <= 2:
+                self.best = (self.target, rate, mean)
+            elif rate > self.best[1] * 1.08:
+                self.best = (self.target, rate, mean)
+            elif self.target != self.best[0]:
+                self.target = self.best[0]; self.direction *= -1
+            candidate = min(self.limit, self.target * 2) if self.direction > 0 else max(1, self.target // 2)
+            if candidate == self.target:
+                self.direction *= -1
+                candidate = min(self.limit, self.target * 2) if self.direction > 0 else max(1, self.target // 2)
+            self.target = candidate
+            self.started = time.perf_counter(); self.count = self.total = 0
+    def reserve(self, size):
+        self.reap()
+        while self.pending and (len(self.pending) >= self.target or self.bytes + size > self.budget):
+            self.reap(True)
+    def submit(self, items, size):
+        self.reserve(size)
+        f = self.pool.submit(self.write_batch, tuple(items))
+        self.pending[f] = (size, len(items)); self.bytes += size
+    def finish(self):
+        while self.pending: self.reap(True)
+
+
 def authenticate(archive, password, block=BLOCK, keys=None):
     with archive.open('rb') as f, EncryptedReader(f, password, block, keys) as reader:
         buf = bytearray(block)
@@ -1232,54 +1340,60 @@ def unlock_folder(folder, archive, recovery, password, remember, report, protect
     if exists(folder) or exists(recovery) or not archive.is_file() or reparse(archive.lstat()): raise ValueError('Trạng thái thư mục không cho phép mở khóa.')
     if protection is not None: protection.hold(archive)
     report('Đang kiểm tra mật khẩu và tính toàn vẹn…')
-    block = io_block(archive, archive.stat().st_size)
+    workers, block, budget = restore_settings(archive, archive.stat().st_size)
     keys = OperationKeys(password)
     expected = authenticate(archive, password, block, keys)  # Before ANY plaintext is written.
     stage = Path(tempfile.mkdtemp(prefix='.lock-restore-', dir=folder.parent))
     published = False
     try:
         report('Đang giải mã thư mục…')
-        workers = min(8, scan_workers(archive)); pending = deque(); batch = []; batch_bytes = 0
-        def restore_batch(items):
-            for dest, data, mtime in items:
-                with dest.open('xb') as output:
-                    write_all(output, data); output.flush(); os.fsync(output.fileno())
-                os.utime(dest, (mtime,mtime))
+        batch = []; batch_bytes = 0
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='FileLockRestore') as pool:
+            restores = RestoreQueue(pool, workers, budget)
             def submit():
                 nonlocal batch_bytes
                 if batch:
-                    pending.append(pool.submit(restore_batch, tuple(batch))); batch.clear(); batch_bytes = 0
-                    if len(pending) >= workers * 2: pending.popleft().result()
-            with archive.open('rb') as f, io.BufferedReader(EncryptedReader(f, password, block, keys), block) as reader:
-                with tarfile.open(fileobj=reader, mode='r|', bufsize=TAR_READ_BUFFER, copybufsize=block) as tar:
-                    seen = set(); dirs = []
-                    for item in tar:
-                        parts = safe_member(item.name); dest = stage.joinpath(*parts)
-                        key = '/'.join(parts).casefold()
-                        if key in seen: raise ValueError('Trùng đường dẫn trong bản mã hóa.')
-                        seen.add(key)
-                        if item.isdir():
-                            dest.mkdir(parents=True, exist_ok=True); dirs.append((dest, item.mtime))
-                        elif item.isfile() and parts:
-                            dest.parent.mkdir(parents=True, exist_ok=True)
-                            with tar.extractfile(item) as source:
-                                if workers > 1 and item.size <= RESTORE_SMALL:
-                                    data = source.read(item.size)
-                                    if len(data) != item.size: raise ValueError('Dữ liệu giải mã bị cắt ngắn.')
-                                    batch.append((dest,data,item.mtime)); batch_bytes += len(data)
-                                    if len(batch) >= SCAN_BATCH or batch_bytes >= RESTORE_BATCH_BYTES: submit()
-                                else:
-                                    submit()
-                                    with dest.open('xb') as output:
-                                        shutil.copyfileobj(source, output, block); output.flush(); os.fsync(output.fileno())
-                                    os.utime(dest, (item.mtime, item.mtime))
-                        else: raise ValueError('Loại dữ liệu không được hỗ trợ.')
-                    submit()
-                    while pending: pending.popleft().result()
-                    while reader.read(block): pass  # Check tag again, including data after TAR EOF.
-                    if reader.raw.hash.digest() != expected: raise RuntimeError('Tệp mã hóa thay đổi trong lúc mở khóa.')
-                    for d, m in reversed(dirs): os.utime(d, (m,m))
+                    restores.submit(batch, batch_bytes); batch.clear(); batch_bytes = 0
+            # File and decrypt context stay alive until the producer is joined.
+            with archive.open('rb') as f, EncryptedReader(f, password, block, keys) as decrypted:
+                with (DecryptionPipeline(decrypted, block) if workers > 1 else nullcontext(decrypted)) as stream:
+                    with io.BufferedReader(stream, block) as reader:
+                        with tarfile.open(fileobj=reader, mode='r|', bufsize=TAR_READ_BUFFER, copybufsize=block) as tar:
+                            seen = set(); dirs = []; created = {stage}
+                            def make_dir(dest):
+                                if dest not in created:
+                                    dest.mkdir(parents=True, exist_ok=True); created.add(dest)
+                            for item in tar:
+                                parts = safe_member(item.name); dest = stage.joinpath(*parts)
+                                key = '/'.join(parts).casefold()
+                                if key in seen: raise ValueError('Trùng đường dẫn trong bản mã hóa.')
+                                seen.add(key)
+                                if item.isdir():
+                                    make_dir(dest); dirs.append((dest, item.mtime))
+                                elif item.isfile() and parts:
+                                    if item.size < 0: raise ValueError('Kích thước tệp không hợp lệ.')
+                                    make_dir(dest.parent)
+                                    with tar.extractfile(item) as source:
+                                        if workers > 1 and item.size <= RESTORE_SMALL:
+                                            if batch and batch_bytes + item.size > RESTORE_BATCH_BYTES: submit()
+                                            restores.reserve(batch_bytes + item.size)
+                                            data = source.read(item.size)
+                                            if len(data) != item.size: raise ValueError('Dữ liệu giải mã bị cắt ngắn.')
+                                            batch.append((dest,data,item.mtime)); batch_bytes += len(data)
+                                            if len(batch) >= RESTORE_BATCH_FILES or batch_bytes >= RESTORE_BATCH_BYTES: submit()
+                                        else:
+                                            submit()
+                                            with dest.open('xb') as output:
+                                                shutil.copyfileobj(source, output, block); output.flush(); os.fsync(output.fileno())
+                                            os.utime(dest, (item.mtime, item.mtime))
+                                else: raise ValueError('Loại dữ liệu không được hỗ trợ.')
+                            submit()
+                            # Drain past TAR EOF, then verify the second GCM tag and hash.
+                            while reader.read(block): pass
+                            if not decrypted.done or decrypted.hash.digest() != expected:
+                                raise RuntimeError('Tệp mã hóa thay đổi trong lúc mở khóa.')
+                            restores.finish()
+                            for d, m in reversed(dirs): os.utime(d, (m,m))
         try: remember()
         except Exception as e: report('Không lưu được mật khẩu cho lần sau: '+str(e))
         move_new(stage, folder); published = True

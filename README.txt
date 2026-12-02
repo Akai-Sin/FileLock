@@ -78,14 +78,22 @@ khóa lại và khôi phục dữ liệu bằng mật khẩu mới.
      FindFirstStreamW/FindNextStreamW. Thư mục vẫn được kiểm tra bằng API cũ.
    - Bộ đệm I/O 4 MiB cho HDD/ổ không rõ loại, 8 MiB cho SSD và 16 MiB cho SSD khi
      xử lý dữ liệu từ 512 MiB. Đây là lựa chọn theo đặc tính thiết bị/kích thước,
-     không phải benchmark tự động từng kích thước bộ đệm. Bộ đệm TAR đọc 64 KiB.
+     không phải benchmark tự động từng kích thước bộ đệm. Bộ đệm TAR đọc 16 KiB.
+     Khi mở khóa, SSD dùng khối 8 MiB hoặc 32 MiB nếu bản mã hóa từ 2 GiB;
+     HDD và ổ chưa xác định dùng 4 MiB.
    - Pipeline giới hạn: đọc/TAR, mã hóa, ghi tuần tự ở các luồng riêng khi ổ cho phép
      nhiều luồng; mỗi hàng đợi có 3 bộ đệm tái sử dụng. Prefetch tối đa 2 khối cho
      tệp lớn. AES dùng update_into và bộ đệm cấp phát sẵn để giảm sao chép (không
      phải zero-copy hoàn toàn). Không tạo thêm tệp cache bản rõ trên đĩa.
-   - Khôi phục tệp nhỏ song song tối đa 8 luồng, nhóm tối đa 32 tệp hoặc khoảng 8 MiB;
-     tệp lớn được ghi theo luồng. Mọi tệp đều flush và fsync; chờ hết luồng trước khi
-     khôi phục timestamp thư mục hoặc công bố kết quả. Lỗi ghi giữ bản mã hóa.
+   - Adaptive Parallel Restore: tối đa 32 luồng trên SSD, tối đa 16 trên ổ chưa
+     xác định, 1 trên HDD; điều chỉnh số tác vụ đồng thời theo thông lượng quan sát.
+     Nhóm tối đa 8 tệp hoặc 16 MiB (tệp đơn tối đa 32 MiB); dữ liệu chờ ghi giới hạn
+     256 MiB, chưa gồm bộ đệm giải mã, TAR và overhead Python. Tệp lớn hơn 32 MiB
+     vẫn ghi theo luồng để giới hạn RAM. Pipeline đọc/giải mã/băm riêng chạy trước
+     luồng TAR và các luồng ghi, dùng 3 khối RAM tái sử dụng. Không lưu cache bản rõ
+     bổ sung trên đĩa. Giảm truy vấn tạo lại thư mục trong vùng khôi phục.
+     Mọi tệp đều flush và fsync; chờ hết luồng và kiểm tra GCM + digest lần hai
+     trước khi công bố thư mục. Lỗi ghi giữ bản mã hóa.
    - Scrypt giữ nguyên tham số; chỉ dùng lại khóa dẫn xuất cho cùng salt trong một
      thao tác khóa/mở khóa. Không lưu khóa dẫn xuất vào cấu hình hoặc cache lâu dài.
      Python không bảo đảm xóa vật lý toàn bộ bản sao dữ liệu/khóa trong RAM/pagefile.
@@ -166,3 +174,17 @@ On-Demand Smart Process Management (Windows)
    - Kiểm thử: 17 bài kiểm tra Linux/mô phỏng logic xung đột, 2 chiều tương thích
      .lock với bản trước đã đạt. Chưa kiểm thử API Restart Manager, Chrome
      thực tế, popup Tkinter hoặc EXE trên Windows. Hãy thử trên một bản sao.
+
+Adaptive Parallel Restore — kiểm thử bổ sung
+   - Cú pháp Python, tương thích .lock hai chiều, đối chiếu hash nội dung khôi phục
+     (1.800 tệp nhỏ, tệp 2/18/35 MiB, thư mục rỗng), mật khẩu sai, sửa bản mã hóa,
+     sửa tag sau xác thực đầu, lỗi fsync, lỗi worker và dọn luồng, chế độ HDD,
+     khối 32 MiB, lỗi xóa sau giải mã (giữ cả hai bản): đã kiểm tra trên Linux.
+   - Benchmark Linux, trung vị 2 lượt mỗi bản, 3.200 tệp nhỏ, giả lập nhận diện SSD
+     và CPU 16 luồng logic: không thêm độ trễ fsync: 1,413 -> 1,493 giây;
+     thêm 2 ms độ trễ mỗi lần fsync (vẫn gọi fsync thật): 2,101 -> 1,779 giây.
+     Đây là mô phỏng, không phải benchmark Windows/Chrome Profile; có thể chậm hơn
+     nếu hệ thống tệp đã nhanh hoặc không hưởng lợi từ ghi song song.
+   - Không thay đổi thuật toán, định dạng, giao diện hoặc cơ chế chống xóa/xử lý
+     xung đột. Chưa kiểm thử Windows API, GUI, hiệu năng NTFS và EXE trên Windows.
+     Hãy kiểm tra khóa/mở khóa trên bản sao dữ liệu trước khi dùng với dữ liệu chính.
