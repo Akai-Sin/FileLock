@@ -188,3 +188,46 @@ Adaptive Parallel Restore — kiểm thử bổ sung
    - Không thay đổi thuật toán, định dạng, giao diện hoặc cơ chế chống xóa/xử lý
      xung đột. Chưa kiểm thử Windows API, GUI, hiệu năng NTFS và EXE trên Windows.
      Hãy kiểm tra khóa/mở khóa trên bản sao dữ liệu trước khi dùng với dữ liệu chính.
+
+DỌN CACHE CHROME (thủ công)
+   - Nút DỌN CACHE ở góc phải mục CHROME PROFILE, bên dưới tùy chọn tự mở Chrome.
+     Sử dụng đường dẫn Chrome Profile, không sử dụng ô Đường dẫn thư mục FileLock.
+   - Chọn thư mục gốc có Local State: dọn các profile Default, Profile <số>,
+     Guest Profile, System Profile có Preferences hợp lệ và cache đồ họa chung.
+     Chọn profile riêng lẻ có Preferences và Local State ở thư mục cha: chỉ dọn
+     cache của profile đó. Không tìm kiếm đệ quy những tên thư mục chứa 'cache'.
+   - Danh sách cho phép: Cache, Code Cache, GPUCache, Media Cache,
+     DawnGraphiteCache, DawnWebGPUCache; ở thư mục gốc: ShaderCache,
+     GrShaderCache, GraphiteDawnCache và các cache GPU được nêu trong mã nguồn.
+     Giữ nguyên Cookies, Login Data, History, Bookmarks, Preferences, Extensions,
+     Local/Session Storage, IndexedDB và toàn bộ Service Worker (kể cả CacheStorage
+     và ScriptCache), dữ liệu offline/PWA và các thư mục không nằm trong danh sách.
+   - Chỉ yêu cầu thoát Chrome sử dụng cùng thư mục User Data (kể cả chạy nền).
+     Chrome đang dùng một User Data độc lập được phép tiếp tục chạy nếu xác minh
+     được tiến trình, tài khoản, đường dẫn và quan hệ tiến trình cha/con. Các
+     profile Default/Profile N nằm cùng User Data không được coi là độc lập.
+     Nếu có chính sách UserDataDir/DiskCacheDir, thiếu quyền đọc tiến trình,
+     tham số không rõ hoặc thư mục không xác minh được, dừng an toàn và yêu cầu
+     thoát thủ công. Dò thêm tệp đặc trưng trước khi xóa; kiểm tra tiến trình
+     trước và trong khi dọn. Chỉ yêu cầu Windows đóng Chrome đã xác minh qua
+     Restart Manager khi người dùng đồng ý; không ép dừng, không đóng tiến trình
+     không liên quan. Nếu Chrome không thoát, phải đóng thủ công. Không tự chạy
+     khi khóa. Xác nhận thủ công trước khi xóa; không dùng Recycle Bin.
+     Không dọn khi có .lock/.lock-recovery cạnh thư mục hoặc thư mục cha. Không đi
+     qua symlink/junction/reparse point; báo các cache không dọn được, không ép xóa.
+     Không mở lại Chrome hoặc thay đổi thư mục bằng chương trình khác khi đang dọn:
+     kiểm tra tiến trình và đường dẫn chỉ là biện pháp phòng ngừa, không khóa độc
+     quyền toàn bộ cây thư mục. Cache có thể được tạo lại và lần tải đầu chậm hơn.
+   - Nhật ký và popup hiển thị số tệp, dung lượng logic đã xóa (không nhất thiết
+     bằng dung lượng thực tế giải phóng trên ổ đĩa) và cảnh báo nếu dọn một phần.
+
+   - Kiểm thử cập nhật: 24 bài kiểm thử logic nhận diện tiến trình và dọn cache
+     trên Linux (mô phỏng thông tin Windows), khóa/mở khóa round-trip đạt. Chưa
+     kiểm thử trực tiếp truy vấn tiến trình, Restart Manager hay Chrome trên Windows.
+     Truy vấn command line dùng Windows API có thể bị từ chối; khi đó FileLock
+     không giả định tiến trình độc lập. Thử trên bản sao dữ liệu trước.
+
+   - Khôi phục phạm vi dọn cache ban đầu: chỉ dọn các đường dẫn trong danh sách
+     cho phép nêu trên, không dọn toàn bộ GPUPersistentCache hoặc cache WebView.
+     Giữ bản sửa lỗi định danh Windows: lấy lstat mới thay vì DirEntry.stat
+     khi lập kế hoạch dọn, không bỏ qua các kiểm tra an toàn.

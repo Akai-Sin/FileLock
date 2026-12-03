@@ -1430,6 +1430,470 @@ def chrome_args(exe, profile):
     return [exe, '--user-data-dir='+str(p.resolve())]
 
 
+# Explicit Chromium cache allowlist. Never recurse through the profile looking
+# for names containing "cache": Service Worker/CacheStorage, databases, extension
+# storage and other site data can be user data (including offline content).
+PROFILE_CACHES = ('Cache', 'Code Cache', 'GPUCache', 'Media Cache',
+                  'DawnGraphiteCache', 'DawnWebGPUCache')
+ROOT_CACHES = ('ShaderCache', 'GrShaderCache', 'GraphiteDawnCache',
+               'GPUPersistentCache/GPUCache', 'GPUPersistentCache/DawnGraphiteCache',
+               'GPUPersistentCache/DawnWebGPUCache')
+
+
+def cache_path_stat(path):
+    # Check every path component, including the selected root's ancestors.
+    # Do not traverse a junction, symbolic link or other reparse point.
+    for component in reversed((path, *path.parents)):
+        st = component.lstat()
+        if reparse(st):
+            raise ValueError(f'Không dọn qua liên kết/junction: {component}')
+    return st
+
+
+def cache_marker(path):
+    try: st = cache_path_stat(path)
+    except FileNotFoundError: return False
+    if not stat.S_ISREG(st.st_mode): return False
+    try:
+        with path.open('r', encoding='utf-8') as f: return isinstance(json.load(f), dict)
+    except (ValueError, UnicodeError): return False
+
+
+def cache_scope(text):
+    raw = text.strip().strip('"')
+    if not raw or not Path(raw).is_absolute() or raw.lower().endswith((SUFFIX, RECOVERY)):
+        raise ValueError('Chọn đúng thư mục Chrome Profile đã mở khóa.')
+    root, _, _ = paths(raw)
+    if not stat.S_ISDIR(cache_path_stat(root).st_mode):
+        raise ValueError('Chọn đúng thư mục Chrome Profile đã mở khóa.')
+    for parent in (root, *root.parents):
+        if exists(Path(str(parent)+SUFFIX)) or exists(Path(str(parent)+RECOVERY)):
+            raise ValueError('Chrome Profile đang khóa hoặc có bản phục hồi. Không dọn cache.')
+    if cache_marker(root / 'Local State'):
+        profiles = []
+        with os.scandir(root) as entries:
+            for entry in entries:
+                name = entry.name
+                if name not in ('Default', 'Guest Profile', 'System Profile') and not (
+                        name.startswith('Profile ') and name[8:].isascii() and name[8:].isdigit()):
+                    continue
+                if entry.is_dir(follow_symlinks=False) and not reparse(entry.stat(follow_symlinks=False)):
+                    child = root / name
+                    if cache_marker(child / 'Preferences'): profiles.append(child)
+        if not profiles:
+            raise ValueError('Không tìm thấy hồ sơ Chrome hợp lệ trong thư mục đã chọn.')
+        return root, sorted(profiles), True
+    if cache_marker(root / 'Preferences') and cache_marker(root.parent / 'Local State'):
+        return root, [root], False
+    raise ValueError('Không nhận diện được thư mục dữ liệu Chrome. Hãy chọn thư mục có Local State hoặc một hồ sơ có Preferences.')
+
+
+def cache_targets(scope):
+    root, profiles, shared = scope
+    candidates = [p / name for p in profiles for name in PROFILE_CACHES]
+    if shared: candidates.extend(root / name for name in ROOT_CACHES)
+    return candidates
+
+
+# Cache cleanup must distinguish independent Chrome user-data roots, not merely
+# --profile-directory names (several profiles share one browser process).
+class ChromeProcessEntry(ctypes.Structure):
+    _fields_ = [('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD),
+                ('th32ProcessID', wintypes.DWORD), ('th32DefaultHeapID', ctypes.c_size_t),
+                ('th32ModuleID', wintypes.DWORD), ('cntThreads', wintypes.DWORD),
+                ('th32ParentProcessID', wintypes.DWORD), ('pcPriClassBase', wintypes.LONG),
+                ('dwFlags', wintypes.DWORD), ('szExeFile', wintypes.WCHAR * 260)]
+
+
+class ProcessUnicodeString(ctypes.Structure):
+    _fields_ = [('length', ctypes.c_ushort), ('maximum', ctypes.c_ushort), ('buffer', ctypes.c_void_p)]
+
+
+@lru_cache(maxsize=1)
+def cache_process_api():
+    k = conflict_kernel_api()
+    shell = ctypes.WinDLL('shell32', use_last_error=True)
+    adv = ctypes.WinDLL('advapi32', use_last_error=True)
+    nt = ctypes.WinDLL('ntdll')
+    ole = ctypes.WinDLL('ole32')
+    P = ctypes.POINTER; D = wintypes.DWORD; H = wintypes.HANDLE
+    signatures = [
+        (k, 'CreateToolhelp32Snapshot', [D, D], H),
+        (k, 'Process32FirstW', [H, P(ChromeProcessEntry)], wintypes.BOOL),
+        (k, 'Process32NextW', [H, P(ChromeProcessEntry)], wintypes.BOOL),
+        (k, 'GetCurrentProcess', [], H),
+        (k, 'LocalFree', [ctypes.c_void_p], ctypes.c_void_p),
+        (adv, 'OpenProcessToken', [H, D, P(H)], wintypes.BOOL),
+        (adv, 'GetTokenInformation', [H, ctypes.c_int, ctypes.c_void_p, D, P(D)], wintypes.BOOL),
+        (adv, 'EqualSid', [ctypes.c_void_p, ctypes.c_void_p], wintypes.BOOL),
+        (nt, 'NtQueryInformationProcess', [H, ctypes.c_int, ctypes.c_void_p, D, P(D)], ctypes.c_long),
+        (shell, 'CommandLineToArgvW', [wintypes.LPCWSTR, P(ctypes.c_int)], P(wintypes.LPWSTR)),
+        (shell, 'SHGetKnownFolderPath', [ctypes.c_void_p, D, H, P(ctypes.c_void_p)], ctypes.c_long),
+        (ole, 'CoTaskMemFree', [ctypes.c_void_p], None),
+    ]
+    for dll, name, args, result in signatures:
+        fn = getattr(dll, name); fn.argtypes = args; fn.restype = result
+    return k, shell, adv, nt, ole
+
+
+def cache_token_user(handle, k, adv):
+    token = wintypes.HANDLE()
+    if not adv.OpenProcessToken(handle, 8, ctypes.byref(token)): raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        needed = wintypes.DWORD()
+        adv.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        if not 0 < needed.value <= 65536: raise RuntimeError('Không đọc được tài khoản tiến trình.')
+        buf = ctypes.create_string_buffer(needed.value)
+        if not adv.GetTokenInformation(token, 1, buf, len(buf), ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        # TOKEN_USER starts with SID_AND_ATTRIBUTES, whose first field is PSID.
+        sid = ctypes.c_void_p.from_buffer(buf).value
+        if not sid or not ctypes.addressof(buf) <= sid < ctypes.addressof(buf)+len(buf):
+            raise RuntimeError('SID tiến trình không hợp lệ.')
+        return buf, sid  # keep buffer alive while comparing
+    finally: k.CloseHandle(token)
+
+
+def cache_command_line(handle, nt, shell, k):
+    # ProcessCommandLineInformation (60), queried dynamically; unsupported or
+    # denied access is UNKNOWN, never interpreted as the default profile.
+    needed = wintypes.DWORD()
+    nt.NtQueryInformationProcess(handle, 60, None, 0, ctypes.byref(needed))
+    if not ctypes.sizeof(ProcessUnicodeString) <= needed.value <= 256*1024:
+        raise RuntimeError('Không đọc được tham số Chrome.')
+    buf = ctypes.create_string_buffer(needed.value)
+    status = nt.NtQueryInformationProcess(handle, 60, buf, len(buf), ctypes.byref(needed))
+    if status != 0: raise RuntimeError('Không đọc được tham số Chrome.')
+    info = ProcessUnicodeString.from_buffer(buf); start = ctypes.addressof(buf)
+    if (not info.buffer or not info.length or info.length % 2 or info.length > info.maximum
+            or info.buffer < start or info.buffer + info.length > start + len(buf)):
+        raise RuntimeError('Tham số Chrome không hợp lệ.')
+    command = ctypes.wstring_at(info.buffer, info.length//2)
+    if '\x00' in command: raise RuntimeError('Tham số Chrome không hợp lệ.')
+    count = ctypes.c_int(); argv = shell.CommandLineToArgvW(command, ctypes.byref(count))
+    if not argv: raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not 0 < count.value <= 32768: raise RuntimeError('Tham số Chrome không hợp lệ.')
+        return tuple(argv[i] for i in range(count.value))
+    finally: k.LocalFree(ctypes.cast(argv, ctypes.c_void_p))
+
+
+def chrome_process_records():
+    if os.name != 'nt': return {}
+    k, shell, adv, nt, _ = cache_process_api()
+    h = k.CreateToolhelp32Snapshot(2, 0)
+    if h == ctypes.c_void_p(-1).value or not h: raise ctypes.WinError(ctypes.get_last_error())
+    raw = []
+    try:
+        row = ChromeProcessEntry(); row.dwSize = ctypes.sizeof(row)
+        if not k.Process32FirstW(h, ctypes.byref(row)): raise ctypes.WinError(ctypes.get_last_error())
+        while True:
+            if row.szExeFile.casefold() == 'chrome.exe': raw.append((row.th32ProcessID, row.th32ParentProcessID))
+            if not k.Process32NextW(h, ctypes.byref(row)):
+                err = ctypes.get_last_error()
+                if err != 18: raise ctypes.WinError(err)
+                break
+    finally: k.CloseHandle(h)
+    if not raw: return {}
+    current_user = cache_token_user(k.GetCurrentProcess(), k, adv)
+    current_session = wintypes.DWORD()
+    if not k.ProcessIdToSessionId(os.getpid(), ctypes.byref(current_session)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    records = {}
+    for pid, parent in raw:
+        record = {'pid':pid, 'parent':parent, 'identity':None, 'image':None, 'args':None, 'same_user':False, 'same_session':False}
+        records[pid] = record
+        handle = k.OpenProcess(0x1000, False, pid)
+        if not handle:
+            # A snapshot entry may have exited; conservatively keep it UNKNOWN.
+            continue
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not k.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)): continue
+            record['identity'] = (pid, times[0].dwHighDateTime, times[0].dwLowDateTime)
+            buf = ctypes.create_unicode_buffer(32768); n = wintypes.DWORD(len(buf))
+            if not k.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(n)): continue
+            if Path(buf.value).name.casefold() != 'chrome.exe': continue
+            record['image'] = buf.value
+            token_user = cache_token_user(handle, k, adv)
+            record['same_user'] = bool(adv.EqualSid(current_user[1], token_user[1]))
+            session = wintypes.DWORD()
+            record['same_session'] = bool(k.ProcessIdToSessionId(pid, ctypes.byref(session)) and session.value == current_session.value)
+            if record['same_user']: record['args'] = cache_command_line(handle, nt, shell, k)
+        except (OSError, RuntimeError, ValueError):
+            # Never log command lines; URLs or other sensitive values may be present.
+            pass
+        finally: k.CloseHandle(handle)
+    return records
+
+
+def cache_chrome_policy_present():
+    # UserDataDir and DiskCacheDir policies can override command-line switches.
+    # Unknown registry access/policy is handled conservatively, not guessed.
+    import winreg
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
+            for key in (r'SOFTWARE\Policies\Google\Chrome', r'SOFTWARE\Policies\Chromium',
+                        r'SOFTWARE\Policies\Google\Chrome\Recommended', r'SOFTWARE\Policies\Chromium\Recommended'):
+                try:
+                    with winreg.OpenKey(hive, key, 0, winreg.KEY_QUERY_VALUE | view) as h:
+                        for name in ('UserDataDir', 'DiskCacheDir'):
+                            try: winreg.QueryValueEx(h, name); return True
+                            except FileNotFoundError: pass
+                except FileNotFoundError: pass
+                except OSError: return True
+    return False
+
+
+def cache_local_appdata():
+    import uuid
+    _, shell, _, _, ole = cache_process_api()
+    guid = (ctypes.c_ubyte*16).from_buffer_copy(uuid.UUID('F1B32785-6FBA-4FCF-9D55-7B8E7F157091').bytes_le)
+    p = ctypes.c_void_p()
+    status = shell.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(p))
+    try:
+        if status != 0 or not p.value: raise RuntimeError('Không xác định được LocalAppData.')
+        return Path(ctypes.wstring_at(p.value))
+    finally:
+        if p.value: ole.CoTaskMemFree(p)
+
+
+def cache_switches(args):
+    # Chromium switch values use =; duplicate or ambiguous switches are rejected.
+    switches = {}; relevant = {'type', 'user-data-dir', 'disk-cache-dir'}
+    for arg in args[1:]:
+        if arg == '--': break
+        prefix = 2 if arg.startswith('--') else 1 if arg.startswith(('-', '/')) else 0
+        if not prefix: continue
+        name, sep, val = arg[prefix:].partition('='); name = name.casefold()
+        if name not in relevant: continue
+        if name in switches or not sep or not val: raise ValueError('Tham số Chrome không rõ ràng.')
+        switches[name] = val
+    return switches
+
+
+def cache_default_root(image, local):
+    if local is None: raise ValueError('Không xác định được LocalAppData.')
+    # Only recognize standard branded install layouts. Portable/unknown builds
+    # without explicit --user-data-dir must not be assumed to use a default.
+    parts = tuple(p.casefold() for p in Path(image).parts)
+    for channel in ('Chrome', 'Chrome Beta', 'Chrome Dev', 'Chrome SxS'):
+        if parts[-4:] == ('google', channel.casefold(), 'application', 'chrome.exe'):
+            return local / 'Google' / channel / 'User Data'
+    if parts[-3:] == ('chromium', 'application', 'chrome.exe'):
+        return local / 'Chromium' / 'User Data'
+    raise ValueError('Không xác định được thư mục mặc định của Chrome.')
+
+
+def cache_canonical(path):
+    p = Path(path)
+    if not p.is_absolute(): raise ValueError('Đường dẫn Chrome không tuyệt đối.')
+    p = p.resolve(strict=True)
+    if not p.is_dir(): raise ValueError('Đường dẫn Chrome không phải thư mục.')
+    return p
+
+
+def cache_roots_overlap(a, b):
+    # Resolve aliases and also compare filesystem identity through ancestors
+    # (e.g. alternate drive mappings). Any failure is UNKNOWN upstream.
+    a, b = cache_canonical(a), cache_canonical(b)
+    if contained(a,b) or contained(b,a): return True
+    return any(os.path.samefile(a,p) for p in (b,*b.parents)) or any(os.path.samefile(b,p) for p in (a,*a.parents))
+
+
+def classify_cache_processes(records, root, local=None, policy=False):
+    """Return active, unknown, independent and browser-root identities.
+
+    A child inherits the validated browser's data/cache roots; PID reuse and
+    missing parents are not trusted. A child-specific override must also be safe.
+    """
+    memo = {}
+    def locations(pid, trail=()):
+        if pid in memo: return memo[pid]
+        r = records[pid]
+        if (pid in trail or not r['same_user'] or not r['identity'] or not r['image'] or not r['args'] or policy):
+            raise ValueError('Không đủ thông tin tiến trình.')
+        sw = cache_switches(r['args'])
+        if 'type' in sw:
+            parent = records.get(r['parent'])
+            if not parent or not parent['identity'] or parent['identity'][1:] >= r['identity'][1:]:
+                raise ValueError('Không xác minh được tiến trình Chrome cha.')
+            roots, browser = locations(parent['pid'], trail+(pid,))
+            roots = list(roots)
+            if 'user-data-dir' in sw: roots.append(cache_canonical(sw['user-data-dir']))
+            if 'disk-cache-dir' in sw: roots.append(cache_canonical(sw['disk-cache-dir']))
+        else:
+            roots = [cache_canonical(sw['user-data-dir'] if 'user-data-dir' in sw else cache_default_root(r['image'],local))]
+            if 'disk-cache-dir' in sw: roots.append(cache_canonical(sw['disk-cache-dir']))
+            browser = r['identity']
+        memo[pid] = (tuple(roots), browser)
+        return memo[pid]
+    active, unknown, independent, browsers = [], [], [], set()
+    for pid,r in records.items():
+        try:
+            roots, browser = locations(pid)
+            if any(cache_roots_overlap(root,p) for p in roots):
+                active.append(r); browsers.add(browser)
+            else: independent.append(r)
+        except (OSError, ValueError, RuntimeError, KeyError, RecursionError): unknown.append(r)
+    return active, unknown, independent, browsers
+
+
+def cache_process_state(scope):
+    if os.name != 'nt': return [], [], [], set()
+    root, _, shared = scope
+    records = chrome_process_records()
+    if not records: return [], [], [], set()
+    policy = cache_chrome_policy_present()
+    try: local = cache_local_appdata()
+    except (OSError, RuntimeError, ValueError): local = None
+    return classify_cache_processes(records, root if shared else root.parent, local, policy)
+
+
+def ensure_chrome_closed(scope):
+    active, unknown, _, _ = cache_process_state(scope)
+    if active or unknown:
+        raise ValueError('Chrome đang sử dụng thư mục dữ liệu này hoặc chưa xác minh được tiến trình. Hãy thoát Chrome liên quan rồi dọn cache lại.')
+
+
+def cache_shutdown_rows(browsers):
+    # Query Restart Manager for only the identified browser identities, not
+    # unrelated Chrome instances or arbitrary users of a cache file.
+    if not browsers: return []
+    rows = []
+    for pid, hi, lo in sorted(browsers):
+        row = RMProcessInfo(); row.process.pid = pid
+        row.process.started.dwHighDateTime = hi; row.process.started.dwLowDateTime = lo
+        rows.append(row)
+    with RestartSession() as rm:
+        rm.register_processes(rows); current, reason = rm.list()
+        if reason or not current or {process_identity(row) for row in current} != set(browsers): return []
+        if not all(verified_chrome(row) for row in current): return []
+        return current
+
+
+def prepare_cache_processes(scope, report, ask):
+    active, unknown, independent, browsers = cache_process_state(scope)
+    if not active and not unknown:
+        if independent: report('Chrome đang chạy với thư mục dữ liệu độc lập; cho phép dọn cache đã chọn.')
+        return
+    # Brief retry handles Chrome that is just exiting. Only prompt when needed.
+    for delay in (.15,.4):
+        time.sleep(delay)
+        active, unknown, independent, browsers = cache_process_state(scope)
+        if not active and not unknown: return
+    if ask is None: ensure_chrome_closed(scope); return
+    rows = []
+    if active and not unknown and all(r['same_session'] for r in active):
+        try: rows = cache_shutdown_rows(browsers)
+        except Exception: pass
+    if rows:
+        msg = ('Chrome đang sử dụng thư mục dữ liệu cần dọn. Hãy lưu công việc và tải xuống trước khi đóng. '
+               'Mọi cửa sổ dùng chung thư mục User Data có thể đóng; Chrome dùng thư mục độc lập không bị yêu cầu đóng.\n\n'
+               'Cho phép Windows yêu cầu Chrome đóng bình thường?')
+        if not ask('Chrome đang sử dụng dữ liệu',msg,'ĐÓNG CHROME'): raise LockCancelled()
+        # Revalidate scope and process identities after consent. Never close a
+        # newly appearing or newly ambiguous process under stale approval.
+        active_now, unknown_now, _, current = cache_process_state(scope)
+        if active_now and not unknown_now and current == browsers and all(r['same_session'] for r in active_now):
+            try:
+                if not request_chrome_shutdown(rows): report('Không thể yêu cầu Chrome đóng an toàn; hãy thoát thủ công.')
+            except Exception: report('Windows chưa thể đóng Chrome an toàn; hãy thoát thủ công.')
+    else:
+        msg = ('Chrome đang sử dụng thư mục này hoặc FileLock chưa xác minh được thư mục của một số tiến trình. '
+               'Hãy thoát Chrome liên quan bằng menu Thoát (kể cả chạy ngầm), rồi chọn THỬ LẠI. '
+               'FileLock không tự đóng tiến trình chưa xác định.')
+        if not ask('Chưa thể dọn cache',msg,'THỬ LẠI'): raise LockCancelled()
+    for delay in (0,.2,.4,.8,1.,1.):
+        if delay: time.sleep(delay)
+        active, unknown, _, _ = cache_process_state(scope)
+        if not active and not unknown: return
+    ensure_chrome_closed(scope)
+
+
+def cache_probe_scope(scope):
+    if os.name != 'nt': return
+    root, profiles, shared = scope
+    base = root if shared else root.parent
+    candidates = [base / 'lockfile', base / 'Local State']
+    for profile in profiles:
+        candidates.extend(profile / name for name in ('Preferences', 'History',
+            'Network/Cookies', 'Cache/Cache_Data/data_0', 'Cache/Cache_Data/index'))
+    for path in candidates:
+        try: st = cache_path_stat(path)
+        except FileNotFoundError: continue
+        if not stat.S_ISREG(st.st_mode): raise ValueError(f'Tệp kiểm tra Chrome không hợp lệ: {path}')
+        try: probe_source(path)
+        except OSError as e:
+            if not access_conflict(e): raise
+            # A file probe alone cannot prove which Chrome user-data root is in
+            # use. Never shut down an unclassified process on this evidence.
+            raise ValueError(f'Không thể truy cập an toàn: {path.name}. Hãy thoát ứng dụng đang sử dụng tệp hoặc kiểm tra quyền truy cập, rồi dọn lại.') from e
+
+
+def cache_tree_plan(target):
+    # Preflight the whole allowed cache before removing any entry. Never follow
+    # links, delete special files or chmod a file to bypass access restrictions.
+    st = cache_path_stat(target)
+    if not stat.S_ISDIR(st.st_mode): raise ValueError(f'Cache không phải thư mục: {target}')
+    plan = []
+    def visit(path, original):
+        if not os.path.samestat(original, cache_path_stat(path)):
+            raise OSError(f'Cache đã thay đổi: {path}')
+        with os.scandir(path) as entries:
+            for entry in entries:
+                child = path / entry.name
+                # Use fresh lstat identity consistently; Windows DirEntry.stat
+                # may report zero st_dev/st_ino. Keep all safety checks.
+                info = cache_path_stat(child)
+                if reparse(info): raise ValueError(f'Cache chứa liên kết/junction: {child}')
+                if stat.S_ISDIR(info.st_mode): visit(child, info)
+                elif stat.S_ISREG(info.st_mode): plan.append((child, info, False))
+                else: raise ValueError(f'Cache chứa tệp đặc biệt: {child}')
+        plan.append((path, original, True))
+    visit(target, st)
+    return plan
+
+
+def clean_chrome_cache(text, report, expected_scope=None, ask=None):
+    scope = cache_scope(text)
+    if expected_scope is not None and scope != expected_scope:
+        raise ValueError('Phạm vi Chrome Profile đã thay đổi. Hãy xác nhận lại.')
+    prepare_cache_processes(scope, report, ask)
+    if cache_scope(text) != scope: raise ValueError('Phạm vi Chrome Profile đã thay đổi. Dừng dọn cache.')
+    cache_probe_scope(scope)
+    files = size = cleaned = 0
+    skipped = []
+    for target in cache_targets(scope):
+        ensure_chrome_closed(scope)
+        # Recheck state and scope; no cleanup in a .lock/recovery transition.
+        if cache_scope(text) != scope: raise ValueError('Phạm vi Chrome Profile đã thay đổi. Dừng dọn cache.')
+        try: plan = cache_tree_plan(target)
+        except FileNotFoundError:
+            if not exists(target): continue
+            skipped.append(str(target)); report('Bỏ qua cache đã thay đổi: '+str(target)); continue
+        except (OSError, ValueError) as e:
+            skipped.append(str(target)); report('Không dọn cache: '+str(e)); continue
+        ensure_chrome_closed(scope)
+        try:
+            for i, (path, original, directory) in enumerate(plan):
+                if i and i % 128 == 0:
+                    ensure_chrome_closed(scope)
+                    if cache_scope(text) != scope: raise ValueError('Phạm vi Chrome Profile đã thay đổi. Dừng dọn cache.')
+                current = cache_path_stat(path)
+                if not os.path.samestat(original, current) or stat.S_IFMT(current.st_mode) != stat.S_IFMT(original.st_mode):
+                    raise OSError(f'Cache đã thay đổi: {path}')
+                if directory: path.rmdir()
+                else:
+                    if (original.st_size, original.st_mtime_ns) != (current.st_size, current.st_mtime_ns):
+                        raise OSError(f'Cache đã thay đổi: {path}')
+                    path.unlink(); files += 1; size += current.st_size
+            cleaned += 1
+        except OSError as e:
+            skipped.append(str(target)); report('Dọn cache chưa hoàn tất: '+str(e))
+    return files, size, cleaned, skipped
+
+
 def blend_color(start, end, amount):
     """Mix palette colors without adding any imaging dependency."""
     first = tuple(int(start[i:i + 2], 16) for i in (1, 3, 5))
@@ -1840,6 +2304,8 @@ class ThemedMessageDialog:
             self.canvas.create_text(42, 48, text='?', fill=COL['bg'], font=('Segoe UI', 15, 'bold'), anchor='center')
         elif tone == 'orange':
             self.canvas.create_text(42, 48, text='!', fill=COL['bg'], font=('Segoe UI', 15, 'bold'), anchor='center')
+        elif tone == 'green':
+            self.canvas.create_line(35,48,40,53,49,43,fill=COL['bg'],width=3)
         else:
             self.canvas.create_line(36, 42, 48, 54, fill=COL['white'], width=2)
             self.canvas.create_line(48, 42, 36, 54, fill=COL['white'], width=2)
@@ -2200,6 +2666,7 @@ class App:
         label('chromehead','CHROME PROFILE',12,'white',True); label('profiledesc','Thư mục lưu Chrome Profile',9,'muted'); entry('profile',self.profile); button('browseprofile','DUYỆT',lambda:self.browse_dir(self.profile))
         label('chromedesc','Ứng dụng Chrome (tự tìm nếu để trống)',9,'muted'); entry('chrome',self.chrome); button('browsechrome','DUYỆT',self.browse_chrome)
         self.check=widget('check',tk.Checkbutton(cv,text='Tự mở Chrome Profile sau khi mở khóa',variable=self.auto,bg='#17283B',fg=COL['white'],activebackground='#17283B',activeforeground=COL['white'],selectcolor=COL['field'],disabledforeground=COL['soft'],font=('Segoe UI',9),anchor='w',highlightthickness=0,bd=0))
+        self.cache_btn=button('clean_cache','DỌN CACHE',self.clean_cache,'raised','accent')
         label('chromenote','Lưu ý: Đóng toàn bộ cửa sổ Chrome Profile trước khi khóa.',8,'orange'); self.chrome_btn=button('launch','▶  MỞ CHROME PROFILE',self.launch,'accent','bg','accent_hover')
         self.logs=widget('logs',tk.Text(cv,bg=COL['field'],fg=COL['muted'],relief='flat',bd=0,highlightthickness=1,highlightbackground=COL['border'],font=('Consolas',9),wrap='word',state='disabled',padx=9,pady=8))
         style=ttk.Style(self.root); style.theme_use('clam'); style.configure('FileLock.Vertical.TScrollbar',background=COL['raised'],troughcolor=COL['field'],bordercolor=COL['border'],lightcolor=COL['raised'],darkcolor=COL['raised'],arrowcolor=COL['muted'],arrowsize=9,width=11,relief='flat',borderwidth=0)
@@ -2254,7 +2721,7 @@ class App:
         y=101; L('pathhead',q,y+22); L('pathdesc',q,y+65); W('folder',q,y+90,rw-137,39); B('browsefolder',r+rw-94,y+90,74,39)
         y=265; L('pwhead',q,y+23); L('saved',q,y+64,rw-290); B('change',r+rw-254,y+58,136,31); B('forget',r+rw-110,y+58,90,31); L('pwdesc',q,y+102); W('password',q,y+123,rw-137,37); B('show',r+rw-94,y+123,74,37); L('pwhint',q,y+176,rw-42); B('unlock',q,y+200,rw-42,37)
         y=536; L('chromehead',q,y+23); L('profiledesc',q,y+63); W('profile',q,y+85,rw-137,36); B('browseprofile',r+rw-94,y+85,74,36); L('chromedesc',q,y+140); W('chrome',q,y+162,rw-137,36); B('browsechrome',r+rw-94,y+162,74,36)
-        W('check',q,y+211,rw-42,24); L('chromenote',q,y+266,rw-42); B('launch',q,y+305,rw-42,37)
+        W('check',q,y+211,rw-42,24); B('clean_cache',r+rw-140,y+237,119,27); L('chromenote',q,y+266,rw-42); B('launch',q,y+305,rw-42,37)
         cv.configure(scrollregion=(0,0,w,930)); self.paint_particles(False)
     def particle_sprite(self,tint,fx,fy,level):
         key=(tint,fx,fy,level)
@@ -2420,6 +2887,19 @@ class App:
                     try: accepted=ThemedMessageDialog(self.root,title=title,message=message,tone='orange',button=button,confirm=True).show()
                     except Exception as e: self.log('Không thể hiển thị xác nhận: '+str(e))
                     finally: reply.put(accepted)
+                elif kind=='cache_done':
+                    result,error=data; self.busy=False; self.refresh()
+                    if error:
+                        self.log('Dừng dọn cache: '+error)
+                        ThemedMessageDialog(self.root,title='Dừng dọn cache',message=error+'\n\nMột phần cache có thể đã được dọn trước khi dừng.',tone='orange').show()
+                    else:
+                        files,size,cleaned,skipped=result
+                        message=f'Đã dọn {files:,} tệp cache ({size/1024**2:,.2f} MiB).'
+                        if skipped: message+=f'\n{len(skipped)} thư mục cache không dọn hết; xem nhật ký.'
+                        self.log(message)
+                        ThemedMessageDialog(self.root,title='Dọn cache hoàn tất' if not skipped else 'Dọn cache một phần',message=message,tone='green' if not skipped else 'orange').show()
+                elif kind=='cache_cancelled':
+                    self.busy=False; self.refresh(); self.log('Đã hủy dọn cache.')
                 elif kind=='cancelled':
                     self.busy=False; self.refresh(); self.log('Đã hủy khóa do xung đột truy cập.')
                 else:
@@ -2438,6 +2918,31 @@ class App:
     def open_folder(self):
         try: os.startfile(str(paths(self.folder.get())[0]))
         except Exception as e: messagebox.showerror(APP,str(e),parent=self.root)
+    def clean_cache(self):
+        if self.busy: return
+        text=self.profile.get()
+        try:
+            scope=cache_scope(text)
+            root,profiles,shared=scope
+            desc=f'Dọn cache có thể tái tạo trong:\n{root}\n\n'
+            desc+=f'Phạm vi: {len(profiles)} hồ sơ Chrome'+(' và cache đồ họa dùng chung.' if shared else '.')
+            desc+='\nKhông xóa cookie, mật khẩu, lịch sử, extension hoặc dữ liệu website ngoại tuyến. Lần tải trang kế tiếp có thể chậm hơn.'
+            if not ThemedMessageDialog(self.root,title='Dọn cache Chrome?',message=desc,tone='orange',button='DỌN CACHE',confirm=True).show(): return
+        except Exception as e:
+            ThemedMessageDialog(self.root,title='Không thể dọn cache',message=str(e),tone='orange').show(); return
+        self.busy=True; self.refresh(); self.log('Đang dọn cache Chrome có thể tái tạo…')
+        def ask(title, message, button):
+            reply=queue.Queue(maxsize=1)
+            self.events.put(('conflict',(title,message,button,reply)))
+            return reply.get()
+        def task():
+            try:
+                result=clean_chrome_cache(text,lambda msg:self.events.put(('log',msg)),scope,ask)
+                self.events.put(('cache_done',(result,None)))
+            except LockCancelled: self.events.put(('cache_cancelled',None))
+            except Exception as e: self.events.put(('cache_done',(None,str(e))))
+        threading.Thread(target=task,daemon=False).start()
+
     def launch(self):
         try:
             args=chrome_args(find_chrome(self.chrome.get()),self.profile.get()); self.persist(); subprocess.Popen(args); self.log('Đã gửi lệnh mở Chrome Profile.')
