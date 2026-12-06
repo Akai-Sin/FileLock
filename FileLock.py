@@ -3028,7 +3028,7 @@ class App:
             self.protection.restore_handles(self.log)
         for journal in (cfg_path().parent/'transactions').glob('*.json'):
             self.log('Giao dịch chưa hoàn tất; kiểm tra thủ công: '+str(journal))
-        root.after(100,self.poll); root.after(45,self.animate); root.protocol('WM_DELETE_WINDOW',self.close)
+        self.particle_clock=time.monotonic(); root.after(100,self.poll); root.after(20,self.animate); root.protocol('WM_DELETE_WINDOW',self.close)
 
     def build(self):
         from tkinter import ttk
@@ -3038,7 +3038,7 @@ class App:
             self.art[name]=(cv.create_image(0,0,anchor='nw'),cv.create_rectangle(0,0,1,1,outline=COL['border']),cv.create_image(0,0,anchor='nw'))
         rng=random.Random(1728); self.sprites={}
         for _ in range(75):
-            x,y=rng.random(),rng.random(); tint=rng.choice([COL['accent'],COL['green']]); level=rng.choice([2,3,3,4]); speed=rng.uniform(.00015,.00030)
+            x,y=rng.random(),rng.random(); tint=rng.choice([COL['accent'],COL['green']]); level=rng.choice([2,3,3,4]); speed=rng.uniform(.005,.010)
             item=cv.create_image(0,0,anchor='nw',image=self.particle_sprite(tint,0,0,level))
             self.particles.append([item,x,y,tint,level,speed,None])
         # Use the actual application icon in the header when available.
@@ -3143,27 +3143,34 @@ class App:
         key=(tint,fx,fy,level)
         if key not in self.sprites:
             rgb=bytes.fromhex(tint[1:]); rows=bytearray()
-            for y in range(13):
+            for y in range(17):
                 rows.append(0)
-                for x in range(13):
-                    d=(x-6-fx/4)**2+(y-6-fy/4)**2
-                    rows.extend(rgb); rows.append(round(255*(.52*math.exp(-d/1.9)+.10*math.exp(-d/7.2))*level/4))
+                for x in range(17):
+                    d=(x-8-fx/4)**2+(y-8-fy/4)**2
+                    rows.extend(rgb); rows.append(round(255*(.52*math.exp(-d/3.2)+.10*math.exp(-d/12.2))*level/4))
             def chunk(kind,data): return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data)&0xffffffff)
-            png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',13,13,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(bytes(rows)))+chunk(b'IEND',b'')
+            png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',17,17,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(bytes(rows)))+chunk(b'IEND',b'')
             self.sprites[key]=tk.PhotoImage(master=self.canvas,data=png,format='PNG')
         return self.sprites[key]
-    def paint_particles(self,advance):
+    def paint_particles(self,elapsed):
         w,h=self.size
         for part in self.particles:
             item,u,v,tint,level,speed,old=part
-            if advance: v=(v-speed)%1; part[2]=v
+            if elapsed: v=(v-speed*elapsed)%1; part[2]=v
             x,y=u*w,v*h; ix,iy=int(x),int(y); fx,fy=int((x-ix)*4),int((y-iy)*4)
             key=(ix,iy,fx,fy)
             if key!=old:
-                self.canvas.coords(item,ix-6,iy-6); self.canvas.itemconfigure(item,image=self.particle_sprite(tint,fx,fy,level)); part[6]=key
+                if old is None or key[:2]!=old[:2]:
+                    self.canvas.coords(item,ix-8,iy-8)
+                if old is None or key[2:]!=old[2:]:
+                    self.canvas.itemconfigure(item,image=self.particle_sprite(tint,fx,fy,level))
+                part[6]=key
     def animate(self):
-        if time.monotonic()-max(self.last_resize,self.last_motion)>.25 and self.root.state()!='iconic': self.paint_particles(True)
-        self.root.after(45,self.animate)
+        now=time.monotonic()
+        # Time-based motion stays consistent across timer jitter; cap long stalls.
+        elapsed=min(.05,max(0.,now-self.particle_clock)); self.particle_clock=now
+        if now-max(self.last_resize,self.last_motion)>.25 and self.root.state()!='iconic': self.paint_particles(elapsed)
+        self.root.after(20,self.animate)
     def log(self,text):
         self.logs.configure(state='normal'); self.logs.insert('end',f'[{datetime.now():%H:%M:%S}] {text}\n'); self.logs.see('end'); self.logs.configure(state='disabled')
         self.footer.configure(text=text[:48]+('…' if len(text)>48 else ''))
