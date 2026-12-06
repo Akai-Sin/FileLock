@@ -6,23 +6,39 @@ Yêu cầu: Windows 10/11, Python 3.10 trở lên có Tkinter; không cần quy�
    python -m pip install -r requirements.txt
    python FileLock.py
 
-2. Build EXE:
-   python Build_EXE.py
-   Script tạo môi trường build riêng, cài cryptography/PyInstaller và tạo dist\FileLock.exe.
-   Giữ FileLock.ico cùng thư mục với Build_EXE.py và FileLock.py. Icon được tự động
-   nhúng vào EXE và dùng cho cửa sổ ứng dụng.
-   EXE là một tệp độc lập, không cần Python trên máy đích. Cần Internet khi cài thư viện build.
+2. Build EXE (không cần nhập lệnh CMD):
+   - Giải nén ZIP. Nhấp đúp Build_EXE.py bằng Python 3.10+ có Tkinter trên Windows.
+     Nếu .py chưa được liên kết với Python, chọn Open with > Python.
+   - Lần đầu, cửa sổ build tự tải wheel từ PyPI và hiển thị danh sách phiên bản/hash.
+     Đối chiếu độc lập nguồn gốc, cảnh báo bảo mật và SHA-256; chỉ nhấn
+     "Đã kiểm tra — Phê duyệt và build" sau khi kiểm tra. Hash tự tính không chứng
+     minh thư viện an toàn. Hủy sẽ không cài hoặc build; các wheel đã tải được giữ lại.
+     Script tự tạo requirements-build.lock.txt sau khi phê duyệt, không cần copy.
+   - Những lần sau, nhấp đúp Build_EXE.py; tự kiểm tra lock/wheelhouse rồi build.
+     Nếu lock/hash không khớp hoặc bộ wheelhouse chưa hoàn chỉnh, dừng và báo lỗi.
+     Khi cần đổi phiên bản Python/kiến trúc hoặc cập nhật thư viện, di chuyển
+     build-wheelhouse, requirements-build.candidate.txt và requirements-build.lock.txt
+     (nếu có) sang nơi khác rồi mở lại Build_EXE.py. Không tự ghi đè lock đã duyệt.
+   - Build dùng venv mới, pip --require-hashes, --no-index, pip check và PyInstaller.
+     Kết quả: dist\FileLock.exe và dist\FileLock.build.json (hash, danh sách thư viện).
+     Cửa sổ hiển thị nhật ký và nút mở thư mục dist khi thành công.
+   - Giữ FileLock.ico và FileLock_header.png cùng Build_EXE.py và FileLock.py.
+     EXE là một tệp độc lập, không cần Python trên máy đích. Internet cần khi tải wheel.
+   - CLI tùy chọn cho phát triển: python Build_EXE.py --prepare hoặc --build-only.
+     Chưa kiểm thử trực tiếp toàn bộ quy trình build trên Windows.
 
 3. Sử dụng:
    - Chọn thư mục, nhập mật khẩu tối thiểu 8 ký tự (nên dùng 16 ký tự trở lên) và xác nhận.
    - Chọn KHÓA THƯ MỤC. Sau khi có mật khẩu hợp lệ, quá trình khóa bắt đầu ngay,
-     không hỏi xác nhận Yes/No. FileLock tạo tệp mã hóa cạnh thư mục với đuôi .lock.
+     không hỏi xác nhận chung. Nếu quyền NTFS không tương đương chính sách riêng tư,
+   FileLock yêu cầu chấp thuận thay đổi ACL. FileLock tạo tệp cạnh thư mục với đuôi .lock.
    - Nút DUYỆT mở trực tiếp hộp thoại Windows tại This PC, không có cửa sổ trung gian.
      Chọn tệp .lock rồi nhấn Chọn tệp .lock (hoặc nhấp đúp). Để chọn thư mục,
      đánh dấu thư mục hoặc đi vào thư mục đó rồi nhấn nút Chọn thư mục trong
      cùng hộp thoại. Có thể nhập đường dẫn trực tiếp trên giao diện chính.
      Khi mở khóa, chọn tệp .lock và nhập mật khẩu.
-   - Lần khóa tiếp theo tại cùng đường dẫn dùng lại mật khẩu đã lưu, không hỏi lại mật khẩu.
+   - Lần khóa tiếp theo tại cùng đường dẫn dùng lại mật khẩu đã lưu hợp lệ.
+     Mật khẩu cũ ngắn vẫn mở được archive cũ, nhưng phải đổi trước khi khóa lại.
    - Nút ĐỔI MẬT KHẨU khả dụng khi đường dẫn có mật khẩu đã lưu và trạng thái mở/khóa hợp lệ.
      Nếu đang khóa, ứng dụng yêu cầu mở khóa trước; không mã hóa lại tệp .lock trực tiếp.
      Sau khi mở khóa, nhấn ĐỔI MẬT KHẨU, nhập mật khẩu hiện tại, mật khẩu mới
@@ -56,6 +72,9 @@ Yêu cầu: Windows 10/11, Python 3.10 trở lên có Tkinter; không cần quy�
      còn đầy đủ hoặc một phần; giữ cả bản mã hóa và bản phục hồi, kiểm tra trên bản sao.
    - .lock-restore-* là thư mục tạm khi mở khóa. Có thể chứa dữ liệu rõ nếu bị dừng đột ngột.
    - Khi cả thư mục và bản mã hóa cùng tồn tại, app báo CẦN KIỂM TRA và không tự ghi đè.
+   - Sau khi đổi tên vùng giải mã, FileLock kiểm tra tên và định danh thư mục đích
+     trước khi xóa tệp .lock. Nếu không xác minh được, giữ tệp .lock, dữ liệu
+     phục hồi và nhật ký giao dịch; kiểm tra cả các thư mục cùng cấp.
    - Nếu cần phục hồi, sao lưu tệp .lock vào thư mục khác trước và dùng FileLock mở
      bản sao ở vị trí không có thư mục trùng tên. So sánh dữ liệu trước khi dọn bản cũ.
 
@@ -231,3 +250,52 @@ DỌN CACHE CHROME (thủ công)
      cho phép nêu trên, không dọn toàn bộ GPUPersistentCache hoặc cache WebView.
      Giữ bản sửa lỗi định danh Windows: lấy lstat mới thay vì DirEntry.stat
      khi lập kế hoạch dọn, không bỏ qua các kiểm tra an toàn.
+
+
+8. Gia cố bảo mật theo kiểm thử Test Lab (FL-01 đến FL-07):
+   - FL-01: Xác thực toàn bộ tệp .lock cuối cùng qua handle đang giữ trên Windows,
+     so digest bản rõ đã đóng gói trước khi đổi tên/xóa nguồn. Giữ nguồn nếu thất bại.
+   - FL-02: Tạo mật khẩu mới luôn xác nhận và tối thiểu 8 ký tự; lõi kiểm tra cả
+     mật khẩu lưu cũ trước khi khóa. Không áp độ dài mới cho thao tác mở archive cũ.
+   - FL-03: Windows giữ handle thư mục và từng tệp nguồn, không chia sẻ ghi/xóa;
+     kiểm tra luồng phụ NTFS, băm dữ liệu từ handle ổn định theo nhóm đa luồng,
+     xóa đúng đối tượng qua handle, xóa thư mục chỉ khi rỗng. Không xóa đệ quy
+     thư mục nguồn. Dữ liệu mới ngoài danh sách không bị xóa bởi FileLock.
+     Nếu xung đột, thiếu quyền, tệp chỉ đọc hoặc API không hỗ trợ, dừng và giữ
+     .lock cùng .lock-recovery. Recovery có thể chỉ còn phần chưa dọn; không
+     ghi đè hoặc xóa bất kỳ bản nào khi chưa đối chiếu. Nhiều handle hơn khi khóa.
+     Không phải snapshot hệ thống tệp, không bảo vệ tuyệt đối trước admin/malware.
+   - FL-04: Vùng giải mã Windows được tạo với DACL tường minh, bảo vệ kế thừa,
+     owner là người dùng hiện tại, chỉ cấp quyền cho người dùng hiện tại và SYSTEM.
+     Kiểm tra DACL/owner trước khi ghi bản rõ; giữ handle vùng tạm đến khi công bố.
+     Không bảo toàn ACL/owner riêng từng tệp; chấp thuận chính sách riêng khi ACL
+     nguồn khác. Có thể không hỗ trợ ổ không có ACL NTFS; không ghi bản rõ nếu
+     không xác nhận được quyền. Administrator có thể vượt qua ranh giới này.
+   - FL-05: Nhật ký tại %LOCALAPPDATA%\FileLock\transactions được tạo trước vùng
+     tạm; nếu bị ngắt, giao diện báo CẦN KIỂM TRA, chỉ rõ journal/vùng tạm.
+     Thư mục tạm cũ cùng thư mục cha không được tự quy thuộc/xóa. Khi thấy cảnh báo,
+     giữ archive và mọi bản rõ, sao lưu riêng, mở bản sao archive tại vị trí khác
+     không có vùng tạm/journal; đối chiếu dữ liệu và kiểm tra quyền rồi mới xử lý
+     thủ công vùng tạm/journal tương ứng. Không xóa theo tiền tố tên đơn thuần.
+     Nếu journal sót nhưng vùng tạm không còn, vẫn kiểm tra trạng thái giao dịch
+     trước khi bỏ journal. Nhật ký không lưu mật khẩu hoặc nội dung bản rõ.
+   - FL-06: Không tìm chrome.exe qua PATH. Chỉ chạy đường dẫn cài đặt/được chọn
+     khi Windows xác nhận chữ ký Authenticode hợp lệ và signer Google LLC;
+     giữ handle thực thi khi kiểm tra và khởi chạy. Chrome portable không có chữ
+     ký phù hợp sẽ bị từ chối. Xác minh chạy nền riêng, không nằm trong giải mã.
+   - FL-07: Build mới từ wheelhouse đã duyệt hash, venv mới, pip check và manifest
+     thành phần/SHA-256. Khâu duyệt phụ thuộc và EXE Windows vẫn phải thực hiện.
+   - Phạm vi dọn cache Chrome, thuật toán AES-256-GCM/scrypt và định dạng .lock
+     giữ nguyên. Không thay đổi giao diện bố cục, không có số phiên bản.
+   - DPAPI cùng tài khoản, xóa vật lý trên SSD và bảo vệ trước Administrator
+     vẫn có giới hạn như mục 4; không coi đây là bản chống malware tuyệt đối.
+
+9. Kiểm thử bản gia cố:
+   python -m unittest -v test_security_hardening (Linux, dữ liệu giả)
+   python -m unittest -v test_windows_ntfs (Windows/NTFS, dữ liệu giả)
+   Kiểm thử Linux đã đạt 14/14; tương thích hai chiều với bản trước, kể cả mở
+   archive cũ mật khẩu ngắn. Windows NTFS smoke test được cung cấp nhưng chưa chạy.
+   Chưa nghiệm thu DACL hai tài khoản, ADS/handle Windows, mất điện, chữ ký Chrome
+   thực tế, DPAPI, dependency lock thực tế và EXE. Cần thử trên dữ liệu giả và sao
+   lưu độc lập trước khi sử dụng dữ liệu chính. Không cam kết mức tăng thời gian
+   khóa/mở khóa trên Windows khi chưa benchmark thực tế.

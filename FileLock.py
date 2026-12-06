@@ -3,12 +3,13 @@
 import base64
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
-from contextlib import nullcontext
+from contextlib import nullcontext, contextmanager
 from functools import lru_cache
 import ctypes
 from ctypes import wintypes
 import hashlib
 import io
+from itertools import islice
 import json
 import math
 import zlib
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import uuid
 import threading
 import time
 import tkinter as tk
@@ -340,6 +342,13 @@ class WinArchiveProtection:
             except BaseException:
                 self.close_handle(h); raise
 
+    @contextmanager
+    def reader(self, p):
+        with self.lock:
+            self.hold(p)
+            with read_win_handle(self.handles[path_key(p)][0]) as f:
+                yield f
+
     def _release(self, p):
         held = self.handles.pop(path_key(p), None)
         if held: self.close_handle(held[0])
@@ -364,7 +373,7 @@ class WinArchiveProtection:
                 except Exception as e: report('Không giữ được handle cho tệp đã khóa: '+str(e))
 
     def protect_new(self, p, report):
-        """Called only after ciphertext verification, BEFORE removing source."""
+        """Pin final archive and apply protection BEFORE source removal."""
         with self.lock:
             ident = self.hold(p)
             h = self.handles[path_key(p)][0]
@@ -1008,8 +1017,36 @@ class RestoreQueue:
         while self.pending: self.reap(True)
 
 
-def authenticate(archive, password, block=BLOCK, keys=None):
-    with archive.open('rb') as f, EncryptedReader(f, password, block, keys) as reader:
+@contextmanager
+def read_win_handle(handle):
+    """Duplicate the existing kernel handle, not its pathname."""
+    import msvcrt
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.GetCurrentProcess.restype = wintypes.HANDLE
+    k.DuplicateHandle.argtypes = [wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE,
+                                  ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD,
+                                  wintypes.BOOL, wintypes.DWORD]
+    k.DuplicateHandle.restype = wintypes.BOOL
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    dup = wintypes.HANDLE(); proc = k.GetCurrentProcess()
+    if not k.DuplicateHandle(proc, handle, proc, ctypes.byref(dup), 0, False, 2):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try: fd = msvcrt.open_osfhandle(dup.value, os.O_RDONLY | os.O_BINARY)
+    except BaseException: k.CloseHandle(dup); raise
+    with os.fdopen(fd, 'rb') as f:
+        f.seek(0); yield f
+
+
+@contextmanager
+def archive_reader(archive, protection=None):
+    if protection is not None:
+        with protection.reader(archive) as f: yield f
+    else:
+        with archive.open('rb') as f: yield f
+
+
+def authenticate(archive, password, block=BLOCK, keys=None, protection=None):
+    with archive_reader(archive, protection) as f, EncryptedReader(f, password, block, keys) as reader:
         buf = bytearray(block)
         while reader.readinto(buf): pass
         return reader.hash.digest()
@@ -1028,6 +1065,308 @@ def cleanup_tree(p):
         os.chmod(path, stat.S_IWRITE | stat.S_IREAD); fn(path)
     shutil.rmtree(p, onerror=retry)
 
+
+
+
+def validate_new_password(password):
+    if not isinstance(password, str) or len(password) < 8:
+        raise ValueError('Mật khẩu khóa phải có ít nhất 8 ký tự. Đổi mật khẩu đã lưu nếu quá ngắn.')
+
+
+def win_file_api():
+    k = conflict_kernel_api()
+    k.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(WinArchiveProtection.Info)]
+    k.GetFileInformationByHandle.restype = wintypes.BOOL
+    k.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k.SetFileInformationByHandle.restype = wintypes.BOOL
+    return k
+
+
+
+@contextmanager
+def pinned_parent(parent):
+    if os.name!='nt':
+        yield; return
+    k=win_file_api(); held=[]
+    try:
+        for p in reversed((parent,*parent.parents)):
+            h=k.CreateFileW(str(p),0x80,3,None,3,0x02000000|0x00200000,None)
+            if h==ctypes.c_void_p(-1).value: raise ctypes.WinError(ctypes.get_last_error())
+            held.append(h); info=WinArchiveProtection.Info()
+            if not k.GetFileInformationByHandle(h,ctypes.byref(info)) or not info.attrs&0x10 or info.attrs&0x400:
+                raise ValueError('Thư mục cha không ổn định hoặc là junction: '+str(p))
+        yield
+    finally:
+        for h in reversed(held): k.CloseHandle(h)
+
+
+def rename_info_buffer(dest):
+    # Fixed-width Win32 types; WCHAR is UTF-16 even when tests run on Linux.
+    # Include an explicit trailing NUL, but exclude it from FileNameLength.
+    class RenameInfo(ctypes.Structure):
+        _fields_=[('flags',ctypes.c_uint32),('root',ctypes.c_void_p),
+                  ('length',ctypes.c_uint32),('name',ctypes.c_uint16*1)]
+    name=str(dest)
+    if '\0' in name: raise ValueError('Tên thư mục đích không hợp lệ.')
+    encoded=name.encode('utf-16-le')
+    size=RenameInfo.name.offset+len(encoded)+2
+    buf=ctypes.create_string_buffer(max(size,ctypes.sizeof(RenameInfo)))
+    info=RenameInfo.from_buffer(buf); info.flags=0; info.root=None; info.length=len(encoded)
+    ctypes.memmove(ctypes.addressof(buf)+RenameInfo.name.offset,encoded,len(encoded))
+    return buf
+
+
+def rename_held_directory(h, dest):
+    # FILE_RENAME_INFO: ReplaceIfExists=False, RootDirectory=NULL, absolute path.
+    buf=rename_info_buffer(dest)
+    k=win_file_api()
+    if not k.SetFileInformationByHandle(h,3,buf,len(buf)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def held_directory_path(h):
+    k=win_file_api()
+    api=k.GetFinalPathNameByHandleW
+    api.argtypes=[wintypes.HANDLE,wintypes.LPWSTR,wintypes.DWORD,wintypes.DWORD]
+    api.restype=wintypes.DWORD
+    size=512
+    while size<=32768:
+        buf=ctypes.create_unicode_buffer(size)
+        n=api(h,buf,size,0)
+        if not n: raise ctypes.WinError(ctypes.get_last_error())
+        if n<size: return buf.value
+        size=n+1
+    raise RuntimeError('Không đọc được tên thư mục sau giải mã.')
+
+
+def verify_published_directory(folder, stage_stat, stage_handle=None):
+    # Verify both the actual spelling and identity before deleting the archive.
+    # The held object supplies the real name; the target must still be that object.
+    if stage_handle is not None:
+        from ntpath import basename
+        actual=held_directory_path(stage_handle)
+        if basename(actual)!=folder.name:
+            raise RuntimeError(f'Tên thư mục sau giải mã không đúng: {actual}. Tên dự kiến: {folder}. Giữ tệp .lock để kiểm tra.')
+    try: current=folder.lstat()
+    except OSError as e:
+        raise RuntimeError(f'Không xác nhận được thư mục đã giải mã: {folder}. Giữ tệp .lock để kiểm tra.') from e
+    if reparse(current) or not stat.S_ISDIR(current.st_mode) or not os.path.samestat(stage_stat,current):
+        raise RuntimeError(f'Định danh thư mục sau giải mã không khớp: {folder}. Giữ tệp .lock để kiểm tra.')
+
+
+def win_source_handle(k, p, directory):
+    # DELETE access + no sharing of WRITE or DELETE. Reject existing writers.
+    access = 0x10000 | 0x80000000
+    h = k.CreateFileW(str(p), access, 1, None, 3,
+                      0x00200000 | (0x02000000 if directory else 0), None)
+    if h == ctypes.c_void_p(-1).value: raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        info = WinArchiveProtection.Info()
+        if not k.GetFileInformationByHandle(h, ctypes.byref(info)): raise ctypes.WinError(ctypes.get_last_error())
+        if (bool(info.attrs & 0x10) != directory or info.attrs & (0x400 | 0x4000 | 0x1000)
+                or (not directory and info.links != 1)):
+            raise ValueError('Đối tượng nguồn không còn an toàn: '+str(p))
+        return h, info
+    except BaseException: k.CloseHandle(h); raise
+
+
+def mark_delete(k, h):
+    # The filesystem rejects deletion of a nonempty directory. No recursive delete.
+    flag = ctypes.c_ubyte(1)
+    if not k.SetFileInformationByHandle(h, 4, ctypes.byref(flag), ctypes.sizeof(flag)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def reject_held_streams(p, h):
+    # No path reopen while DELETE-capable handles exclude other writers.
+    api = handle_stream_api()
+    for size in (4096, 65536, 1048576):
+        buf = ctypes.create_string_buffer(size)
+        if api(h, 7, buf, size):
+            # A directory without data streams may return a zeroed buffer.
+            if not buf.raw[:8].strip(b'\0'): return
+            check_stream_buffer(buf.raw, p); return
+        error = ctypes.get_last_error()
+        if error == 38: return  # ERROR_HANDLE_EOF: no streams
+        if error not in (122, 234): raise ctypes.WinError(error)
+    raise RuntimeError('Không xác nhận được luồng dữ liệu NTFS: '+str(p))
+
+
+def verify_source_handle(p, h, entry):
+    reject_held_streams(p,h)
+    with read_win_handle(h) as f:
+        st = os.fstat(f.fileno())
+        if (st.st_size, st.st_mtime_ns) != entry[1:3] or hash_file(f) != entry[3]:
+            raise RuntimeError('Dữ liệu nguồn đã thay đổi: '+str(p))
+
+
+def remove_verified_source(root, before, workers):
+    """Only remove known, individually verified objects. New/changed data survives.
+
+    On Windows keep all directory handles stable and verify each file on its
+    DELETE-capable, write-exclusive handle. No pathname-based recursive removal.
+    POSIX is a test-only fallback, not a Windows security claim.
+    """
+    if os.name != 'nt':
+        if snapshot(root, True, workers) != before:
+            raise RuntimeError('Dữ liệu thay đổi; giữ bản phục hồi.')
+        for name, entry in reversed(list(before.items())):
+            p = root / name
+            if entry[0]: p.rmdir()
+            else:
+                with p.open('rb') as f:
+                    st = os.fstat(f.fileno())
+                    if (st.st_size, st.st_mtime_ns) != entry[1:3] or hash_file(f) != entry[3] or not os.path.samestat(st, p.lstat()):
+                        raise RuntimeError('Dữ liệu thay đổi: '+str(p))
+                p.unlink()
+        return
+    k = win_file_api(); dirs = []; files = []
+    try:
+        # Pin every known directory (including root) against replacement/rename.
+        # No deletion until all file handles have been acquired and verified.
+        for name, entry in before.items():
+            if entry[0]:
+                p = root / name
+                h, info = win_source_handle(k, p, True)
+                dirs.append((p, h))
+                reject_held_streams(p,h)
+        for name, entry in before.items():
+            if not entry[0]:
+                p = root / name; h, info = win_source_handle(k, p, False)
+                files.append((p, h, entry))
+        # Hash from stable handles in parallel, without a further pathname scan.
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, MAX_SCAN_WORKERS))) as pool:
+            for off in range(0, len(files), SCAN_BATCH):
+                jobs = [pool.submit(verify_source_handle, p, h, e) for p,h,e in files[off:off+SCAN_BATCH]]
+                for job in jobs: job.result()
+        # New entries are never in this list; nonempty directories remain intact.
+        while files:
+            p,h,e = files.pop();
+            try: mark_delete(k,h)
+            finally: k.CloseHandle(h)
+        while dirs:
+            p,h = dirs.pop()
+            try: mark_delete(k,h)
+            finally: k.CloseHandle(h)
+    finally:
+        for _,h,_ in files: k.CloseHandle(h)
+        for _,h in dirs: k.CloseHandle(h)
+
+
+def restore_journal(folder):
+    key = hashlib.sha256(path_key(folder).encode('utf-8')).hexdigest()
+    return cfg_path().parent / 'transactions' / (key+'.json')
+
+
+def recovery_warning(folder):
+    journal = restore_journal(folder)
+    if exists(journal):
+        try:
+            entry=json.loads(journal.read_text(encoding='utf-8'))
+            stage=Path(entry['stage'])
+            if stage.parent==folder.parent and stage.name.startswith('.lock-restore-'):
+                return 'Giao dịch chưa hoàn tất. Kiểm tra vùng tạm: '+str(stage)+' và thư mục cùng cấp (có thể đã đổi tên). Giữ tệp .lock. | Nhật ký: '+str(journal)
+        except (OSError,ValueError,KeyError,TypeError): pass
+        return 'Giao dịch mở khóa chưa hoàn tất. Kiểm tra nhật ký: '+str(journal)
+    # Older releases used random names, so these cannot be attributed reliably.
+    try:
+        for p in folder.parent.glob('.lock-restore-*'):
+            return 'Có vùng khôi phục tạm chưa kiểm tra: '+str(p)
+    except OSError: return 'Không kiểm tra được vùng khôi phục tạm.'
+    return None
+
+
+def private_stage(stage):
+    if os.name != 'nt':
+        stage.mkdir(mode=0o700); return
+    # Explicit protected DACL from creation, not an ACL applied after plaintext.
+    k = win_file_api(); adv = ctypes.WinDLL('advapi32', use_last_error=True)
+    ptr = ctypes.c_void_p; dw = wintypes.DWORD; pp = ctypes.POINTER(ptr)
+    k.GetCurrentProcess.restype = wintypes.HANDLE
+    k.LocalFree.argtypes = [ptr]; k.LocalFree.restype = ptr
+    adv.OpenProcessToken.argtypes = [wintypes.HANDLE,dw,ctypes.POINTER(wintypes.HANDLE)]
+    adv.GetTokenInformation.argtypes = [wintypes.HANDLE,ctypes.c_int,ptr,dw,ctypes.POINTER(dw)]
+    adv.ConvertSidToStringSidW.argtypes = [ptr,pp]; adv.ConvertSidToStringSidW.restype = wintypes.BOOL
+    adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [wintypes.LPCWSTR,dw,pp,ctypes.POINTER(dw)]
+    adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    adv.GetSecurityDescriptorDacl.argtypes = [ptr,ctypes.POINTER(wintypes.BOOL),pp,ctypes.POINTER(wintypes.BOOL)]
+    adv.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    adv.GetSecurityInfo.argtypes = [wintypes.HANDLE,ctypes.c_int,dw,pp,pp,pp,pp,pp]; adv.GetSecurityInfo.restype = dw
+    adv.EqualSid.argtypes = [ptr,ptr]; adv.EqualSid.restype = wintypes.BOOL
+    adv.GetSecurityDescriptorControl.argtypes = [ptr,ctypes.POINTER(wintypes.WORD),ctypes.POINTER(dw)]; adv.GetSecurityDescriptorControl.restype = wintypes.BOOL
+    class SA(ctypes.Structure):
+        _fields_ = [('length',dw),('descriptor',ptr),('inherit',wintypes.BOOL)]
+    k.CreateDirectoryW.argtypes = [wintypes.LPCWSTR,ctypes.POINTER(SA)]; k.CreateDirectoryW.restype = wintypes.BOOL
+    buf,sid = cache_token_user(k.GetCurrentProcess(),k,adv)
+    sid_text=ptr(); sd=ptr(); actual=ptr(); h=None
+    if not adv.ConvertSidToStringSidW(sid,ctypes.byref(sid_text)): raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        user=ctypes.wstring_at(sid_text)
+        if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW('O:'+user+'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;'+user+')',1,ctypes.byref(sd),None): raise ctypes.WinError(ctypes.get_last_error())
+        sa=SA(ctypes.sizeof(SA),sd,False)
+        if not k.CreateDirectoryW(str(stage),ctypes.byref(sa)): raise ctypes.WinError(ctypes.get_last_error())
+        h=k.CreateFileW(str(stage),0x20000|0x10000|0x80,3,None,3,0x02000000|0x00200000,None)
+        if h==ptr(-1).value: h=None; raise ctypes.WinError(ctypes.get_last_error())
+        info=WinArchiveProtection.Info()
+        if not k.GetFileInformationByHandle(h,ctypes.byref(info)) or not info.attrs&0x10 or info.attrs&0x400:
+            raise RuntimeError('Vùng khôi phục không phải thư mục thường.')
+        expected_acl=ptr(); present=wintypes.BOOL(); defaulted=wintypes.BOOL()
+        if not adv.GetSecurityDescriptorDacl(sd,ctypes.byref(present),ctypes.byref(expected_acl),ctypes.byref(defaulted)) or not present.value or not expected_acl.value:
+            raise RuntimeError('Không đọc được DACL dự kiến.')
+        actual_acl=ptr(); owner=ptr(); rc=adv.GetSecurityInfo(h,1,5,ctypes.byref(owner),None,ctypes.byref(actual_acl),None,ctypes.byref(actual))
+        if rc: raise ctypes.WinError(rc)
+        if not owner.value or not adv.EqualSid(owner,sid): raise RuntimeError('Chủ sở hữu vùng khôi phục không đúng.')
+        control=wintypes.WORD(); revision=dw()
+        if not adv.GetSecurityDescriptorControl(actual,ctypes.byref(control),ctypes.byref(revision)) or not control.value & 0x1000 or not actual_acl.value:
+            raise RuntimeError('Không xác nhận được DACL riêng của vùng khôi phục.')
+        def acl_bytes(a): return ctypes.string_at(a,struct.unpack('<H',ctypes.string_at(a.value+2,2))[0])
+        if acl_aces(acl_bytes(expected_acl)) != acl_aces(acl_bytes(actual_acl)):
+            raise RuntimeError('DACL vùng khôi phục không khớp; không ghi bản rõ.')
+        result=h; h=None; return result
+    finally:
+        if h: k.CloseHandle(h)
+        if actual.value: k.LocalFree(actual)
+        if sd.value: k.LocalFree(sd)
+        k.LocalFree(sid_text)
+
+
+
+def source_acl_warning(folder, before, workers):
+    if os.name != 'nt': return False
+    k=win_file_api(); adv=ctypes.WinDLL('advapi32',use_last_error=True)
+    ptr=ctypes.c_void_p; dw=wintypes.DWORD; pp=ctypes.POINTER(ptr)
+    k.GetCurrentProcess.restype=wintypes.HANDLE
+    k.LocalFree.argtypes=[ptr]; k.LocalFree.restype=ptr
+    adv.OpenProcessToken.argtypes=[wintypes.HANDLE,dw,ctypes.POINTER(wintypes.HANDLE)]
+    adv.GetTokenInformation.argtypes=[wintypes.HANDLE,ctypes.c_int,ptr,dw,ctypes.POINTER(dw)]
+    adv.GetLengthSid.argtypes=[ptr]; adv.GetLengthSid.restype=dw
+    adv.GetNamedSecurityInfoW.argtypes=[wintypes.LPWSTR,ctypes.c_int,dw,pp,pp,pp,pp,pp]; adv.GetNamedSecurityInfoW.restype=dw
+    adv.GetSecurityDescriptorControl.argtypes=[ptr,ctypes.POINTER(wintypes.WORD),ctypes.POINTER(dw)]; adv.GetSecurityDescriptorControl.restype=wintypes.BOOL
+    buf,sid=cache_token_user(k.GetCurrentProcess(),k,adv)
+    private_sids={ctypes.string_at(sid,adv.GetLengthSid(sid)), bytes.fromhex('010100000000000512000000')}
+    def is_private(p):
+        acl=ptr(); sd=ptr()
+        rc=adv.GetNamedSecurityInfoW(str(p),1,4,None,None,ctypes.byref(acl),None,ctypes.byref(sd))
+        if rc: raise ctypes.WinError(rc)
+        try:
+            if not acl.value: return False
+            raw=ctypes.string_at(acl,struct.unpack('<H',ctypes.string_at(acl.value+2,2))[0]); aces=acl_aces(raw)
+            control=wintypes.WORD(); rev=dw()
+            if not adv.GetSecurityDescriptorControl(sd,ctypes.byref(control),ctypes.byref(rev)): raise ctypes.WinError(ctypes.get_last_error())
+            if p==folder and not control.value&0x1000: return False
+            # Exact set of user/SYSTEM allow ACEs; no other explicit or inherited rights.
+            return (len(aces)==len(private_sids) and all(a[0]==0 and len(a)>=20 and struct.unpack_from('<I',a,4)[0]==0x1f01ff for a in aces)
+                    and {a[8:] for a in aces}==private_sids)
+        finally:
+            if sd.value: k.LocalFree(sd)
+    if not is_private(folder): return True
+    with ThreadPoolExecutor(max_workers=max(1,min(workers,MAX_SCAN_WORKERS))) as pool:
+        paths_iter=(folder/name for name in before if name)
+        # Bounded waves; stop at the first non-private ACL.
+        while True:
+            batch=list(islice(paths_iter,SCAN_BATCH))
+            if not batch: return False
+            if not all(pool.map(is_private,batch)): return True
 
 
 # On-demand process conflict handling. No background watcher and no forced termination.
@@ -1240,7 +1579,7 @@ def resolve_conflict(path, report, ask):
 
 
 def lock_with_conflict_management(folder, archive, recovery, password, remember, report, protection, ask):
-    if os.name != 'nt': return lock_folder(folder, archive, recovery, password, remember, report, protection)
+    if os.name != 'nt': return lock_folder(folder, archive, recovery, password, remember, report, protection, ask)
     if not folder.is_dir() or exists(archive) or exists(recovery): raise ValueError('Trạng thái thư mục không cho phép khóa.')
     handled = 0
     for path in chrome_probe_paths(folder):
@@ -1252,22 +1591,34 @@ def lock_with_conflict_management(folder, archive, recovery, password, remember,
             resolve_conflict(path, report, ask)
     # Restart from a fresh scan at most once. Never retry after publishing an archive
     # or staging/removing plaintext; those states require manual recovery.
-    try: return lock_folder(folder, archive, recovery, password, remember, report, protection)
+    try: return lock_folder(folder, archive, recovery, password, remember, report, protection, ask)
     except OSError as e:
         path = source_conflict_path(e, folder)
         if path is None or not folder.is_dir() or exists(archive) or exists(recovery): raise
         report('Phát hiện xung đột truy cập; đang kiểm tra tiến trình…')
         resolve_conflict(path, report, ask)
         report('Đang thực hiện lại từ bước kiểm tra dữ liệu…')
-        return lock_folder(folder, archive, recovery, password, remember, report, protection)
+        return lock_folder(folder, archive, recovery, password, remember, report, protection, ask)
 
 
-def lock_folder(folder, archive, recovery, password, remember, report, protection=None):
+def lock_folder(folder, archive, recovery, password, remember, report, protection=None, ask=None):
+    with pinned_parent(folder.parent):
+        return _lock_folder(folder,archive,recovery,password,remember,report,protection,ask)
+
+
+def _lock_folder(folder, archive, recovery, password, remember, report, protection=None, ask=None):
     if not folder.is_dir() or exists(archive) or exists(recovery): raise ValueError('Trạng thái thư mục không cho phép khóa.')
+    validate_new_password(password)
+    if recovery_warning(folder): raise RuntimeError(recovery_warning(folder))
+    if os.name == 'nt' and protection is None: raise RuntimeError('Thiếu handle bảo vệ Windows; không khóa.')
     report('Đang kiểm tra tính toàn vẹn dữ liệu…')
     workers = scan_workers(folder)
     tuner = AdaptiveScan(workers)
     before = snapshot(folder, True, workers, tuner)
+    if source_acl_warning(folder,before,workers):
+        text='FileLock khôi phục dữ liệu với quyền riêng của tài khoản hiện tại và SYSTEM, không bảo toàn ACL tùy chỉnh hoặc quyền chia sẻ cũ. Chỉ tiếp tục nếu bạn chấp nhận chính sách quyền riêng này.'
+        if ask is None: raise RuntimeError(text)
+        if not ask('Xác nhận thay đổi quyền truy cập',text,'TIẾP TỤC'): raise LockCancelled()
     names = set()
     for name in before:
         safe_member(name)
@@ -1306,8 +1657,6 @@ def lock_folder(folder, archive, recovery, password, remember, report, protectio
                     buffered.detach()
                 if pipeline: producer.finish()
                 expected = writer.finish()
-        report('Đang xác thực toàn bộ bản mã hóa…')
-        if authenticate(tmp, password, block, keys) != expected: raise RuntimeError('Bản mã hóa không khớp, đã hủy khóa.')
         if snapshot(folder, True, workers, tuner) != before: raise RuntimeError('Thư mục đã thay đổi, hãy đóng ứng dụng đang sử dụng rồi thử lại.')
         # Recheck likely Chrome writers immediately before publishing the archive.
         # Never close an application or retry from inside the commit stage.
@@ -1316,13 +1665,15 @@ def lock_folder(folder, archive, recovery, password, remember, report, protectio
         remember()  # Persist the password before any plaintext is removed.
         move_new(tmp, archive)
         if protection is not None: protection.protect_new(archive, report)
-        # A verified archive is now safely in place. Stage the source before deletion.
+        # Authenticate the final ciphertext, using the same held object on Windows.
+        report('Đang xác thực tệp mã hóa cuối cùng…')
+        if authenticate(archive, password, block, keys, protection) != expected:
+            raise RuntimeError('Bản mã hóa cuối cùng không khớp; giữ nguyên dữ liệu gốc.')
         move_new(folder, recovery)
-        if snapshot(recovery, True, workers, tuner) != before:
-            if not exists(folder): move_new(recovery, folder)
-            raise RuntimeError('Dữ liệu thay đổi khi khóa. Bản mã hóa được giữ lại; không xóa bản gốc.')
-        report('Đang xóa dữ liệu gốc sau khi xác thực…')
-        cleanup_tree(recovery)
+        report('Đang xóa từng đối tượng nguồn đã xác thực…')
+        try: remove_verified_source(recovery, before, workers)
+        except Exception as e:
+            raise RuntimeError(f'Không thể dọn nguồn an toàn: {e}. Giữ tệp .lock và bản .lock-recovery để đối chiếu.') from e
         report('Đã khóa thư mục.')
     finally:
         if exists(tmp): tmp.unlink()
@@ -1337,15 +1688,28 @@ def safe_member(name):
 
 
 def unlock_folder(folder, archive, recovery, password, remember, report, protection=None):
+    with pinned_parent(folder.parent):
+        return _unlock_folder(folder,archive,recovery,password,remember,report,protection)
+
+
+def _unlock_folder(folder, archive, recovery, password, remember, report, protection=None):
+    if os.name=='nt' and protection is None: raise RuntimeError('Thiếu handle bảo vệ Windows; không mở khóa.')
     if exists(folder) or exists(recovery) or not archive.is_file() or reparse(archive.lstat()): raise ValueError('Trạng thái thư mục không cho phép mở khóa.')
+    if recovery_warning(folder): raise RuntimeError(recovery_warning(folder))
     if protection is not None: protection.hold(archive)
     report('Đang kiểm tra mật khẩu và tính toàn vẹn…')
     workers, block, budget = restore_settings(archive, archive.stat().st_size)
     keys = OperationKeys(password)
-    expected = authenticate(archive, password, block, keys)  # Before ANY plaintext is written.
-    stage = Path(tempfile.mkdtemp(prefix='.lock-restore-', dir=folder.parent))
-    published = False
+    expected = authenticate(archive, password, block, keys, protection)  # Before ANY plaintext is written.
+    stage = folder.parent / ('.lock-restore-'+uuid.uuid4().hex)
+    journal = restore_journal(folder); journal.parent.mkdir(parents=True, exist_ok=True)
+    with journal.open('x', encoding='utf-8') as jf:
+        json.dump({'folder':str(folder),'archive':str(archive),'stage':str(stage)},jf,ensure_ascii=False)
+        jf.flush(); os.fsync(jf.fileno())
+    published = False; publication_attempted = False; stage_stat = None; stage_handle=None
     try:
+        stage_handle=private_stage(stage); stage_stat = stage.lstat()
+        report('Vùng khôi phục riêng: chỉ tài khoản hiện tại và SYSTEM; không phục hồi ACL riêng của từng tệp.')
         report('Đang giải mã thư mục…')
         batch = []; batch_bytes = 0
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='FileLockRestore') as pool:
@@ -1355,7 +1719,7 @@ def unlock_folder(folder, archive, recovery, password, remember, report, protect
                 if batch:
                     restores.submit(batch, batch_bytes); batch.clear(); batch_bytes = 0
             # File and decrypt context stay alive until the producer is joined.
-            with archive.open('rb') as f, EncryptedReader(f, password, block, keys) as decrypted:
+            with archive_reader(archive, protection) as f, EncryptedReader(f, password, block, keys) as decrypted:
                 with (DecryptionPipeline(decrypted, block) if workers > 1 else nullcontext(decrypted)) as stream:
                     with io.BufferedReader(stream, block) as reader:
                         with tarfile.open(fileobj=reader, mode='r|', bufsize=TAR_READ_BUFFER, copybufsize=block) as tar:
@@ -1396,26 +1760,76 @@ def unlock_folder(folder, archive, recovery, password, remember, report, protect
                             for d, m in reversed(dirs): os.utime(d, (m,m))
         try: remember()
         except Exception as e: report('Không lưu được mật khẩu cho lần sau: '+str(e))
-        move_new(stage, folder); published = True
+        if stage_stat is None or reparse(stage.lstat()) or not os.path.samestat(stage_stat,stage.lstat()):
+            raise RuntimeError('Vùng khôi phục đã thay đổi; giữ tệp .lock.')
+        if exists(folder): raise FileExistsError(str(folder))
+        publication_attempted = True
+        if stage_handle is not None:
+            rename_held_directory(stage_handle,folder)
+        else: move_new(stage,folder)
+        verify_published_directory(folder,stage_stat,stage_handle)
+        published = True
+        if stage_handle is not None:
+            win_file_api().CloseHandle(stage_handle); stage_handle=None
         if protection is not None: protection.delete_verified(archive, report)
         else: archive.unlink()
         report('Đã mở khóa thư mục.')
     finally:
-        if not published and exists(stage): cleanup_tree(stage)
+        try:
+            if not published and not publication_attempted and stage_stat is not None and exists(stage):
+                if reparse(stage.lstat()) or not os.path.samestat(stage_stat, stage.lstat()):
+                    raise RuntimeError('Vùng khôi phục đã thay đổi; không tự xóa. Xem '+str(journal))
+                if stage_handle is None: cleanup_tree(stage)
+                else:
+                    # Root stays pinned; delete only children within the private stage.
+                    # Never recurse into a reparse point, even on an error path.
+                    for child in stage.rglob('*'):
+                        if reparse(child.lstat()): raise RuntimeError('Vùng tạm có liên kết; giữ nguyên để kiểm tra.')
+                    for child in stage.iterdir():
+                        if child.is_dir(): cleanup_tree(child)
+                        else: child.unlink()
+                    mark_delete(win_file_api(),stage_handle)
+        finally:
+            if stage_handle is not None: win_file_api().CloseHandle(stage_handle)
+            # A failed creation/cleanup may leave an object; preserve the journal.
+            if not exists(stage) and (published or not publication_attempted): journal.unlink()
 
 
 def find_chrome(text):
     if text.strip():
-        p = Path(text.strip().strip('"'))
+        p = Path(text.strip().strip('"')).absolute()
         if not p.is_file() or p.name.lower() != 'chrome.exe': raise ValueError('Hãy chọn đúng chrome.exe.')
         return str(p)
     for env in ('PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA'):
         if os.getenv(env):
             p = Path(os.environ[env]) / 'Google/Chrome/Application/chrome.exe'
             if p.is_file(): return str(p)
-    p = shutil.which('chrome.exe')
-    if p: return p
     raise ValueError('Không tìm thấy Chrome. Hãy chọn chrome.exe thủ công.')
+
+
+
+@contextmanager
+def trusted_chrome(exe):
+    if os.name != 'nt': raise RuntimeError('Chỉ xác minh Chrome trên Windows.')
+    p=Path(exe).absolute()
+    for part in (p,*p.parents):
+        if reparse(part.lstat()): raise ValueError('Không chạy Chrome qua liên kết/junction.')
+    k=win_file_api(); h=k.CreateFileW(str(p),0x80000000,1,None,3,0x00200000,None)
+    if h==ctypes.c_void_p(-1).value: raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        info=WinArchiveProtection.Info()
+        if not k.GetFileInformationByHandle(h,ctypes.byref(info)) or info.attrs & (0x400|0x10):
+            raise ValueError('Tệp Chrome không hợp lệ.')
+        k.GetSystemDirectoryW.argtypes=[wintypes.LPWSTR,wintypes.UINT]; k.GetSystemDirectoryW.restype=wintypes.UINT
+        buf=ctypes.create_unicode_buffer(32768); n=k.GetSystemDirectoryW(buf,len(buf))
+        if not 0<n<len(buf): raise RuntimeError('Không xác định được thư mục hệ thống Windows.')
+        ps=Path(buf.value)/'WindowsPowerShell/v1.0/powershell.exe'
+        env=os.environ.copy(); env['FILELOCK_CHROME_VERIFY']=str(p)
+        command="$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath $env:FILELOCK_CHROME_VERIFY; if ($s.Status -eq 'Valid' -and $s.SignerCertificate -and $s.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false) -eq 'Google LLC') { exit 0 }; exit 1"
+        result=subprocess.run([str(ps),'-NoLogo','-NoProfile','-NonInteractive','-Command',command],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60,creationflags=0x08000000)
+        if result.returncode: raise ValueError('Không xác minh được chữ ký Authenticode hợp lệ của Google LLC. Không tự chạy Chrome.')
+        yield str(p)
+    finally: k.CloseHandle(h)
 
 
 def chrome_args(exe, profile):
@@ -2612,6 +3026,8 @@ class App:
         self.refresh(); self.log('Giao diện đã sẵn sàng. Chọn thư mục và bắt đầu.')
         if self.protection is not None:
             self.protection.restore_handles(self.log)
+        for journal in (cfg_path().parent/'transactions').glob('*.json'):
+            self.log('Giao dịch chưa hoàn tất; kiểm tra thủ công: '+str(journal))
         root.after(100,self.poll); root.after(45,self.animate); root.protocol('WM_DELETE_WINDOW',self.close)
 
     def build(self):
@@ -2776,7 +3192,10 @@ class App:
         try:
             if self.folder.get().strip():
                 p,a,r=paths(self.folder.get()); saved=path_key(p) in self.settings['passwords']
-                if exists(r) or (exists(p) and exists(a)) or (exists(p) and not p.is_dir()) or (exists(a) and (not a.is_file() or reparse(a.lstat()))):
+                warning = recovery_warning(p)
+                if warning:
+                    state='conflict'; text=warning
+                elif exists(r) or (exists(p) and exists(a)) or (exists(p) and not p.is_dir()) or (exists(a) and (not a.is_file() or reparse(a.lstat()))):
                     state='conflict'; text='Có dữ liệu xung đột hoặc bản phục hồi. Giữ lại tất cả để kiểm tra; app không tự xóa.'
                 elif a.is_file(): state='locked'; text='Thư mục đã được mã hóa. Nhập mật khẩu để khôi phục.'
                 elif p.is_dir(): state='open'; text='Dữ liệu đang ở trạng thái mở, chưa được mã hóa.'
@@ -2847,8 +3266,9 @@ class App:
                 try: password=dpapi(base64.b64decode(saved),True).decode('utf-8')
                 except Exception: raise ValueError('Không đọc được mật khẩu đã lưu. Hãy xóa mục mật khẩu đã lưu và thiết lập lại khi thư mục đang mở.')
             else:
-                password=self.password.get() or PasswordDialog(self.root,title='Tạo mật khẩu mới',message='Thiết lập mật khẩu cho thư mục này. Mật khẩu sẽ được lưu lại để những lần khóa sau không cần nhập lại.',confirm=True,min_length=8).show()
+                password=PasswordDialog(self.root,title='Tạo mật khẩu mới',message='Thiết lập mật khẩu cho thư mục này. Mật khẩu sẽ được lưu lại để những lần khóa sau không cần nhập lại.',confirm=True,min_length=8).show()
                 if password is None: return
+            validate_new_password(password)
             self.start('lock',p,a,r,password)
         except Exception as e: messagebox.showerror(APP,str(e),parent=self.root)
     def unlock(self):
@@ -2887,6 +3307,12 @@ class App:
                     try: accepted=ThemedMessageDialog(self.root,title=title,message=message,tone='orange',button=button,confirm=True).show()
                     except Exception as e: self.log('Không thể hiển thị xác nhận: '+str(e))
                     finally: reply.put(accepted)
+                elif kind=='chrome_done':
+                    self.busy=False; self.refresh()
+                    if data:
+                        self.log('Không thể mở Chrome: '+data)
+                        ThemedMessageDialog(self.root,title='Không thể mở Chrome Profile',message=data,tone='red').show()
+                    else: self.log('Đã gửi lệnh mở Chrome Profile đã xác minh chữ ký.')
                 elif kind=='cache_done':
                     result,error=data; self.busy=False; self.refresh()
                     if error:
@@ -2944,10 +3370,20 @@ class App:
         threading.Thread(target=task,daemon=False).start()
 
     def launch(self):
+        if self.busy: return
         try:
-            args=chrome_args(find_chrome(self.chrome.get()),self.profile.get()); self.persist(); subprocess.Popen(args); self.log('Đã gửi lệnh mở Chrome Profile.')
+            exe=find_chrome(self.chrome.get()); profile=self.profile.get()
+            chrome_args(exe,profile); self.persist()
         except Exception as e:
-            ThemedMessageDialog(self.root, title='Không thể mở Chrome Profile', message=str(e), tone='red').show()
+            ThemedMessageDialog(self.root,title='Không thể mở Chrome Profile',message=str(e),tone='red').show(); return
+        self.busy=True; self.refresh(); self.log('Đang xác minh chữ ký Chrome…')
+        def task():
+            try:
+                with trusted_chrome(exe) as verified:
+                    subprocess.Popen(chrome_args(verified,profile))
+                self.events.put(('chrome_done',None))
+            except Exception as e: self.events.put(('chrome_done',str(e)))
+        threading.Thread(target=task,daemon=False).start()
     def close(self):
         if self.busy: messagebox.showinfo(APP,'Đang xử lý dữ liệu. Không đóng ứng dụng lúc này.',parent=self.root); return
         try: self.persist()
