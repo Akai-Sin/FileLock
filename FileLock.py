@@ -3312,7 +3312,7 @@ class App:
                     if data:
                         self.log('Không thể mở Chrome: '+data)
                         ThemedMessageDialog(self.root,title='Không thể mở Chrome Profile',message=data,tone='red').show()
-                    else: self.log('Đã gửi lệnh mở Chrome Profile đã xác minh chữ ký.')
+                    else: self.log('Đã gửi lệnh mở Chrome Profile.')
                 elif kind=='cache_done':
                     result,error=data; self.busy=False; self.refresh()
                     if error:
@@ -3376,7 +3376,7 @@ class App:
             chrome_args(exe,profile); self.persist()
         except Exception as e:
             ThemedMessageDialog(self.root,title='Không thể mở Chrome Profile',message=str(e),tone='red').show(); return
-        self.busy=True; self.refresh(); self.log('Đang xác minh chữ ký Chrome…')
+        self.busy=True; self.refresh()
         def task():
             try:
                 with trusted_chrome(exe) as verified:
