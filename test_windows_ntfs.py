@@ -8,7 +8,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 import FileLock as f
 
 
@@ -25,7 +25,9 @@ class WindowsNTFS(unittest.TestCase):
         try:
             with patch.object(f,'cfg_path',return_value=root/'config/settings.json'):
                 guard=f.WinArchiveProtection(); pw='SyntheticStrongPass!'
-                f.lock_folder(folder,archive,recovery,pw,lambda:None,print,guard,lambda *_:True)
+                ask=Mock(side_effect=AssertionError('unexpected ACL popup'))
+                f.lock_folder(folder,archive,recovery,pw,lambda:None,print,guard,ask)
+                ask.assert_not_called()
                 self.assertFalse(folder.exists()); self.assertFalse(recovery.exists()); self.assertTrue(archive.is_file())
                 with self.assertRaises(f.InvalidTag):
                     f.unlock_folder(folder,archive,recovery,'incorrect',lambda:None,print,guard)

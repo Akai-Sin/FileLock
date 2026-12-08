@@ -114,6 +114,58 @@ class SecurityHardening(unittest.TestCase):
     def test_chrome_no_path_fallback(self):
         with mock.patch.dict(os.environ,{},clear=True), mock.patch.object(f.shutil,'which',return_value='malicious/chrome.exe'):
             self.assertRaises(ValueError,f.find_chrome,'')
+    def test_chrome_root_auto_acl_consent(self):
+        (self.folder/'Local State').write_text('{}')
+        profile=self.folder/'Default'; profile.mkdir()
+        (profile/'Preferences').write_text('{}')
+        expected=self.contents(self.folder); ask=mock.Mock(side_effect=AssertionError('unexpected popup'))
+        with mock.patch.object(f,'source_acl_warning',return_value=True):
+            f.lock_folder(self.folder,self.archive,self.recovery,self.password,lambda:None,self.report,ask=ask)
+        ask.assert_not_called(); self.unlock(); self.assertEqual(self.contents(self.folder),expected)
+    def test_individual_chrome_profile_auto_acl_consent(self):
+        (self.root/'Local State').write_text('{}')
+        (self.folder/'Preferences').write_text('{}')
+        ask=mock.Mock(side_effect=AssertionError('unexpected popup'))
+        with mock.patch.object(f,'source_acl_warning',return_value=True):
+            f.lock_folder(self.folder,self.archive,self.recovery,self.password,lambda:None,self.report,ask=ask)
+        ask.assert_not_called(); self.assertTrue(self.archive.is_file())
+    def test_regular_folder_auto_acl_consent(self):
+        ask=mock.Mock(side_effect=AssertionError('unexpected popup')); log=mock.Mock()
+        with mock.patch.object(f,'source_acl_warning',return_value=True) as check:
+            f.lock_folder(self.folder,self.archive,self.recovery,self.password,lambda:None,log,ask=ask)
+        check.assert_called_once(); ask.assert_not_called()
+        self.assertTrue(any('Tự động chấp thuận' in call.args[0] for call in log.call_args_list))
+        self.unlock(); self.assertEqual(self.contents(self.folder),self.original)
+    def test_auto_acl_consent_without_callback(self):
+        with mock.patch.object(f,'source_acl_warning',return_value=True):
+            self.lock()
+        self.unlock(); self.assertEqual(self.contents(self.folder),self.original)
+    def test_source_acl_inspection_failure_still_blocks_lock(self):
+        ask=mock.Mock(side_effect=AssertionError('unexpected popup'))
+        with mock.patch.object(f,'source_acl_warning',side_effect=PermissionError('ACL inspection denied')):
+            with self.assertRaises(PermissionError):
+                f.lock_folder(self.folder,self.archive,self.recovery,self.password,lambda:None,self.report,ask=ask)
+        ask.assert_not_called(); self.assertEqual(self.contents(self.folder),self.original)
+        self.assertFalse(self.archive.exists()); self.assertFalse(self.recovery.exists())
+    def test_private_acl_no_consent_popup(self):
+        ask=mock.Mock(side_effect=AssertionError('unexpected popup')); log=mock.Mock()
+        with mock.patch.object(f,'source_acl_warning',return_value=False):
+            f.lock_folder(self.folder,self.archive,self.recovery,self.password,lambda:None,log,ask=ask)
+        ask.assert_not_called(); self.assertFalse(any('Tự động chấp thuận' in call.args[0] for call in log.call_args_list))
+        self.unlock(); self.assertEqual(self.contents(self.folder),self.original)
+    def test_invalid_chrome_markers_rejected_for_cache_cleanup(self):
+        (self.folder/'Local State').write_text('invalid JSON')
+        profile=self.folder/'Default'; profile.mkdir(); (profile/'Preferences').write_text('{}')
+        with self.assertRaises(ValueError): f.cache_scope(str(self.folder))
+        (self.folder/'Local State').write_text('{}'); (profile/'Preferences').write_text('[]')
+        with self.assertRaises(ValueError): f.cache_scope(str(self.folder))
+    def test_chrome_marker_link_rejected_for_cache_cleanup(self):
+        marker=self.root/'marker'; marker.write_text('{}'); (self.folder/'Local State').symlink_to(marker)
+        profile=self.folder/'Default'; profile.mkdir(); (profile/'Preferences').write_text('{}')
+        with self.assertRaises(ValueError): f.cache_scope(str(self.folder))
+    def test_chrome_marker_access_failure_blocks_cache_cleanup(self):
+        with mock.patch.object(f,'cache_marker',side_effect=PermissionError('marker denied')):
+            with self.assertRaises(PermissionError): f.cache_scope(str(self.folder))
     def test_cache_allowlist_unchanged(self):
         self.assertEqual(f.PROFILE_CACHES,('Cache','Code Cache','GPUCache','Media Cache','DawnGraphiteCache','DawnWebGPUCache'))
         self.assertNotIn('GPUPersistentCache',f.ROOT_CACHES)

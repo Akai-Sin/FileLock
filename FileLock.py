@@ -1616,9 +1616,9 @@ def _lock_folder(folder, archive, recovery, password, remember, report, protecti
     tuner = AdaptiveScan(workers)
     before = snapshot(folder, True, workers, tuner)
     if source_acl_warning(folder,before,workers):
-        text='FileLock khôi phục dữ liệu với quyền riêng của tài khoản hiện tại và SYSTEM, không bảo toàn ACL tùy chỉnh hoặc quyền chia sẻ cũ. Chỉ tiếp tục nếu bạn chấp nhận chính sách quyền riêng này.'
-        if ask is None: raise RuntimeError(text)
-        if not ask('Xác nhận thay đổi quyền truy cập',text,'TIẾP TỤC'): raise LockCancelled()
+        # User-approved policy for all folders, regardless of their contents.
+        # Consent is automatic; ACL inspection failures must still stop locking.
+        report('Tự động chấp thuận quyền truy cập riêng: tài khoản hiện tại và SYSTEM; không bảo toàn ACL tùy chỉnh hoặc quyền chia sẻ cũ.')
     names = set()
     for name in before:
         safe_member(name)

@@ -31,7 +31,12 @@ Yêu cầu: Windows 10/11, Python 3.10 trở lên có Tkinter; không cần quy�
    - Chọn thư mục, nhập mật khẩu tối thiểu 8 ký tự (nên dùng 16 ký tự trở lên) và xác nhận.
    - Chọn KHÓA THƯ MỤC. Sau khi có mật khẩu hợp lệ, quá trình khóa bắt đầu ngay,
      không hỏi xác nhận chung. Nếu quyền NTFS không tương đương chính sách riêng tư,
-   FileLock yêu cầu chấp thuận thay đổi ACL. FileLock tạo tệp cạnh thư mục với đuôi .lock.
+     FileLock tự chấp thuận thay đổi ACL cho mọi thư mục, gồm cả Chrome Profile
+     và thư mục thông thường; chỉ ghi thông báo vào nhật ký, không hiện popup.
+     Khi mở khóa, quyền riêng của tài khoản hiện tại và SYSTEM được áp dụng;
+     không bảo toàn ACL tùy chỉnh hoặc quyền chia sẻ cũ của tệp/thư mục.
+     Các kiểm tra ACL và xử lý lỗi vẫn giữ nguyên. FileLock tạo tệp cạnh thư mục
+     với đuôi .lock.
    - Nút DUYỆT mở trực tiếp hộp thoại Windows tại This PC, không có cửa sổ trung gian.
      Chọn tệp .lock rồi nhấn Chọn tệp .lock (hoặc nhấp đúp). Để chọn thư mục,
      đánh dấu thư mục hoặc đi vào thư mục đó rồi nhấn nút Chọn thư mục trong
@@ -268,8 +273,9 @@ DỌN CACHE CHROME (thủ công)
    - FL-04: Vùng giải mã Windows được tạo với DACL tường minh, bảo vệ kế thừa,
      owner là người dùng hiện tại, chỉ cấp quyền cho người dùng hiện tại và SYSTEM.
      Kiểm tra DACL/owner trước khi ghi bản rõ; giữ handle vùng tạm đến khi công bố.
-     Không bảo toàn ACL/owner riêng từng tệp; chấp thuận chính sách riêng khi ACL
-     nguồn khác. Có thể không hỗ trợ ổ không có ACL NTFS; không ghi bản rõ nếu
+     Không bảo toàn ACL/owner riêng từng tệp; tự chấp thuận chính sách riêng khi ACL
+     nguồn khác đối với mọi thư mục, không hiện popup. Lỗi kiểm tra ACL vẫn dừng xử lý.
+     Có thể không hỗ trợ ổ không có ACL NTFS; không ghi bản rõ nếu
      không xác nhận được quyền. Administrator có thể vượt qua ranh giới này.
    - FL-05: Nhật ký tại %LOCALAPPDATA%\FileLock\transactions được tạo trước vùng
      tạm; nếu bị ngắt, giao diện báo CẦN KIỂM TRA, chỉ rõ journal/vùng tạm.
