@@ -1,0 +1,84 @@
+name: FileLock Windows preview
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-preview.yml']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a GitHub prerelease after tests (experimental, not production)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Require reviewed lockfile before publishing
+        if: inputs.publish
+        shell: pwsh
+        run: |
+          if (-not (Test-Path Cargo.lock -PathType Leaf)) { throw 'Run without publish first, review and commit Cargo.lock from the artifact, then publish.' }
+      - name: Build and test on Windows
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          rustup toolchain install stable --profile minimal || exit /b 1
+          rustup target add --toolchain stable x86_64-pc-windows-msvc || exit /b 1
+          where perl.exe || exit /b 1
+          where nasm.exe || (choco install nasm --yes --no-progress || exit /b 1)
+          if exist "%ProgramFiles%\NASM\nasm.exe" set "PATH=%ProgramFiles%\NASM;%PATH%"
+          where nasm.exe || exit /b 1
+          set "RUSTFLAGS=-C target-feature=+crt-static"
+          if not exist Cargo.lock (
+            cargo +stable generate-lockfile || exit /b 1
+          )
+          cargo +stable test --locked --target x86_64-pc-windows-msvc -- --test-threads=1 || exit /b 1
+          cargo +stable build --release --locked --target x86_64-pc-windows-msvc || exit /b 1
+          mkdir dist || exit /b 1
+          copy /b target\x86_64-pc-windows-msvc\release\FileLock.exe dist\FileLock.exe || exit /b 1
+          rc.exe /nologo /fo dist\setup.res assets\FileLock.rc || exit /b 1
+          rustc +stable --edition=2021 --target x86_64-pc-windows-msvc -C opt-level=3 -C strip=symbols -C target-feature=+crt-static -C link-arg=dist\setup.res installer\setup.rs -o dist\FileLock-Offline-Setup.exe || exit /b 1
+      - name: Build online setup with pinned payload digest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:FILELOCK_RELEASE_TAG = "preview-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $env:FILELOCK_PAYLOAD_SHA256 = (Get-FileHash dist/FileLock.exe -Algorithm SHA256).Hash
+          rustc +stable --edition=2021 --target x86_64-pc-windows-msvc --cfg online_setup -C opt-level=3 -C strip=symbols -C target-feature=+crt-static -C link-arg=dist/setup.res installer/setup.rs -o dist/FileLock-Setup.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Online installer build failed' }
+          Copy-Item Cargo.lock dist/Cargo.lock
+          Get-ChildItem dist/*.exe | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash,$_.Name } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: FileLock-Windows-preview
+          path: |
+            dist/*.exe
+            dist/Cargo.lock
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+  publish:
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: FileLock-Windows-preview
+          path: dist
+      - name: Publish unique preview release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "preview-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          gh release create $tag --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --prerelease --latest=false --title 'FileLock Rust Preview' --notes 'Experimental build. Folder locking and recovery are not implemented. Do not use for important data.' dist/FileLock.exe dist/FileLock-Setup.exe dist/FileLock-Offline-Setup.exe dist/SHA256SUMS.txt dist/Cargo.lock
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }

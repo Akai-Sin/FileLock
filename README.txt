@@ -1,307 +1,139 @@
-FILELOCK — HƯỚNG DẪN SỬ DỤNG
+FILELOCK — BẢN THỬ NGHIỆM NATIVE RUST
+====================================
 
-Yêu cầu: Windows 10/11, Python 3.10 trở lên có Tkinter; không cần quyền Administrator.
+ĐÂY LÀ BẢN CHUYỂN ĐỔI MỘT PHẦN, CHƯA PHẢI FILELOCK HOÀN CHỈNH.
+Không sử dụng bản thử nghiệm để khóa, mở khóa hoặc thay thế dữ liệu quan trọng.
+Chưa biên dịch Rust hoặc kiểm thử Windows. Không có EXE dựng sẵn.
+Bản gốc được giữ nguyên trong legacy\FileLock-legacy.zip, bao gồm Tkinter và
+WinUI thử nghiệm. Giải nén bản cũ vào thư mục riêng nếu cần tiếp tục sử dụng.
 
-1. Chạy mã nguồn (mở CMD/PowerShell trong thư mục FileLock):
-   python -m pip install -r requirements.txt
-   python FileLock.py
+1. KIẾN TRÚC
+- src/window.rs: cửa sổ Win32 qua windows-sys (windows-rs), 5 bảng bố cục,
+  nền xanh đen, biểu tượng ICO gốc, nút owner-draw và trường nhập native,
+  mật khẩu ẩn/hiện, nhật ký, 75 điểm sáng chuyển động, thanh cuộn.
+- src/renderer.rs: Direct2D DC render target kết xuất gradient và thẻ nền;
+  GDI vẽ chữ, icon và điểm sáng, fallback nếu Direct2D lỗi. Không triển khai
+  Windows.UI.Composition, Direct3D/DXGI swap chain hoặc DirectWrite riêng.
+  Không cam kết tăng tốc GPU trên mọi driver/Remote Desktop.
+- src/layout.rs: tọa độ 1060x930, tỷ lệ hai cột, kích thước và bảng màu lấy
+  từ App.layout của FileLock.py. Native control/font/icon có thể khác pixel;
+  gradient chia dải, điểm sáng và hover chưa giống nguyên bản hoàn toàn.
+- src/crypto.rs: mã hóa/kiểm tra luồng TAR, AES-256-GCM với OpenSSL vendored,
+  scrypt N=131072 r=8 p=1, key 32 byte, salt 16 byte, nonce 12 byte, tag 16
+  byte, AAD=header đầy đủ, giới hạn 60 GiB. RAM đệm theo khối 4 MiB; không
+  ghi plaintext trong chức năng xác thực. Chưa xác nhận bằng Rust compiler.
+  Chỉ mã hóa luồng TAR do caller cung cấp trong test; không có khóa folder.
+- Không ghi settings cũ, không đọc DPAPI, không mở hoặc đóng Chrome, không
+  chỉnh ACL, không xóa/đổi tên tệp nguồn, không dọn cache. Các nút liên quan
+  bị vô hiệu hóa cố ý. Bản Rust không gọi Python hoặc C# lúc chạy.
 
-2. Build EXE (không cần nhập lệnh CMD):
-   - Giải nén ZIP. Nhấp đúp Build_EXE.py bằng Python 3.10+ có Tkinter trên Windows.
-     Nếu .py chưa được liên kết với Python, chọn Open with > Python.
-   - Lần đầu, cửa sổ build tự tải wheel từ PyPI và hiển thị danh sách phiên bản/hash.
-     Đối chiếu độc lập nguồn gốc, cảnh báo bảo mật và SHA-256; chỉ nhấn
-     "Đã kiểm tra — Phê duyệt và build" sau khi kiểm tra. Hash tự tính không chứng
-     minh thư viện an toàn. Hủy sẽ không cài hoặc build; các wheel đã tải được giữ lại.
-     Script tự tạo requirements-build.lock.txt sau khi phê duyệt, không cần copy.
-   - Những lần sau, nhấp đúp Build_EXE.py; tự kiểm tra lock/wheelhouse rồi build.
-     Nếu lock/hash không khớp hoặc bộ wheelhouse chưa hoàn chỉnh, dừng và báo lỗi.
-     Khi cần đổi phiên bản Python/kiến trúc hoặc cập nhật thư viện, di chuyển
-     build-wheelhouse, requirements-build.candidate.txt và requirements-build.lock.txt
-     (nếu có) sang nơi khác rồi mở lại Build_EXE.py. Không tự ghi đè lock đã duyệt.
-   - Build dùng venv mới, pip --require-hashes, --no-index, pip check và PyInstaller.
-     Kết quả: dist\FileLock.exe và dist\FileLock.build.json (hash, danh sách thư viện).
-     Cửa sổ hiển thị nhật ký và nút mở thư mục dist khi thành công.
-   - Giữ FileLock.ico và FileLock_header.png cùng Build_EXE.py và FileLock.py.
-     EXE là một tệp độc lập, không cần Python trên máy đích. Internet cần khi tải wheel.
-   - CLI tùy chọn cho phát triển: python Build_EXE.py --prepare hoặc --build-only.
-     Chưa kiểm thử trực tiếp toàn bộ quy trình build trên Windows.
+2. BUILD TRÊN WINDOWS 10/11 x64
+Cài Rust stable x64 MSVC: https://rustup.rs/
+Cài Visual Studio Build Tools, workload Desktop development with C++ và
+Windows SDK: https://visualstudio.microsoft.com/downloads/
+Cài Perl và NASM cho OpenSSL vendored:
+https://strawberryperl.com/ và https://www.nasm.us/
+Đảm bảo các chương trình có trong PATH. Target x86_64-pc-windows-msvc.
+Rust phải đủ mới để đáp ứng toàn bộ dependency đã resolve.
 
-3. Sử dụng:
-   - Chọn thư mục, nhập mật khẩu tối thiểu 8 ký tự (nên dùng 16 ký tự trở lên) và xác nhận.
-   - Chọn KHÓA THƯ MỤC. Sau khi có mật khẩu hợp lệ, quá trình khóa bắt đầu ngay,
-     không hỏi xác nhận chung. Nếu quyền NTFS không tương đương chính sách riêng tư,
-     FileLock tự chấp thuận thay đổi ACL cho mọi thư mục, gồm cả Chrome Profile
-     và thư mục thông thường; chỉ ghi thông báo vào nhật ký, không hiện popup.
-     Khi mở khóa, quyền riêng của tài khoản hiện tại và SYSTEM được áp dụng;
-     không bảo toàn ACL tùy chỉnh hoặc quyền chia sẻ cũ của tệp/thư mục.
-     Các kiểm tra ACL và xử lý lỗi vẫn giữ nguyên. FileLock tạo tệp cạnh thư mục
-     với đuôi .lock.
-   - Nút DUYỆT mở trực tiếp hộp thoại Windows tại This PC, không có cửa sổ trung gian.
-     Chọn tệp .lock rồi nhấn Chọn tệp .lock (hoặc nhấp đúp). Để chọn thư mục,
-     đánh dấu thư mục hoặc đi vào thư mục đó rồi nhấn nút Chọn thư mục trong
-     cùng hộp thoại. Có thể nhập đường dẫn trực tiếp trên giao diện chính.
-     Khi mở khóa, chọn tệp .lock và nhập mật khẩu.
-   - Lần khóa tiếp theo tại cùng đường dẫn dùng lại mật khẩu đã lưu hợp lệ.
-     Mật khẩu cũ ngắn vẫn mở được archive cũ, nhưng phải đổi trước khi khóa lại.
-   - Nút ĐỔI MẬT KHẨU khả dụng khi đường dẫn có mật khẩu đã lưu và trạng thái mở/khóa hợp lệ.
-     Nếu đang khóa, ứng dụng yêu cầu mở khóa trước; không mã hóa lại tệp .lock trực tiếp.
-     Sau khi mở khóa, nhấn ĐỔI MẬT KHẨU, nhập mật khẩu hiện tại, mật khẩu mới
-     (tối thiểu 8 ký tự) và xác nhận. Mật khẩu mới được lưu bằng DPAPI và dùng
-     cho lần khóa tiếp theo. Bản sao lưu cũ vẫn dùng mật khẩu cũ.
-   - Để mở Chrome Profile, chọn thư mục Chrome Profile hoặc thư mục profile con có
-     Preferences và thư mục cha có Local State. Có thể để trống đường dẫn chrome.exe.
-   - Đóng Chrome (kể cả tiến trình nền) và mọi ứng dụng đang truy cập thư mục trước khi khóa.
+Giải nén cả ZIP vào thư mục mới; nhấp đúp Build_EXE.bat. Script thử phát
+hiện Visual Studio và nạp VsDevCmd. Nếu thất bại, chạy từ x64 Native Tools
+Command Prompt. Lần đầu cần mạng, tạo Cargo.lock với sự chấp thuận của bạn.
+Chưa cung cấp Cargo.lock vì môi trường tạo gói không có cargo và không truy
+cập được crates.io. Các dependency trực tiếp được pin phiên bản; cần kiểm
+tra dependency gián tiếp, license, checksum và advisory trước lần build sau.
+Chạy lại Build_EXE.bat sau khi review Cargo.lock. Script chạy cargo test
+--locked (tuần tự để hạn chế RAM scrypt) và cargo build --release --locked.
+Chỉ copy EXE khi cả hai lệnh thành công; không ghi đè dist\FileLock.exe cũ.
+Nếu có lỗi compile, bản chưa build được; không bỏ qua lỗi test.
 
-4. Bảo mật và giới hạn:
-   - AES-256-GCM, scrypt (N=131072, r=8, p=1), salt và nonce ngẫu nhiên cho mỗi lần khóa.
-   - Xác thực bản mã hóa và so sánh băm dữ liệu trước khi loại bỏ thư mục gốc.
-   - Windows DPAPI bảo vệ mật khẩu trong %LOCALAPPDATA%\FileLock\settings.json.
-     Người/chương trình chạy dưới cùng tài khoản Windows có thể giải mã mật khẩu đã lưu;
-     đây không phải cơ chế chống người có toàn quyền truy cập tài khoản Windows.
-   - Nếu đổi tài khoản Windows hoặc mất cấu hình, vẫn có thể mở bằng mật khẩu chính xác.
-   - Không có mật khẩu dự phòng hoặc cửa hậu. Luôn giữ mật khẩu và bản sao lưu độc lập.
-   - Không phải mã hóa tại chỗ kiểu BitLocker, không xóa an toàn dữ liệu trên SSD/HDD.
-     Các bản sao, backup, snapshot, pagefile và dữ liệu cũ có thể còn tồn tại.
-   - Tối đa 60 GiB dữ liệu archive (kể cả overhead); không nén. Cần dung lượng trống
-     ít nhất xấp xỉ dung lượng thư mục trong cả quá trình khóa/mở khóa.
-   - Hỗ trợ nội dung file, cây thư mục, thời gian sửa đổi cơ bản; không bảo toàn đầy đủ
-     ACL/owner, thuộc tính NTFS, timestamp tạo file hoặc thông tin hệ thống đặc biệt.
-     Không khóa junction, symlink, hardlink, EFS, offline file hoặc alternate data streams.
-   - Không sử dụng trên thư mục hệ thống, thư mục ứng dụng đang chạy, hoặc thư mục đồng bộ
-     đang thay đổi. Không có snapshot filesystem; mọi ứng dụng ghi dữ liệu cần đóng trước.
+3. KIỂM TRA GIAO DIỆN
+Chạy dist\FileLock.exe: khung Windows gốc, màu tối nếu hỗ trợ, animation
+hệ thống giữ nguyên. Native dark caption trên Windows 10 phụ thuộc build.
+Chạy Preview_Frameless.bat: thử vùng client mở rộng vào title bar thông qua
+DWM, giữ WS_OVERLAPPEDWINDOW, không tự sửa alpha hoặc tắt animation DWM.
+Khung này chưa nghiệm thu; nếu nhấp nháy hoặc caption không hiển thị, trở
+về chạy EXE thông thường. Preview_GDI.bat ép dùng fallback GDI.
+Kiểm tra mở app, minimize/restore, maximize/restore, DPI 100/125/150%,
+scroll, kéo resize, đa màn hình và Chrome Remote Desktop. Không giả định
+chuyển sang Rust sẽ tự động hết lỗi nhấp nháy/giật ngang.
 
-5. Nếu bị ngắt điện hoặc lỗi:
-   - Không xóa bất kỳ bản nào nếu đồng thời có thư mục gốc và .lock hoặc .lock-recovery.
-   - .lock-recovery là bản rõ được tạm đổi tên khi dọn dữ liệu sau xác thực. Có thể
-     còn đầy đủ hoặc một phần; giữ cả bản mã hóa và bản phục hồi, kiểm tra trên bản sao.
-   - .lock-restore-* là thư mục tạm khi mở khóa. Có thể chứa dữ liệu rõ nếu bị dừng đột ngột.
-   - Khi cả thư mục và bản mã hóa cùng tồn tại, app báo CẦN KIỂM TRA và không tự ghi đè.
-   - Sau khi đổi tên vùng giải mã, FileLock kiểm tra tên và định danh thư mục đích
-     trước khi xóa tệp .lock. Nếu không xác minh được, giữ tệp .lock, dữ liệu
-     phục hồi và nhật ký giao dịch; kiểm tra cả các thư mục cùng cấp.
-   - Nếu cần phục hồi, sao lưu tệp .lock vào thư mục khác trước và dùng FileLock mở
-     bản sao ở vị trí không có thư mục trùng tên. So sánh dữ liệu trước khi dọn bản cũ.
+4. KIỂM TRA TỆP .lock MẪU (CHỈ ĐỌC)
+Chọn DUYỆT -> Không (chọn tệp .lock) -> tests\fixtures\python-v1.lock.
+Mật khẩu mẫu công khai: Fixture-mật-khẩu-2026
+Nhấn KIỂM TRA TỆP .lock, không ghi plaintext, không sửa archive. Kết quả
+mong đợi: xác thực 10240 byte TAR, SHA-256 ghi trong fixtures\fixture.json.
+Thử mật khẩu sai. Không coi thành công xác thực GCM là thành công giải nén,
+khôi phục ACL hay kiểm thử giao dịch. Các tệp mẫu không chứa dữ liệu riêng.
 
-Kiểm thử: kiểm tra cú pháp Python, GUI Tk ở kích thước mặc định/tối thiểu trên Linux,
-round-trip dữ liệu, thư mục rỗng, mật khẩu sai, sửa bản mã hóa, lỗi lưu mật khẩu mô phỏng,
-symlink và xung đột bản phục hồi. Chưa chạy DPAPI, Chrome và build EXE trên Windows thực tế.
+5. TÌNH TRẠNG KIỂM THỬ
+- Đã tạo fixture bằng EncryptedWriter của bản FileLock.py không sửa và đọc
+  lại đúng TAR bằng EncryptedReader gốc; SHA-256 khớp.
+- Đã kiểm tra định dạng ZIP, SHA-256 bản fallback, cấu hình TOML và fixture.
+- Đã viết 9 test Rust crypto + 2 test layout. Chưa chạy các test Rust.
+- Không có kiểm thử compile/link Win32, giao diện thực tế, NTFS, animation,
+  hiệu năng hoặc tương thích writer Rust -> reader Python.
+- Xem MIGRATION.md để biết phần cần triển khai tiếp. Không thay đổi GitHub,
+  Google Drive hay settings hệ thống.
 
-Kiểm thử cập nhật: popup yêu cầu mở khóa trên Tk/Linux, tệp khóa không bị thay đổi,
-đổi mật khẩu khi thư mục mở (DPAPI mô phỏng), từ chối mật khẩu cũ sai, hủy thao tác,
-khóa lại và khôi phục dữ liệu bằng mật khẩu mới.
+Tài liệu tham chiếu:
+https://learn.microsoft.com/en-us/windows/win32/dwm/customframe
+https://github.com/microsoft/windows-rs
+https://docs.rs/openssl/latest/openssl/symm/struct.Crypter.html
 
-6. Tối ưu hiệu năng thích ứng (tự động, không thêm tùy chọn giao diện):
-   - Quét và tính SHA-256 mới cho từng tệp, theo nhóm 32 tệp. Tự điều chỉnh số luồng
-     theo thông lượng của các nhóm thực tế có kích thước trung bình tương đương;
-     tối đa 32 luồng trên SSD (tùy CPU), tối đa 8 nếu chưa nhận diện loại ổ,
-     1 luồng trên HDD nhận diện được. Không chạy đọc bổ sung để benchmark.
-   - Dùng os.scandir, lstat mới và kiểm tra reparse/hardlink/EFS/offline.
-     Khi băm tệp, thử kiểm tra alternate data streams bằng GetFileInformationByHandleEx
-     trên handle đang mở. Nếu API không hỗ trợ hoặc bộ đệm không đủ, dùng lại đầy đủ
-     FindFirstStreamW/FindNextStreamW. Thư mục vẫn được kiểm tra bằng API cũ.
-   - Bộ đệm I/O 4 MiB cho HDD/ổ không rõ loại, 8 MiB cho SSD và 16 MiB cho SSD khi
-     xử lý dữ liệu từ 512 MiB. Đây là lựa chọn theo đặc tính thiết bị/kích thước,
-     không phải benchmark tự động từng kích thước bộ đệm. Bộ đệm TAR đọc 16 KiB.
-     Khi mở khóa, SSD dùng khối 8 MiB hoặc 32 MiB nếu bản mã hóa từ 2 GiB;
-     HDD và ổ chưa xác định dùng 4 MiB.
-   - Pipeline giới hạn: đọc/TAR, mã hóa, ghi tuần tự ở các luồng riêng khi ổ cho phép
-     nhiều luồng; mỗi hàng đợi có 3 bộ đệm tái sử dụng. Prefetch tối đa 2 khối cho
-     tệp lớn. AES dùng update_into và bộ đệm cấp phát sẵn để giảm sao chép (không
-     phải zero-copy hoàn toàn). Không tạo thêm tệp cache bản rõ trên đĩa.
-   - Adaptive Parallel Restore: tối đa 32 luồng trên SSD, tối đa 16 trên ổ chưa
-     xác định, 1 trên HDD; điều chỉnh số tác vụ đồng thời theo thông lượng quan sát.
-     Nhóm tối đa 8 tệp hoặc 16 MiB (tệp đơn tối đa 32 MiB); dữ liệu chờ ghi giới hạn
-     256 MiB, chưa gồm bộ đệm giải mã, TAR và overhead Python. Tệp lớn hơn 32 MiB
-     vẫn ghi theo luồng để giới hạn RAM. Pipeline đọc/giải mã/băm riêng chạy trước
-     luồng TAR và các luồng ghi, dùng 3 khối RAM tái sử dụng. Không lưu cache bản rõ
-     bổ sung trên đĩa. Giảm truy vấn tạo lại thư mục trong vùng khôi phục.
-     Mọi tệp đều flush và fsync; chờ hết luồng và kiểm tra GCM + digest lần hai
-     trước khi công bố thư mục. Lỗi ghi giữ bản mã hóa.
-   - Scrypt giữ nguyên tham số; chỉ dùng lại khóa dẫn xuất cho cùng salt trong một
-     thao tác khóa/mở khóa. Không lưu khóa dẫn xuất vào cấu hình hoặc cache lâu dài.
-     Python không bảo đảm xóa vật lý toàn bộ bản sao dữ liệu/khóa trong RAM/pagefile.
-   - Giữ nguyên các lượt SHA-256, AES-256-GCM, định dạng .lock và xác thực bản mã hóa
-     trước khi xóa dữ liệu gốc. Xác thực trước khi giải nén, xác thực lại khi đọc và
-     so sánh digest của hai lượt giải mã trước khi công bố thư mục.
-   - 16 nhóm kiểm thử trên Linux đã đạt: tương thích hai chiều với bản ngay trước,
-     khóa/mở khóa tuần tự và song song, mật khẩu sai, tệp sửa, lỗi pipeline/ghi/fsync,
-     lỗi lưu mật khẩu, thay đổi dữ liệu nguồn, đổi tệp giữa hai lần đọc, kiểm tra
-     snapshot/symlink, parser ADS, dọn luồng, tái sử dụng khóa và bộ đệm 16 MiB.
-   - Benchmark Linux (2 lần mỗi bản, trung vị, 1600 tệp 1500 byte + tệp 64 MiB):
-     khóa 1,660 -> 1,144 giây; mở khóa 2,286 -> 1,121 giây. Đây chỉ là một phép đo
-     nhỏ, không cam kết tăng tốc trên Windows. Chưa kiểm tra Windows API theo handle,
-     nhận diện ổ, DPAPI hoặc build EXE thực tế. Luôn thử trên bản sao trước.
+6. TẠO BỘ CÀI EXE (TÙY CHỌN, KHÔNG CẦN INNO SETUP)
+Sau khi Build_EXE.bat chạy test và build thành công, chọn Y để tạo bộ cài.
+Hoặc chạy Build_Installer.bat khi đã có dist\FileLock.exe từ build thành công.
+Bộ cài tự chứa được biên dịch bằng rustc và Windows SDK/MSVC đã dùng để build
+app; không thêm dependency Cargo, Inno Setup, NSIS hay công cụ đóng gói khác.
+Kết quả: dist\FileLock-Setup.exe (tên không chứa phiên bản).
+Khi chạy, bộ cài gọi Windows PowerShell 5.1 và Windows Forms có sẵn trên
+Windows 10/11 desktop. Không thay đổi execution policy hoặc yêu cầu admin.
+Máy bị chặn PowerShell/COM bằng policy có thể không chạy được bộ cài.
+Chọn thư mục cha trên ổ đĩa cục bộ; bộ cài tạo thư mục FileLock-Preview mới
+bên trong, ví dụ D:\Apps\FileLock-Preview. Không ghi đè thư mục có sẵn.
+Mặc định hộp chọn ở LocalAppData\Programs nếu tồn tại. Có xác nhận đích,
+shortcut Start Menu, Desktop tùy chọn và đăng ký gỡ cài đặt cho user hiện tại.
+Gỡ cài đặt chỉ xóa EXE/shortcut khớp hash đã lưu, không xóa thư mục hoặc dữ liệu.
+Để cài lại cùng vị trí sau khi gỡ, tự kiểm tra và đổi tên/xóa thư mục rỗng
+cũ hoặc chọn thư mục cha khác. Không cài vào thư mục dữ liệu/backup.
+Bộ cài chỉ chứa EXE Rust thử nghiệm. Không có EXE dựng sẵn trong ZIP.
+Không cần Rust/MSVC/Perl/NASM trên máy chỉ chạy EXE đã build; máy build từ
+mã nguồn vẫn cần những công cụ ở mục 2 và lần đầu cần tải dependency.
+Chưa biên dịch hoặc kiểm thử bộ cài trên Windows, chưa ký số. Không bỏ qua
+cảnh báo bảo mật hoặc policy quản trị. Giữ bản Python để sử dụng dữ liệu thật.
 
-7. Bảo vệ chống xóa (tự động, không thay đổi giao diện):
-   - Sau khi xác thực bản mã hóa và trước khi xóa thư mục gốc, FileLock giữ handle
-     đọc trên tệp .lock bằng CreateFileW (chỉ FILE_SHARE_READ), chặn mở handle ghi/xóa
-     không tương thích. Tệp được giữ kể cả khi chọn đường dẫn khác trong ứng dụng.
-   - Trên NTFS, đặt thuộc tính Read-only và thêm ACE từ chối DELETE, WRITE_DATA,
-     APPEND_DATA, WRITE_EA, WRITE_ATTRIBUTES cho Everyone vào DACL của riêng tệp .lock.
-     Giữ các ACE gốc, bảo vệ DACL khỏi kế thừa mới, không thay chủ sở hữu, không sửa
-     ACL thư mục cha hay các tệp khác. Kiểm tra quyền đọc và WRITE_DAC của tài khoản
-     hiện tại trước khi xóa thư mục gốc. Thông thường không cần chạy Administrator;
-     nếu quyền không đủ, dừng trước khi xóa nguồn và thông báo lỗi.
-   - Lưu ACL gốc, trạng thái kế thừa, thuộc tính chỉ đọc và nhận dạng tệp trong
-     %LOCALAPPDATA%\FileLock\archive_protection.json (không chứa mật khẩu). Không xóa
-     tệp cấu hình này. Khi mở app, tái giữ handle cho các tệp NTFS đã ghi nhận nếu
-     nhận dạng còn khớp. Tệp .lock cũ chỉ được giữ handle khi chọn/mở khóa; để áp dụng
-     ACL tự động, hãy mở khóa rồi khóa lại. Ổ không hỗ trợ NTFS chỉ dùng handle trong
-     phiên chạy, có thông báo trong nhật ký; không có bảo vệ ACL bền vững trên ổ đó.
-   - Mật khẩu sai hoặc lỗi xác thực không gỡ bảo vệ. Chỉ sau khi xác thực đủ hai
-     lượt và thư mục đã được khôi phục, app phục hồi ACL gốc, bỏ Read-only nếu cần,
-     nhả handle và dùng DELETE handle có kiểm tra nhận dạng để xóa tệp đã giải mã.
-     Nếu không xóa được, cố khôi phục ACL/Read-only và giữ handle. Nếu cả hai bản
-     tồn tại, giữ lại cả hai và kiểm tra; nếu ACL bị sửa ngoài app thì không tự ghi
-     đè. Lỗi thiết lập ACL NTFS giữ cả thư mục nguồn và bản mã hóa đã xác thực.
-   - Giới hạn: ACL không phải bảo vệ chống xóa tuyệt đối. Chủ sở hữu, Administrator
-     và phần mềm chạy dưới cùng tài khoản có thể đổi ACL; quyền DELETE_CHILD của thư
-     mục cha cũng có thể cho phép xóa dù tệp bị deny DELETE. Read-only bổ sung bảo vệ
-     khỏi xóa nhầm nhưng không tuyệt đối. Handle chỉ có hiệu lực khi FileLock đang
-     chạy; có thể bị mất nếu app bị đóng/kill hoặc Windows khởi động lại. ACL/Read-only
-     vẫn tồn tại trên NTFS khi đóng app, trừ khi bị thay đổi hoặc tệp bị xóa bằng quyền
-     khác. Không bảo vệ khỏi format, hỏng ổ đĩa, truy cập ngoại tuyến hoặc admin.
-   - Nếu mất hồ sơ ACL hay chuyển sang tài khoản/máy khác, mật khẩu vẫn giải mã được
-     dữ liệu nếu có quyền đọc; việc xóa tệp cũ có thể cần chủ sở hữu/admin xử lý.
-     Cách khôi phục an toàn: sao chép tệp .lock sang thư mục riêng có quyền ghi, mở
-     bản sao bằng mật khẩu đúng, kiểm tra đầy đủ dữ liệu; giữ bản gốc cho đến khi xác
-     nhận xong. Không tự reset quyền của thư mục cha hoặc toàn bộ ổ đĩa.
-   - Kiểm thử cập nhật: 11 bài kiểm tra Linux (round-trip, tương thích bản trước,
-     lỗi ACL/xóa mô phỏng, mật khẩu sai, dữ liệu sửa, cấu trúc ACL) và 7 bài kiểm tra
-     logic bảo vệ với Windows API mô phỏng đã đạt. Chưa thực thi CreateFileW,
-     Get/SetSecurityInfo, FileBasicInfo, FileDispositionInfo hay build EXE trên Windows.
-     Trước khi dùng dữ liệu thật, hãy khóa thư mục thử trên NTFS, thử xóa/đổi tên/ghi
-     đè bằng Explorer, thử đóng app và mở lại, nhập sai mật khẩu rồi nhập đúng,
-     kiểm tra nội dung khôi phục. Luôn giữ bản sao lưu độc lập.
-
-On-Demand Smart Process Management (Windows)
-   - Chỉ kiểm tra một nhóm nhỏ tệp đặc trưng của Chrome Profile trước khi khóa
-     và trước khi công bố bản mã hóa; không quét toàn bộ tiến trình thường trực.
-   - Khi gặp lỗi truy cập nguồn, thử lại ngắn hạn, sau đó dùng Windows Restart
-     Manager để nhận diện tiến trình giữ tệp nếu có thể. Không tự coi lỗi NTFS
-     là lỗi Chrome. Nếu xác nhận được Chrome trong cùng phiên đăng nhập, hỏi
-     người dùng trước khi yêu cầu Windows đóng bình thường (không force).
-     Chỉ đăng ký PID và thời gian tạo đã xác nhận cho thao tác đóng; không
-     đăng ký tên tệp trong phiên đóng. Cửa sổ dùng chung tiến trình có thể đóng.
-   - Với ứng dụng khác, quyền không đủ, hoặc không xác định được tiến trình:
-     thoát ứng dụng thủ công, kiểm tra quyền truy cập rồi chọn THỬ LẠI.
-     Nếu Chrome không thoát (kể cả chạy ngầm), chọn Exit/Thoát từ menu Chrome
-     hoặc khay hệ thống. Không ép dừng, không đổi cài đặt Chrome, không restart.
-   - Không bỏ qua tệp lỗi. Tối đa ba lượt xử lý xung đột trong bước dò nhanh;
-     nếu gặp lỗi nguồn trong quá trình khóa, có thể bắt đầu lại từ bước quét
-     đầy đủ một lần, nhưng chỉ nếu chưa công bố .lock hoặc tạo .lock-recovery.
-     Nếu không giải phóng được tệp thì dừng. Không tự sửa trạng thái phục hồi.
-   - Các kiểm tra nhanh không bảo đảm phát hiện mọi tiến trình hoặc ngăn tệp
-     được mở lại; giữ nguyên toàn bộ lượt kiểm tra SHA-256, xác thực AES-GCM,
-     fsync và quy trình chống xóa. Không thêm thư viện hoặc tiến trình nền.
-   - Kiểm thử: 17 bài kiểm tra Linux/mô phỏng logic xung đột, 2 chiều tương thích
-     .lock với bản trước đã đạt. Chưa kiểm thử API Restart Manager, Chrome
-     thực tế, popup Tkinter hoặc EXE trên Windows. Hãy thử trên một bản sao.
-
-Adaptive Parallel Restore — kiểm thử bổ sung
-   - Cú pháp Python, tương thích .lock hai chiều, đối chiếu hash nội dung khôi phục
-     (1.800 tệp nhỏ, tệp 2/18/35 MiB, thư mục rỗng), mật khẩu sai, sửa bản mã hóa,
-     sửa tag sau xác thực đầu, lỗi fsync, lỗi worker và dọn luồng, chế độ HDD,
-     khối 32 MiB, lỗi xóa sau giải mã (giữ cả hai bản): đã kiểm tra trên Linux.
-   - Benchmark Linux, trung vị 2 lượt mỗi bản, 3.200 tệp nhỏ, giả lập nhận diện SSD
-     và CPU 16 luồng logic: không thêm độ trễ fsync: 1,413 -> 1,493 giây;
-     thêm 2 ms độ trễ mỗi lần fsync (vẫn gọi fsync thật): 2,101 -> 1,779 giây.
-     Đây là mô phỏng, không phải benchmark Windows/Chrome Profile; có thể chậm hơn
-     nếu hệ thống tệp đã nhanh hoặc không hưởng lợi từ ghi song song.
-   - Không thay đổi thuật toán, định dạng, giao diện hoặc cơ chế chống xóa/xử lý
-     xung đột. Chưa kiểm thử Windows API, GUI, hiệu năng NTFS và EXE trên Windows.
-     Hãy kiểm tra khóa/mở khóa trên bản sao dữ liệu trước khi dùng với dữ liệu chính.
-
-DỌN CACHE CHROME (thủ công)
-   - Nút DỌN CACHE ở góc phải mục CHROME PROFILE, bên dưới tùy chọn tự mở Chrome.
-     Sử dụng đường dẫn Chrome Profile, không sử dụng ô Đường dẫn thư mục FileLock.
-   - Chọn thư mục gốc có Local State: dọn các profile Default, Profile <số>,
-     Guest Profile, System Profile có Preferences hợp lệ và cache đồ họa chung.
-     Chọn profile riêng lẻ có Preferences và Local State ở thư mục cha: chỉ dọn
-     cache của profile đó. Không tìm kiếm đệ quy những tên thư mục chứa 'cache'.
-   - Danh sách cho phép: Cache, Code Cache, GPUCache, Media Cache,
-     DawnGraphiteCache, DawnWebGPUCache; ở thư mục gốc: ShaderCache,
-     GrShaderCache, GraphiteDawnCache và các cache GPU được nêu trong mã nguồn.
-     Giữ nguyên Cookies, Login Data, History, Bookmarks, Preferences, Extensions,
-     Local/Session Storage, IndexedDB và toàn bộ Service Worker (kể cả CacheStorage
-     và ScriptCache), dữ liệu offline/PWA và các thư mục không nằm trong danh sách.
-   - Chỉ yêu cầu thoát Chrome sử dụng cùng thư mục User Data (kể cả chạy nền).
-     Chrome đang dùng một User Data độc lập được phép tiếp tục chạy nếu xác minh
-     được tiến trình, tài khoản, đường dẫn và quan hệ tiến trình cha/con. Các
-     profile Default/Profile N nằm cùng User Data không được coi là độc lập.
-     Nếu có chính sách UserDataDir/DiskCacheDir, thiếu quyền đọc tiến trình,
-     tham số không rõ hoặc thư mục không xác minh được, dừng an toàn và yêu cầu
-     thoát thủ công. Dò thêm tệp đặc trưng trước khi xóa; kiểm tra tiến trình
-     trước và trong khi dọn. Chỉ yêu cầu Windows đóng Chrome đã xác minh qua
-     Restart Manager khi người dùng đồng ý; không ép dừng, không đóng tiến trình
-     không liên quan. Nếu Chrome không thoát, phải đóng thủ công. Không tự chạy
-     khi khóa. Xác nhận thủ công trước khi xóa; không dùng Recycle Bin.
-     Không dọn khi có .lock/.lock-recovery cạnh thư mục hoặc thư mục cha. Không đi
-     qua symlink/junction/reparse point; báo các cache không dọn được, không ép xóa.
-     Không mở lại Chrome hoặc thay đổi thư mục bằng chương trình khác khi đang dọn:
-     kiểm tra tiến trình và đường dẫn chỉ là biện pháp phòng ngừa, không khóa độc
-     quyền toàn bộ cây thư mục. Cache có thể được tạo lại và lần tải đầu chậm hơn.
-   - Nhật ký và popup hiển thị số tệp, dung lượng logic đã xóa (không nhất thiết
-     bằng dung lượng thực tế giải phóng trên ổ đĩa) và cảnh báo nếu dọn một phần.
-
-   - Kiểm thử cập nhật: 24 bài kiểm thử logic nhận diện tiến trình và dọn cache
-     trên Linux (mô phỏng thông tin Windows), khóa/mở khóa round-trip đạt. Chưa
-     kiểm thử trực tiếp truy vấn tiến trình, Restart Manager hay Chrome trên Windows.
-     Truy vấn command line dùng Windows API có thể bị từ chối; khi đó FileLock
-     không giả định tiến trình độc lập. Thử trên bản sao dữ liệu trước.
-
-   - Khôi phục phạm vi dọn cache ban đầu: chỉ dọn các đường dẫn trong danh sách
-     cho phép nêu trên, không dọn toàn bộ GPUPersistentCache hoặc cache WebView.
-     Giữ bản sửa lỗi định danh Windows: lấy lstat mới thay vì DirEntry.stat
-     khi lập kế hoạch dọn, không bỏ qua các kiểm tra an toàn.
-
-
-8. Gia cố bảo mật theo kiểm thử Test Lab (FL-01 đến FL-07):
-   - FL-01: Xác thực toàn bộ tệp .lock cuối cùng qua handle đang giữ trên Windows,
-     so digest bản rõ đã đóng gói trước khi đổi tên/xóa nguồn. Giữ nguồn nếu thất bại.
-   - FL-02: Tạo mật khẩu mới luôn xác nhận và tối thiểu 8 ký tự; lõi kiểm tra cả
-     mật khẩu lưu cũ trước khi khóa. Không áp độ dài mới cho thao tác mở archive cũ.
-   - FL-03: Windows giữ handle thư mục và từng tệp nguồn, không chia sẻ ghi/xóa;
-     kiểm tra luồng phụ NTFS, băm dữ liệu từ handle ổn định theo nhóm đa luồng,
-     xóa đúng đối tượng qua handle, xóa thư mục chỉ khi rỗng. Không xóa đệ quy
-     thư mục nguồn. Dữ liệu mới ngoài danh sách không bị xóa bởi FileLock.
-     Nếu xung đột, thiếu quyền, tệp chỉ đọc hoặc API không hỗ trợ, dừng và giữ
-     .lock cùng .lock-recovery. Recovery có thể chỉ còn phần chưa dọn; không
-     ghi đè hoặc xóa bất kỳ bản nào khi chưa đối chiếu. Nhiều handle hơn khi khóa.
-     Không phải snapshot hệ thống tệp, không bảo vệ tuyệt đối trước admin/malware.
-   - FL-04: Vùng giải mã Windows được tạo với DACL tường minh, bảo vệ kế thừa,
-     owner là người dùng hiện tại, chỉ cấp quyền cho người dùng hiện tại và SYSTEM.
-     Kiểm tra DACL/owner trước khi ghi bản rõ; giữ handle vùng tạm đến khi công bố.
-     Không bảo toàn ACL/owner riêng từng tệp; tự chấp thuận chính sách riêng khi ACL
-     nguồn khác đối với mọi thư mục, không hiện popup. Lỗi kiểm tra ACL vẫn dừng xử lý.
-     Có thể không hỗ trợ ổ không có ACL NTFS; không ghi bản rõ nếu
-     không xác nhận được quyền. Administrator có thể vượt qua ranh giới này.
-   - FL-05: Nhật ký tại %LOCALAPPDATA%\FileLock\transactions được tạo trước vùng
-     tạm; nếu bị ngắt, giao diện báo CẦN KIỂM TRA, chỉ rõ journal/vùng tạm.
-     Thư mục tạm cũ cùng thư mục cha không được tự quy thuộc/xóa. Khi thấy cảnh báo,
-     giữ archive và mọi bản rõ, sao lưu riêng, mở bản sao archive tại vị trí khác
-     không có vùng tạm/journal; đối chiếu dữ liệu và kiểm tra quyền rồi mới xử lý
-     thủ công vùng tạm/journal tương ứng. Không xóa theo tiền tố tên đơn thuần.
-     Nếu journal sót nhưng vùng tạm không còn, vẫn kiểm tra trạng thái giao dịch
-     trước khi bỏ journal. Nhật ký không lưu mật khẩu hoặc nội dung bản rõ.
-   - FL-06: Không tìm chrome.exe qua PATH. Chỉ chạy đường dẫn cài đặt/được chọn
-     khi Windows xác nhận chữ ký Authenticode hợp lệ và signer Google LLC;
-     giữ handle thực thi khi kiểm tra và khởi chạy. Chrome portable không có chữ
-     ký phù hợp sẽ bị từ chối. Xác minh chạy nền riêng, không nằm trong giải mã.
-   - FL-07: Build mới từ wheelhouse đã duyệt hash, venv mới, pip check và manifest
-     thành phần/SHA-256. Khâu duyệt phụ thuộc và EXE Windows vẫn phải thực hiện.
-   - Phạm vi dọn cache Chrome, thuật toán AES-256-GCM/scrypt và định dạng .lock
-     giữ nguyên. Không thay đổi giao diện bố cục, không có số phiên bản.
-   - DPAPI cùng tài khoản, xóa vật lý trên SSD và bảo vệ trước Administrator
-     vẫn có giới hạn như mục 4; không coi đây là bản chống malware tuyệt đối.
-
-9. Kiểm thử bản gia cố:
-   python -m unittest -v test_security_hardening (Linux, dữ liệu giả)
-   python -m unittest -v test_windows_ntfs (Windows/NTFS, dữ liệu giả)
-   Kiểm thử Linux đã đạt 14/14; tương thích hai chiều với bản trước, kể cả mở
-   archive cũ mật khẩu ngắn. Windows NTFS smoke test được cung cấp nhưng chưa chạy.
-   Chưa nghiệm thu DACL hai tài khoản, ADS/handle Windows, mất điện, chữ ký Chrome
-   thực tế, DPAPI, dependency lock thực tế và EXE. Cần thử trên dữ liệu giả và sao
-   lưu độc lập trước khi sử dụng dữ liệu chính. Không cam kết mức tăng thời gian
-   khóa/mở khóa trên Windows khi chưa benchmark thực tế.
+7. CÀI TỪ GITHUB (KHÔNG CẦN TOOLCHAIN TRÊN MÁY CÀI)
+Repo cố định: https://github.com/Akai-Sin/FileLock
+Đưa nội dung thư mục FileLock (bao gồm .github/workflows/build-preview.yml)
+lên root repo main. Không công khai repo, không lưu token trong mã nguồn.
+Trong Actions > FileLock Windows preview > Run workflow:
+- Lần đầu bỏ chọn publish. CI tự build và test trên Windows x64; nếu thành
+  công, tải artifact FileLock-Windows-preview, kiểm tra Cargo.lock, audit
+  dependency và commit Cargo.lock đã duyệt vào main.
+- Chạy lại trên main với publish được chọn. CI chỉ phát hành nếu Cargo.lock
+  đã có và test/build thành công. Tag preview riêng cho mỗi lần chạy;
+  không ghi đè release cũ, không đánh dấu là bản ổn định/latest.
+- Vào Releases, tải FileLock-Setup.exe (online) bằng trình duyệt đăng nhập
+  GitHub. EXE nhúng tag và SHA-256 của FileLock.exe của chính release đó.
+  Khi chạy, tải đúng bản đã biên dịch từ GitHub, xác thực hash trước khi
+  chuyển cho trình cài chọn thư mục. Không tải source để build trên máy.
+- Repo private: nếu GitHub trả 401/403/404, Setup yêu cầu fine-grained PAT
+  chỉ có Contents: read cho repo Akai-Sin/FileLock. Token chỉ dùng trong
+  RAM, không ghi file/registry/log/command line, không chuyển tới CDN.
+  Có thể hủy; không cần gửi token cho người khác. Không cần PAT nếu tải
+  FileLock-Offline-Setup.exe bằng trình duyệt đã đăng nhập; bản đó nhúng
+  app, cài không cần mạng. Không cần đổi repo thành public.
+- Các file phát hành: FileLock.exe, FileLock-Setup.exe,
+  FileLock-Offline-Setup.exe, SHA256SUMS.txt, Cargo.lock.
+  FileLock-Setup.exe trong quy trình build LOCAL mục 6 vẫn là bản offline;
+  chỉ workflow GitHub tạo FileLock-Setup.exe online. Tên file không phiên bản.
+- Windows PowerShell 5.1/Windows Forms và kết nối TLS 1.2 là thành phần hệ
+  thống cần cho bộ cài online. Không cần Rust, Git, Python, MSVC, Perl, NASM,
+  .NET SDK hoặc Inno Setup trên máy cài. Policy doanh nghiệp có thể chặn.
+- Đây không phải auto-update: mỗi online Setup chỉ tin đúng release/hash
+  đã nhúng. Muốn bản mới, tải Setup mới từ release tương ứng. Không cài đè.
+- GitHub Actions có thể tính vào quota/phí của repository private.
+- Chưa chạy workflow, chưa tạo release/EXE, chưa ký Authenticode, chưa test
+  PowerShell/installer trên Windows. Hash ghim không thay thế chữ ký số
+  hay audit chuỗi cung ứng. Bản Rust vẫn chỉ là preview không khóa folder.

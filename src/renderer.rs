@@ -1,0 +1,46 @@
+//! Direct2D draws the background and cards into a Win32 buffered paint DC.
+//! Native GDI is a fallback and draws text/icons; this prototype does not
+//! implement DirectComposition/Windows.UI.Composition yet.
+use filelock::layout::*;
+use windows::Win32::{Foundation::RECT, Graphics::{Direct2D::{*, Common::*}, Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, Gdi::HDC}};
+use windows::core::Result;
+use windows_sys::Win32::Graphics::Gdi as g;
+
+fn color(c:u32)->D2D1_COLOR_F {D2D1_COLOR_F{r:((c>>16)&255) as f32/255.,g:((c>>8)&255) as f32/255.,b:(c&255) as f32/255.,a:1.}}
+pub fn blend(a:u32,b:u32,t:f32)->u32 { let mut c=0;for s in [0,8,16]{let x=((a>>s)&255) as f32;let y=((b>>s)&255) as f32;c|=((x+(y-x)*t).round() as u32)<<s;}c }
+pub fn rgb(c:u32)->u32 {((c>>16)&255)|(c&0xff00)|((c&255)<<16)}
+fn rect(r:Rect)->D2D_RECT_F {D2D_RECT_F{left:r.x as f32,top:r.y as f32,right:(r.x+r.w) as f32,bottom:(r.y+r.h) as f32}}
+pub struct Renderer {target:Option<ID2D1DCRenderTarget>}
+impl Renderer {
+    pub fn new()->Self {Self{target:None}}
+    unsafe fn init()->Result<ID2D1DCRenderTarget> {
+        let f:ID2D1Factory=D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,None)?;
+        let p=D2D1_RENDER_TARGET_PROPERTIES{r#type:D2D1_RENDER_TARGET_TYPE_DEFAULT,pixelFormat:D2D1_PIXEL_FORMAT{format:DXGI_FORMAT_B8G8R8A8_UNORM,alphaMode:D2D1_ALPHA_MODE_IGNORE},dpiX:96.,dpiY:96.,usage:D2D1_RENDER_TARGET_USAGE_NONE,minLevel:D2D1_FEATURE_LEVEL_DEFAULT};
+        f.CreateDCRenderTarget(&p)
+    }
+    pub unsafe fn background(&mut self, dc:g::HDC, width:i32,height:i32, layout:Layout, scale:f32, top:i32, scroll:i32, force_gdi:bool) {
+        let mut items=vec![(Rect::new(0,0,width,height),BACK.0,BACK.1)];
+        for (r,a,b) in layout.panels(){items.push((Rect::new((r.x as f32*scale).round() as i32,top+(r.y as f32*scale).round() as i32-scroll,(r.w as f32*scale).round() as i32,(r.h as f32*scale).round() as i32),a,b));}
+        if !force_gdi {
+            if self.target.is_none(){self.target=Self::init().ok();}
+            if let Some(t)=&self.target {
+                let area=RECT{left:0,top:0,right:width,bottom:height};
+                if t.BindDC(HDC(dc),&area).is_ok(){
+                    if let Ok(brush)=t.CreateSolidColorBrush(&color(BACK.0),None){
+                        t.BeginDraw();
+                        for (i,(r,a,b)) in items.iter().enumerate(){
+                            // Bounded gradient bands: reuse one brush, no per-band allocations.
+                            let steps=64.min(r.h.max(1));
+                            for j in 0..steps {let y=r.y+r.h*j/steps;let y2=r.y+r.h*(j+1)/steps;brush.SetColor(&color(blend(*a,*b,j as f32/(steps-1).max(1) as f32)));t.FillRectangle(&rect(Rect::new(r.x,y,r.w,y2-y)),&brush);}
+                            if i>0 {brush.SetColor(&color(0x426C9B));t.FillRectangle(&rect(Rect::new(r.x,r.y,r.w,2)),&brush);}
+                        }
+                        if t.EndDraw(None,None).is_ok(){return;}
+                    }
+                }
+            }
+            self.target=None;
+        }
+        for (i,(r,a,b)) in items.iter().enumerate(){let steps=64.min(r.h.max(1));for j in 0..steps {let y=r.y+r.h*j/steps;let y2=r.y+r.h*(j+1)/steps;fill(dc,Rect::new(r.x,y,r.w,y2-y),blend(*a,*b,j as f32/(steps-1).max(1) as f32));}if i>0{fill(dc,Rect::new(r.x,r.y,r.w,2),0x426C9B);}}
+    }
+}
+pub unsafe fn fill(dc:g::HDC,r:Rect,c:u32){let b=g::CreateSolidBrush(rgb(c));if !b.is_null(){let r=windows_sys::Win32::Foundation::RECT{left:r.x,top:r.y,right:r.x+r.w,bottom:r.y+r.h};g::FillRect(dc,&r,b);g::DeleteObject(b);}}

@@ -1,0 +1,28 @@
+# Bảng chuyển đổi FileLock Python → Native Rust
+
+Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có). Không được coi những chức năng chưa port là đã tương thích. Đích là EXE native Rust, không gọi tiến trình Python, nhưng bản này chưa đạt tương đương chức năng.
+
+| Thành phần gốc | Rust hiện tại | Điều kiện nghiệm thu tiếp |
+|---|---|---|
+| App.build / App.layout / COL | Win32 native controls + 5 panels + layout.rs | So sánh ảnh từng DPI, tab focus, dialog, hover, typography, chuyển động; không giật, không lóe khung |
+| apply_native_window_theme | DWM caption tối theo hỗ trợ; native mặc định; extended frame tùy chọn | Windows 10/11, DWM, RDP, Snap, caption hit-test, DPI, max work area |
+| EncryptedWriter, EncryptedReader, key_for | crypto.rs `encode_tar`, `authenticate`, streaming OpenSSL | Chạy fixture Python → Rust, Rust → Python; thử >4 MiB, file lớn, Unicode, scrypt, tamper và lỗi I/O |
+| snapshot, validate_stat, reject_streams, safe_member | Chưa port | Kiểm tra danh tính NTFS file, hardlink, ADS, reparse/junction, tên reserved, case collisions, hash mọi tệp |
+| lock_folder, remove_verified_source, move_new | Chưa port; không cho thao tác khóa | Giữ nguồn cho đến khi archive cuối cùng đã xác thực bằng handle, journal và kiểm tra danh tính trước khi xóa; không overwrite |
+| unlock_folder, private_stage, verify_published_directory | Chưa port; không giải nén | Stage ACL chỉ user + SYSTEM, xác thực GCM trước publish, chống traversal, rename giữ đúng Unicode, journal, đối chiếu SHA-256, giữ archive đến khi xác thực hoàn tất |
+| WinArchiveProtection, acl_with_protection, source_acl_warning | Chưa port | Windows API RAII handles, quyền deny và gỡ chính xác ACE do app thêm, không ghi đè ACL tùy chỉnh; kiểm thử NTFS tài khoản khác; không tuyên bố chống admin tuyệt đối |
+| dpapi, settings, OperationKeys | Chưa port | Đọc cấu hình cũ an toàn, DPAPI, save atomic, không log password, giới hạn lifetime của key, instance lock tương thích |
+| RestartSession, resolve_conflict, verified_chrome | Chưa port | Restart Manager, PID + creation time + signer identity, consent đóng Chrome, không force kill, kiểm thử xung đột |
+| trusted_chrome, chrome_args | Chưa port | WinVerifyTrust, Google LLC, giữ handle chống thay executable, argv Unicode, đúng profile scope |
+| cache_scope, cache_targets, prepare_cache_processes, clean_chrome_cache | Chưa port | Allowlist cache gốc, không xóa cookies/sessions, xác minh Chrome đã đóng đúng profile, reject junction/ADS/hardlink, không mở rộng phạm vi |
+| AdaptiveScan, PrefetchReader, RestoreQueue, DecryptionPipeline | Chưa port | Benchmark HDD/SSD, thread count, giới hạn RAM, ordered streaming, hủy/đóng an toàn |
+| Windows.UI.Composition, DirectWrite, Direct3D11 | Chưa triển khai | Prototype compositor thực tế rồi đo frame timing; không đánh đổi khả năng đọc/khôi phục dữ liệu |
+
+## Gate bắt buộc trước khi bật thao tác phá hủy
+
+1. Build đúng target Windows, khóa dependency, audit và test toàn bộ. Không bỏ qua lỗi build/test.
+2. Port engine quét TAR và các guard NTFS, journal/rollback, ACL/DPAPI; test dữ liệu giả, fault injection, mất điện mô phỏng và cạnh tranh file handle.
+3. Test chéo archive Python và Rust ở cả hai hướng, so sánh tree và hash, long path, Unicode, ADS/reparse/hardlink, quyền truy cập tài khoản khác.
+4. Kiểm chứng an toàn xóa nguồn sau xác thực archive cuối; ngược lại chỉ xóa archive sau khi publish và xác thực thư mục đích. Dừng và giữ mọi bản còn lại khi có lỗi.
+5. Nghiệm thu UI trên Windows 10/11 thực tế và môi trường Remote Desktop. Thử native và custom frame riêng; ưu tiên fallback ổn định.
+6. Chỉ sau khi qua các gate trên mới thay thế bản Python trong sử dụng thực tế. Không tuyên bố hoàn chỉnh chỉ vì giao diện đã hiển thị.

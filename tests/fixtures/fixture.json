@@ -1,0 +1,7 @@
+{
+  "source": "Unmodified FileLock.py EncryptedWriter and EncryptedReader",
+  "password_public_test_only": "Fixture-mật-khẩu-2026",
+  "plaintext_bytes": 10240,
+  "tar_sha256": "73701d7e8231d89df7aa68b660c1fa24de398348fe97fc05c63541138b99e44d",
+  "archive_sha256": "9ee2f60f12b3ed72a81b1989bc977d626bdc83e2d03f421c7cde0eb604211ccd"
+}
