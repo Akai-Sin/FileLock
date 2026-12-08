@@ -33,3 +33,4 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 - `tests/legacy_interop.py` và `tests/python_interop.rs`: dùng module Python gốc trong ZIP để kiểm tra archive tạo mới theo hai chiều, dữ liệu mẫu công khai. Python chỉ được dùng khi test trên CI, không được phân phối trong EXE.
 - Kiểm thử bridge Python tại môi trường Linux: TAR từ fixture cũ và TAR từ writer gốc khớp byte; tag bị sửa bị từ chối. Rust chưa biên dịch ở đây.
 - Không bỏ gate prerelease/lockfile; chưa đủ điều kiện phát hành chính thức.
+- GitHub Actions run 48186335122 báo lỗi E0425 ở BROWSEINFOW/SHBrowseForFolderW/SHGetPathFromIDListW và E0308 ở các hằng SB_*. Đã thêm Win32_UI_Shell_Common và chuyển mã cuộn về i32; cần build lại để xác minh.
