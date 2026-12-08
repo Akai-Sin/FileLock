@@ -2,7 +2,7 @@ name: FileLock Windows preview
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/build-preview.yml']
+    paths: ['.github/workflows/build-preview.yml', 'src/**', 'tests/**', 'installer/**', 'assets/**', 'Cargo.toml', 'Cargo.lock', 'build.rs', 'legacy/**']
   workflow_dispatch:
     inputs:
       publish:
@@ -39,6 +39,10 @@ jobs:
             cargo +stable generate-lockfile || exit /b 1
           )
           cargo +stable test --locked --target x86_64-pc-windows-msvc -- --test-threads=1 || exit /b 1
+          rem Test-only dependency: no Python runtime ships with the application.
+          python -m pip install --disable-pip-version-check --only-binary=:all: cryptography==46.0.4 || exit /b 1
+          set "FILELOCK_INTEROP_PYTHON=python"
+          cargo +stable test --locked --target x86_64-pc-windows-msvc --test python_interop -- --ignored --test-threads=1 || exit /b 1
           cargo +stable build --release --locked --target x86_64-pc-windows-msvc || exit /b 1
           mkdir dist || exit /b 1
           copy /b target\x86_64-pc-windows-msvc\release\FileLock.exe dist\FileLock.exe || exit /b 1

@@ -137,3 +137,11 @@ Trong Actions > FileLock Windows preview > Run workflow:
 - Chưa chạy workflow, chưa tạo release/EXE, chưa ký Authenticode, chưa test
   PowerShell/installer trên Windows. Hash ghim không thay thế chữ ký số
   hay audit chuỗi cung ứng. Bản Rust vẫn chỉ là preview không khóa folder.
+
+9. KIỂM THỬ TƯƠNG THÍCH BỔ SUNG
+CI Windows chạy thêm hai ca test giao tiếp với EncryptedReader/Writer gốc
+trong ZIP legacy, dùng Python và cryptography chỉ trong môi trường kiểm thử.
+Ứng dụng và bộ cài EXE không cần Python. Có thêm bộ kiểm tra tên TAR ở
+src/archive_path.rs; chưa được nối vào thao tác giải nén. Chưa có kết quả
+biên dịch Rust tại môi trường tạo mã nguồn. Không phát hành chính thức khi
+các điều kiện trong MIGRATION.md chưa hoàn thành.

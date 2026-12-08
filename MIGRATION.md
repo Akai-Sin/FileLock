@@ -6,8 +6,8 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 |---|---|---|
 | App.build / App.layout / COL | Win32 native controls + 5 panels + layout.rs | So sánh ảnh từng DPI, tab focus, dialog, hover, typography, chuyển động; không giật, không lóe khung |
 | apply_native_window_theme | DWM caption tối theo hỗ trợ; native mặc định; extended frame tùy chọn | Windows 10/11, DWM, RDP, Snap, caption hit-test, DPI, max work area |
-| EncryptedWriter, EncryptedReader, key_for | crypto.rs `encode_tar`, `authenticate`, streaming OpenSSL | Chạy fixture Python → Rust, Rust → Python; thử >4 MiB, file lớn, Unicode, scrypt, tamper và lỗi I/O |
-| snapshot, validate_stat, reject_streams, safe_member | Chưa port | Kiểm tra danh tính NTFS file, hardlink, ADS, reparse/junction, tên reserved, case collisions, hash mọi tệp |
+| EncryptedWriter, EncryptedReader, key_for | crypto.rs `encode_tar`, `authenticate`, streaming OpenSSL | CI đã thêm hai test dùng EncryptedReader/Writer Python gốc, phải chạy thành công cả hai chiều; thử >4 MiB, file lớn, Unicode, scrypt, tamper và lỗi I/O |
+| snapshot, validate_stat, reject_streams, safe_member | Đã port riêng kiểm tra tên `archive_path::safe_member`, chưa gắn vào bộ giải nén; các guard hệ thống tệp chưa port | Kiểm tra danh tính NTFS file, hardlink, ADS, reparse/junction, tên reserved, case collisions, hash mọi tệp |
 | lock_folder, remove_verified_source, move_new | Chưa port; không cho thao tác khóa | Giữ nguồn cho đến khi archive cuối cùng đã xác thực bằng handle, journal và kiểm tra danh tính trước khi xóa; không overwrite |
 | unlock_folder, private_stage, verify_published_directory | Chưa port; không giải nén | Stage ACL chỉ user + SYSTEM, xác thực GCM trước publish, chống traversal, rename giữ đúng Unicode, journal, đối chiếu SHA-256, giữ archive đến khi xác thực hoàn tất |
 | WinArchiveProtection, acl_with_protection, source_acl_warning | Chưa port | Windows API RAII handles, quyền deny và gỡ chính xác ACE do app thêm, không ghi đè ACL tùy chỉnh; kiểm thử NTFS tài khoản khác; không tuyên bố chống admin tuyệt đối |
@@ -26,3 +26,10 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 4. Kiểm chứng an toàn xóa nguồn sau xác thực archive cuối; ngược lại chỉ xóa archive sau khi publish và xác thực thư mục đích. Dừng và giữ mọi bản còn lại khi có lỗi.
 5. Nghiệm thu UI trên Windows 10/11 thực tế và môi trường Remote Desktop. Thử native và custom frame riêng; ưu tiên fallback ổn định.
 6. Chỉ sau khi qua các gate trên mới thay thế bản Python trong sử dụng thực tế. Không tuyên bố hoàn chỉnh chỉ vì giao diện đã hiển thị.
+
+## Tiến độ kiểm tra bổ sung
+
+- `src/archive_path.rs`: kiểm tra tên thành phần tương đương `safe_member`, chặn thêm bí danh console và tên thiết bị có dấu cách trước phần mở rộng. Chưa phải bộ khôi phục TAR an toàn.
+- `tests/legacy_interop.py` và `tests/python_interop.rs`: dùng module Python gốc trong ZIP để kiểm tra archive tạo mới theo hai chiều, dữ liệu mẫu công khai. Python chỉ được dùng khi test trên CI, không được phân phối trong EXE.
+- Kiểm thử bridge Python tại môi trường Linux: TAR từ fixture cũ và TAR từ writer gốc khớp byte; tag bị sửa bị từ chối. Rust chưa biên dịch ở đây.
+- Không bỏ gate prerelease/lockfile; chưa đủ điều kiện phát hành chính thức.
