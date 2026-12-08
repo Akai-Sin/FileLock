@@ -1,0 +1,147 @@
+//! Non-destructive migration step. The original folder and the original .lock
+//! are NEVER deleted. All published plaintext is extracted into a newly created
+//! user+SYSTEM DACL-protected directory, after a full authentication pass.
+use crate::{archive_path::safe_member,crypto::{self,MAX_STREAM},win_fs};
+use openssl::hash::{Hasher,MessageDigest};
+use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf},sync::mpsc,time::{SystemTime,UNIX_EPOCH}};
+use zeroize::Zeroizing;
+fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
+fn crypt(e:openssl::error::ErrorStack)->io::Error{io::Error::other(e)}
+const MAX_ENTRIES:usize=1_000_000;
+fn check_absolute(p:&Path)->io::Result<()> {
+    use std::path::Component;
+    if !p.is_absolute()||p.file_name().is_none()||p.components().any(|c|matches!(c,Component::ParentDir)){return Err(invalid("Đường dẫn tuyệt đối không hợp lệ"));}
+    #[cfg(windows)] {use std::path::Prefix; if !matches!(p.components().next(),Some(Component::Prefix(v)) if matches!(v.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_))){return Err(invalid("Chỉ hỗ trợ ổ đĩa cục bộ"));}}
+    for c in p.components(){if let Component::Normal(n)=c{let n=n.to_str().ok_or_else(||invalid("Tên không phải Unicode"))?;if safe_member(n)?.len()!=1{return Err(invalid("Tên đường dẫn không hợp lệ"));}}}Ok(())
+}
+fn available(p:&Path)->io::Result<()> {match fs::symlink_metadata(p){Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e),Ok(_)=>Err(io::Error::new(io::ErrorKind::AlreadyExists,"Đích đã tồn tại; không ghi đè"))}}
+fn random_name(parent:&Path,prefix:&str)->io::Result<PathBuf>{let mut b=[0;16];openssl::rand::rand_bytes(&mut b).map_err(crypt)?;Ok(parent.join(format!("{prefix}{}",b.iter().map(|x|format!("{x:02x}")).collect::<String>()))) }
+fn hash_reader(r:&mut impl Read)->io::Result<[u8;32]>{let mut h=Hasher::new(MessageDigest::sha256()).map_err(crypt)?;let mut b=Zeroizing::new(vec![0;256*1024]);loop{let n=r.read(&mut b)?;if n==0{break;}h.update(&b[..n]).map_err(crypt)?;}let mut a=[0;32];a.copy_from_slice(h.finish().map_err(crypt)?.as_ref());Ok(a)}
+#[derive(Debug,PartialEq,Eq)] struct Entry{dir:bool,size:u64,modified:SystemTime,digest:Option<[u8;32]>}
+fn scan(root:&Path)->io::Result<BTreeMap<String,Entry>>{scan_root(root,None)}
+fn scan_root(root:&Path,existing:Option<&File>)->io::Result<BTreeMap<String,Entry>>{
+    fn walk(p:&Path,name:String,dir:bool,out:&mut BTreeMap<String,Entry>,sum:&mut u64,existing:Option<&File>)->io::Result<()> {
+        if out.len()>=MAX_ENTRIES||name.matches('/').count()>128{return Err(invalid("Quá nhiều tệp"));}
+        let mut held=match existing{Some(f)=>f.try_clone()?,None=>win_fs::pin(p,dir)?};let m=held.metadata()?;let modified=m.modified()?;let size=if dir{0}else{m.len()};
+        *sum=sum.checked_add(size).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Vượt giới hạn 60 GiB"))?;
+        let digest=if dir{None}else{Some(hash_reader(&mut held)?)};
+        let after=held.metadata()?;if after.modified()?!=modified||(!dir&&after.len()!=size){return Err(invalid("Nguồn thay đổi trong lúc đọc"));}
+        out.insert(name.clone(),Entry{dir,size,modified,digest});
+        if dir{let mut children=fs::read_dir(p)?.collect::<Result<Vec<_>,_>>()?;children.sort_by_key(|e|e.file_name());for c in children{let part=c.file_name().into_string().map_err(|_|invalid("Tên không phải Unicode"))?;if safe_member(&part)?.len()!=1{return Err(invalid("Tên tệp không hợp lệ"));}let full=if name.is_empty(){part}else{format!("{name}/{part}")};let m=fs::symlink_metadata(c.path())?;walk(&c.path(),full,m.is_dir(),out,sum,None)?;}}
+        Ok(())
+    }
+    let mut out=BTreeMap::new();let mut sum=0;walk(root,String::new(),true,&mut out,&mut sum,existing)?;
+    let mut names=std::collections::BTreeSet::new();for n in out.keys(){if !names.insert(n.to_lowercase()){return Err(invalid("Trùng tên không phân biệt hoa thường"));}}Ok(out)
+}
+struct HashingReader<R>{r:R,h:Hasher}
+impl<R:Read> Read for HashingReader<R>{fn read(&mut self,b:&mut[u8])->io::Result<usize>{let n=self.r.read(b)?;self.h.update(&b[..n]).map_err(crypt)?;Ok(n)}}
+fn write_tar<W:Write>(root:&Path,entries:&BTreeMap<String,Entry>,out:W)->io::Result<()> {
+    let mut tar=tar::Builder::new(out);
+    for (name,e) in entries{
+        let parts=safe_member(name)?;let path=parts.iter().fold(root.to_path_buf(),|p,c|p.join(c));let _parents=win_fs::pin_parents(path.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?)?;
+        let f=win_fs::pin(&path,e.dir)?;let m=f.metadata()?;if m.modified()?!=e.modified||(!e.dir&&m.len()!=e.size){return Err(invalid("Nguồn đã thay đổi"));}
+        // PAX path preserves Unicode/long names; GNU header supports sizes >8 GiB.
+        let duration=e.modified.duration_since(UNIX_EPOCH).map_err(|_|invalid("Thời gian trước 1970 chưa hỗ trợ tạo bản mã hóa"))?;
+        let time=format!("{}.{:09}",duration.as_secs(),duration.subsec_nanos());
+        let tar_name=if name.is_empty(){"."}else{name.as_str()};tar.append_pax_extensions([("path",tar_name.as_bytes()),("mtime",time.as_bytes())])?;
+        let mut header=tar::Header::new_gnu();header.set_entry_type(if e.dir{tar::EntryType::Directory}else{tar::EntryType::Regular});header.set_mode(if e.dir{0o700}else{0o600});header.set_uid(0);header.set_gid(0);header.set_size(e.size);header.set_mtime(e.modified.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
+        if e.dir{tar.append_data(&mut header,"entry",io::empty())?;}else{
+            let mut r=HashingReader{r:f.take(e.size),h:Hasher::new(MessageDigest::sha256()).map_err(crypt)?};tar.append_data(&mut header,"entry",&mut r)?;
+            if r.r.limit()!=0||r.h.finish().map_err(crypt)?.as_ref()!=e.digest.as_ref().ok_or_else(||invalid("Thiếu hash"))?.as_slice(){return Err(invalid("Nội dung nguồn thay đổi"));}
+        }
+    }tar.finish()
+}
+/// Creates sibling `folder.lock`, keeping the complete source untouched.
+pub fn backup(folder:&Path,password:&[u8])->io::Result<PathBuf>{
+    check_absolute(folder)?;let parent=folder.parent().ok_or_else(||invalid("Không hỗ trợ thư mục gốc"))?;let _parents=win_fs::pin_parents(parent)?;let _root=win_fs::pin(folder,true)?;
+    let mut name=folder.file_name().ok_or_else(||invalid("Thiếu tên thư mục"))?.to_os_string();name.push(".lock");let dest=parent.join(name);available(&dest)?;
+    let before=scan(folder)?;let tmp=random_name(parent,".lock-backup-")?;
+    let result=(||{
+        let mut opt=OpenOptions::new();opt.create_new(true).read(true).write(true);
+        #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;opt.access_mode(0xc0010000).share_mode(1).custom_flags(0x00200000);}
+        let mut output=opt.open(&tmp)?;
+        let expected=crypto::encode_with(&mut output,password,|sink|write_tar(folder,&before,sink))?;output.sync_all()?;
+        if scan(folder)?!=before{return Err(invalid("Thư mục thay đổi; giữ nguyên dữ liệu gốc"));}
+        if crypto::authenticate(&mut output,password)?!=expected{return Err(invalid("Bản mã hóa không khớp"));}
+        win_fs::rename_held(&output,&dest)?;
+        Ok(dest.clone())
+    })();result.map_err(|e:io::Error|io::Error::new(e.kind(),format!("{e}; nếu tồn tại, bản mã tạm: {}. Dữ liệu nguồn không bị xóa.",tmp.display())))
+}
+// Bounded in-memory pipe. No plaintext TAR file is written. Errors on the
+// consumer side disconnect the writer and let the scoped thread finish.
+struct Sender(mpsc::SyncSender<Zeroizing<Vec<u8>>>);
+impl Write for Sender{fn write(&mut self,b:&[u8])->io::Result<usize>{if b.is_empty(){return Ok(0);}self.0.send(Zeroizing::new(b.to_vec())).map_err(|_|io::Error::new(io::ErrorKind::BrokenPipe,"Khôi phục dừng"))?;Ok(b.len())}fn flush(&mut self)->io::Result<()>{Ok(())}}
+struct Receiver{rx:mpsc::Receiver<Zeroizing<Vec<u8>>>,b:Zeroizing<Vec<u8>>,pos:usize}
+impl Read for Receiver{fn read(&mut self,out:&mut[u8])->io::Result<usize>{if out.is_empty(){return Ok(0);}if self.pos==self.b.len(){match self.rx.recv(){Ok(b)=>{self.b=b;self.pos=0;},Err(_)=>return Ok(0)}}let n=out.len().min(self.b.len()-self.pos);out[..n].copy_from_slice(&self.b[self.pos..self.pos+n]);self.pos+=n;Ok(n)}}
+#[derive(Default)] struct Extracted {dirs:BTreeMap<String,String>,files:BTreeMap<String,[u8;32]>,root_time:Option<SystemTime>}
+fn ensure_dir(stage:&Path,parts:&[&str],out:&mut Extracted,pins:&mut Vec<File>)->io::Result<PathBuf>{let mut p=stage.to_path_buf();for i in 0..parts.len(){p.push(parts[i]);let name=parts[..=i].join("/");let key=name.to_lowercase();if let Some(old)=out.dirs.get(&key){if old!=&name{return Err(invalid("Tên thư mục trùng hoa/thường"));}continue;}if out.dirs.len()+out.files.len()>=MAX_ENTRIES{return Err(invalid("Quá nhiều mục"));}fs::create_dir(&p)?;pins.push(win_fs::pin(&p,true)?);out.dirs.insert(key,name);}Ok(p)}
+// Parse a deliberately narrow TAR dialect: regular files, directories, local
+// PAX path/size/timestamp metadata. The original writer uses PAX. Do not
+// let a malformed extension allocate arbitrary memory or expand a sparse file.
+const MAX_PAX:usize=128*1024;
+#[derive(Default)] struct Pax {path:Option<String>,size:Option<u64>,mtime:Option<SystemTime>}
+fn pax_time(s:&str)->io::Result<SystemTime>{
+    let v=s.parse::<f64>().map_err(|_|invalid("PAX mtime không hợp lệ"))?;
+    if !v.is_finite()||v.abs()>253_402_300_799.0{return Err(invalid("PAX mtime ngoài giới hạn"));}
+    let d=std::time::Duration::try_from_secs_f64(v.abs()).map_err(|_|invalid("PAX mtime không hợp lệ"))?;
+    (if v<0.0{UNIX_EPOCH.checked_sub(d)}else{UNIX_EPOCH.checked_add(d)}).ok_or_else(||invalid("PAX mtime không hợp lệ"))
+}
+fn parse_pax(b:&[u8])->io::Result<Pax>{
+    let mut p=Pax::default();let mut at=0;let mut keys=std::collections::BTreeSet::new();
+    while at<b.len(){let split=b[at..].iter().position(|c|*c==b' ').ok_or_else(||invalid("PAX thiếu độ dài"))?;
+        if split==0||split>10{return Err(invalid("PAX độ dài không hợp lệ"));}
+        let count=std::str::from_utf8(&b[at..at+split]).ok().and_then(|s|s.parse::<usize>().ok()).ok_or_else(||invalid("PAX độ dài không hợp lệ"))?;
+        if count<=split+3||count>b.len()-at||b[at+count-1]!=b'\n'{return Err(invalid("PAX bản ghi không hợp lệ"));}
+        let record=std::str::from_utf8(&b[at+split+1..at+count-1]).map_err(|_|invalid("PAX không phải Unicode"))?;
+        let (k,v)=record.split_once('=').ok_or_else(||invalid("PAX thiếu giá trị"))?;if !keys.insert(k){return Err(invalid("PAX trường trùng"));}
+        match k{"path"=>p.path=Some(v.to_owned()),"size"=>p.size=Some(v.parse().map_err(|_|invalid("PAX size không hợp lệ"))?),"mtime"=>p.mtime=Some(pax_time(v)?),"uid"|"gid"|"uname"|"gname"|"atime"|"ctime"=>{},_=>return Err(invalid("PAX metadata không được hỗ trợ"))};at+=count;
+    }Ok(p)
+}
+fn padding<R:Read>(input:&mut R,size:u64)->io::Result<()> {let mut b=[0u8;512];let n=((512-size%512)%512)as usize;input.read_exact(&mut b[..n])?;if b[..n].iter().any(|x|*x!=0){return Err(invalid("TAR padding không hợp lệ"));}Ok(())}
+fn extract<R:Read>(input:&mut R,stage:&Path)->io::Result<Extracted>{
+    let mut out=Extracted::default();let mut pins=Vec::new();let mut seen=std::collections::BTreeSet::new();let mut sum=0u64;let mut pax:Option<Pax>=None;let mut directory_times=Vec::new();
+    loop{let mut raw=[0u8;512];input.read_exact(&mut raw)?;
+        if raw.iter().all(|b|*b==0){if pax.is_some(){return Err(invalid("PAX thiếu mục dữ liệu"));}input.read_exact(&mut raw)?;if raw.iter().any(|b|*b!=0){return Err(invalid("TAR thiếu kết thúc"));}let mut tail=Zeroizing::new(vec![0u8;64*1024]);loop{let n=input.read(&mut tail)?;if n==0{break;}if tail[..n].iter().any(|b|*b!=0){return Err(invalid("Dữ liệu thừa sau TAR"));}}break;}
+        let header=tar::Header::from_byte_slice(&raw);let sum_header=raw[..148].iter().chain(raw[156..].iter()).map(|x|*x as u32).sum::<u32>()+8*32;
+        if header.cksum()?!=sum_header{return Err(invalid("TAR checksum sai"));}
+        let kind=header.entry_type();let raw_size=header.entry_size()?;
+        if kind.is_pax_local_extensions(){if pax.is_some()||raw_size==0||raw_size>MAX_PAX as u64{return Err(invalid("PAX vượt giới hạn hoặc bị lặp"));}let mut b=Zeroizing::new(vec![0u8;raw_size as usize]);input.read_exact(&mut b)?;pax=Some(parse_pax(&b)?);padding(input,raw_size)?;continue;}
+        if !kind.is_file()&&!kind.is_dir(){return Err(invalid("Loại TAR không được hỗ trợ"));}
+        let meta=pax.take().unwrap_or_default();let name=match meta.path{Some(n)=>n,None=>String::from_utf8(header.path_bytes().into_owned()).map_err(|_|invalid("Tên TAR không phải Unicode"))?};
+        let name=if kind.is_dir(){name.strip_suffix('/').unwrap_or(&name)}else{&name};if name.is_empty(){return Err(invalid("Tên TAR rỗng"));}
+        let parts=safe_member(name)?;if parts.len()>128{return Err(invalid("Cấu trúc thư mục quá sâu"));}let key=parts.join("/").to_lowercase();if seen.len()>=MAX_ENTRIES||!seen.insert(key){return Err(invalid("Trùng mục TAR hoặc quá nhiều mục"));}
+        if meta.size.is_some_and(|n|raw_size!=0&&raw_size!=n){return Err(invalid("TAR/PAX size không khớp"));}let size=meta.size.unwrap_or(raw_size);let mtime=meta.mtime.or_else(||header.mtime().ok().and_then(|t|UNIX_EPOCH.checked_add(std::time::Duration::from_secs(t))));
+        if kind.is_dir(){if size!=0{return Err(invalid("Kích thước thư mục TAR không hợp lệ"));}let path=ensure_dir(stage,&parts,&mut out,&mut pins)?;if let Some(t)=mtime{directory_times.push((path,t));}continue;}
+        if parts.is_empty(){return Err(invalid("Tệp TAR không có tên"));}sum=sum.checked_add(size).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Vượt giới hạn 60 GiB"))?;
+        let parent=ensure_dir(stage,&parts[..parts.len()-1],&mut out,&mut pins)?;let path=parent.join(parts[parts.len()-1]);let mut opts=OpenOptions::new();opts.create_new(true).read(true).write(true);
+        #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;opts.share_mode(1).custom_flags(0x00200000);}
+        let mut f=opts.open(&path)?;let mut r=HashingReader{r:(&mut *input).take(size),h:Hasher::new(MessageDigest::sha256()).map_err(crypt)?};
+        if io::copy(&mut r,&mut f)?!=size{return Err(invalid("TAR bị cắt ngắn"));}let mut hash=[0;32];hash.copy_from_slice(r.h.finish().map_err(crypt)?.as_ref());drop(r);padding(input,size)?;
+        if let Some(t)=mtime{f.set_modified(t)?;}f.sync_all()?;out.files.insert(parts.join("/"),hash);
+    }
+    // Preserve directory timestamps after their children. The root already has
+    // a DELETE-access handle, so let the caller apply root time through it.
+    directory_times.sort_by_key(|(p,_)|std::cmp::Reverse(p.components().count()));
+    for (path,t) in directory_times{if path==stage{out.root_time=Some(t);}else{win_fs::set_dir_time(&path,t)?;}}
+    Ok(out)
+}
+/// Restore a new sibling directory; retain the original ciphertext permanently.
+pub fn restore_copy(archive:&Path,password:&[u8])->io::Result<PathBuf>{
+    check_absolute(archive)?;if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}let parent=archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?;let _parents=win_fs::pin_parents(parent)?;let mut input=win_fs::pin(archive,false)?;
+    let dest=archive.with_extension("");check_absolute(&dest)?;available(&dest)?;let expected=crypto::authenticate(&mut input,password)?;
+    let stage=random_name(parent,".lock-restore-")?;
+    let result=(||{
+        let held=win_fs::private_dir(&stage)?;
+        let (tx,rx)=mpsc::sync_channel(2);
+        let extracted=std::thread::scope(|scope|->io::Result<Extracted>{
+            let producer=scope.spawn(move ||crypto::decrypt_into(&mut input,password,&mut Sender(tx)));
+            let mut reader=Receiver{rx,b:Zeroizing::new(Vec::new()),pos:0};
+            let parsed=extract(&mut reader,&stage);drop(reader);
+            let decrypted=producer.join().map_err(|_|invalid("Tiến trình giải mã bị gián đoạn"))?;let parsed=parsed?;
+            if decrypted?!=expected{return Err(invalid("Bản mã đã thay đổi"));}Ok(parsed)
+        })?;
+        let actual=scan_root(&stage,Some(&held))?;let files:BTreeMap<_,_>=actual.iter().filter_map(|(n,e)|e.digest.map(|d|(n.clone(),d))).collect();let dirs:std::collections::BTreeSet<_>=actual.iter().filter(|(n,e)|!n.is_empty()&&e.dir).map(|(n,_)|n.clone()).collect();
+        if files!=extracted.files||dirs!=extracted.dirs.into_values().collect::<std::collections::BTreeSet<_>>(){return Err(invalid("Thư mục khôi phục không khớp"));}
+        if let Some(t)=extracted.root_time{held.set_modified(t)?;}win_fs::rename_held(&held,&dest)?;Ok(dest.clone())
+    })();result.map_err(|e:io::Error|io::Error::new(e.kind(),format!("{e}; nếu tồn tại, vùng khôi phục riêng: {}. Giữ nguyên tệp .lock.",stage.display())))
+}

@@ -1,6 +1,7 @@
 //! Wire format exactly as FileLock.py EncryptedWriter/EncryptedReader.
 //! Do not publish decrypted bytes before GCM authentication. The public API
-//! authenticates into a bounded in-memory buffer and never writes plaintext.
+//! authenticate() hashes through bounded buffers; decrypt_into is restricted to
+//! the private restoration pipeline and requires a first authentication pass.
 use openssl::{hash::{Hasher, MessageDigest}, pkcs5::scrypt, rand::rand_bytes, symm::{Cipher, Crypter, Mode}};
 use std::{io::{self, Read, Seek, SeekFrom, Write}, path::Path, fs::OpenOptions};
 use zeroize::{Zeroize, Zeroizing};
@@ -21,6 +22,12 @@ fn derive(password: &[u8], salt: &[u8]) -> io::Result<Zeroizing<[u8;32]>> {
 pub struct Verified { pub plaintext_bytes: u64, pub tar_sha256: [u8;32] }
 
 pub fn authenticate<R: Read + Seek>(input: &mut R, password: &[u8]) -> io::Result<Verified> {
+    decrypt_into(input, password, &mut io::sink())
+}
+
+// Plaintext output is NOT authenticated until this returns Ok. Only call with a
+// private, unpublished destination after a complete first authentication pass.
+pub(crate) fn decrypt_into<R: Read + Seek, W: Write>(input: &mut R, password: &[u8], output: &mut W) -> io::Result<Verified> {
     let total = input.seek(SeekFrom::End(0))?;
     let size = total.checked_sub((HEADER + TAG) as u64).filter(|n| *n <= MAX_STREAM).ok_or_else(|| invalid("Kích thước .lock không hợp lệ"))?;
     input.seek(SeekFrom::Start(0))?;
@@ -41,11 +48,12 @@ pub fn authenticate<R: Read + Seek>(input: &mut R, password: &[u8]) -> io::Resul
         input.read_exact(&mut raw[..n])?;
         let out = c.update(&raw[..n], &mut plain[..]).map_err(crypto)?;
         hash.update(&plain[..out]).map_err(crypto)?;
+        output.write_all(&plain[..out])?;
         plain[..out].zeroize(); count += out as u64; left -= n as u64;
     }
     c.set_tag(&tag).map_err(crypto)?;
     let n = c.finalize(&mut plain[..]).map_err(|_| invalid("Mật khẩu sai hoặc dữ liệu bị thay đổi"))?;
-    hash.update(&plain[..n]).map_err(crypto)?; count += n as u64;
+    hash.update(&plain[..n]).map_err(crypto)?; output.write_all(&plain[..n])?; count += n as u64;
     if count != size { return Err(invalid("Độ dài dữ liệu không khớp")); }
     let digest = hash.finish().map_err(crypto)?;
     let mut result = [0;32]; result.copy_from_slice(digest.as_ref());
@@ -70,10 +78,12 @@ pub fn authenticate_file(path: &Path, password: &[u8]) -> io::Result<Verified> {
     authenticate(&mut f, password)
 }
 
-/// Encodes a caller-supplied TAR stream. For fixture/interop tests only:
-/// does not scan folders, delete source, publish archives or manage ACLs.
-/// Caller must discard partial output on ANY error and authenticate the result.
+/// Stream a caller-supplied TAR into the original wire format.
 pub fn encode_tar<R: Read, W: Write>(input: &mut R, output: &mut W, password: &[u8]) -> io::Result<Verified> {
+    encode_with(output, password, |w| { io::copy(input, w)?; Ok(()) })
+}
+
+pub(crate) fn encode_with<W: Write>(output: &mut W, password: &[u8], produce: impl FnOnce(&mut EncryptSink<'_, W>) -> io::Result<()>) -> io::Result<Verified> {
     if std::str::from_utf8(password).map(|p| p.chars().count()).unwrap_or(0) < 8 { return Err(invalid("Mật khẩu mới tối thiểu 8 ký tự")); }
     let mut header = [0u8; HEADER]; header[..10].copy_from_slice(MAGIC);
     rand_bytes(&mut header[10..]).map_err(crypto)?;
@@ -81,15 +91,27 @@ pub fn encode_tar<R: Read, W: Write>(input: &mut R, output: &mut W, password: &[
     let mut c = Crypter::new(Cipher::aes_256_gcm(), Mode::Encrypt, &key[..], Some(&header[26..])).map_err(crypto)?;
     c.pad(false); c.aad_update(&header).map_err(crypto)?;
     output.write_all(&header)?;
-    let mut plain = Zeroizing::new(vec![0;BLOCK]); let mut encrypted = vec![0;BLOCK+16];
-    let mut hash = Hasher::new(MessageDigest::sha256()).map_err(crypto)?; let mut size = 0u64;
-    loop { let n = input.read(&mut plain[..])?; if n == 0 { break; }
-        size = size.checked_add(n as u64).filter(|n| *n <= MAX_STREAM).ok_or_else(|| invalid("Vượt giới hạn 60 GiB"))?;
-        hash.update(&plain[..n]).map_err(crypto)?;
-        let m = c.update(&plain[..n], &mut encrypted).map_err(crypto)?; plain[..n].zeroize(); output.write_all(&encrypted[..m])?;
+    let mut sink = EncryptSink { output, c, buffer: vec![0;BLOCK+16], hash: Hasher::new(MessageDigest::sha256()).map_err(crypto)?, size:0 };
+    produce(&mut sink)?;
+    sink.finish()
+}
+
+pub(crate) struct EncryptSink<'a,W:Write> { output: &'a mut W, c:Crypter, buffer:Vec<u8>, hash:Hasher, size:u64 }
+impl<W:Write> Write for EncryptSink<'_,W> {
+    fn write(&mut self, data:&[u8]) -> io::Result<usize> {
+        let n=data.len().min(BLOCK); if n==0 { return Ok(0); }
+        self.size=self.size.checked_add(n as u64).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Vượt giới hạn 60 GiB"))?;
+        self.hash.update(&data[..n]).map_err(crypto)?;
+        let m=self.c.update(&data[..n], &mut self.buffer).map_err(crypto)?;
+        self.output.write_all(&self.buffer[..m])?; Ok(n)
     }
-    let n = c.finalize(&mut encrypted).map_err(crypto)?; output.write_all(&encrypted[..n])?;
-    let mut tag = [0u8;TAG]; c.get_tag(&mut tag).map_err(crypto)?; output.write_all(&tag)?; output.flush()?;
-    let digest = hash.finish().map_err(crypto)?; let mut result = [0;32]; result.copy_from_slice(digest.as_ref());
-    Ok(Verified { plaintext_bytes: size, tar_sha256: result })
+    fn flush(&mut self)->io::Result<()> { self.output.flush() }
+}
+impl<W:Write> EncryptSink<'_,W> {
+    fn finish(mut self)->io::Result<Verified> {
+        let n=self.c.finalize(&mut self.buffer).map_err(crypto)?; self.output.write_all(&self.buffer[..n])?;
+        let mut tag=[0;TAG]; self.c.get_tag(&mut tag).map_err(crypto)?; self.output.write_all(&tag)?; self.output.flush()?;
+        let digest=self.hash.finish().map_err(crypto)?; let mut result=[0;32]; result.copy_from_slice(digest.as_ref());
+        Ok(Verified{plaintext_bytes:self.size,tar_sha256:result})
+    }
 }

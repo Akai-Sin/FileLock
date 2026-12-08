@@ -55,7 +55,7 @@ try {
     }
     if ($payload.Length -lt 2 -or $payload[0] -ne 77 -or $payload[1] -ne 90) { throw 'Invalid embedded executable.' }
     if (Test-Path -LiteralPath $key) { throw 'A Rust preview is already registered. Uninstall it first in Windows Settings.' }
-    if ([System.Windows.Forms.MessageBox]::Show('Experimental Rust preview: folder locking and recovery are not implemented. Do not use for important data. Install in a separate folder?', $caption,'YesNo','Warning') -ne 'Yes') { exit 0 }
+    if ([System.Windows.Forms.MessageBox]::Show('Experimental Rust preview: only non-destructive backup and restore-copy are implemented; full folder locking and protection are not implemented. Use only test data. Install in a separate folder?', $caption,'YesNo','Warning') -ne 'Yes') { exit 0 }
     $dialog=New-Object System.Windows.Forms.FolderBrowserDialog
     $dialog.Description='Choose parent folder. Setup creates FileLock-Preview inside it.'
     $dialog.ShowNewFolderButton=$true

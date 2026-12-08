@@ -7,11 +7,11 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 | App.build / App.layout / COL | Win32 native controls + 5 panels + layout.rs | So sánh ảnh từng DPI, tab focus, dialog, hover, typography, chuyển động; không giật, không lóe khung |
 | apply_native_window_theme | DWM caption tối theo hỗ trợ; native mặc định; extended frame tùy chọn | Windows 10/11, DWM, RDP, Snap, caption hit-test, DPI, max work area |
 | EncryptedWriter, EncryptedReader, key_for | crypto.rs `encode_tar`, `authenticate`, streaming OpenSSL | CI đã thêm hai test dùng EncryptedReader/Writer Python gốc, phải chạy thành công cả hai chiều; thử >4 MiB, file lớn, Unicode, scrypt, tamper và lỗi I/O |
-| snapshot, validate_stat, reject_streams, safe_member | Đã port riêng kiểm tra tên `archive_path::safe_member`, chưa gắn vào bộ giải nén; các guard hệ thống tệp chưa port | Kiểm tra danh tính NTFS file, hardlink, ADS, reparse/junction, tên reserved, case collisions, hash mọi tệp |
-| lock_folder, remove_verified_source, move_new | Chưa port; không cho thao tác khóa | Giữ nguồn cho đến khi archive cuối cùng đã xác thực bằng handle, journal và kiểm tra danh tính trước khi xóa; không overwrite |
-| unlock_folder, private_stage, verify_published_directory | Chưa port; không giải nén | Stage ACL chỉ user + SYSTEM, xác thực GCM trước publish, chống traversal, rename giữ đúng Unicode, journal, đối chiếu SHA-256, giữ archive đến khi xác thực hoàn tất |
+| snapshot, validate_stat, reject_streams, safe_member | `archive_path::safe_member`, parser TAR/PAX và `win_fs` guard handle/ADS/hardlink/reparse, chưa nghiệm thu NTFS | Kiểm tra danh tính NTFS file, hardlink, ADS, reparse/junction, tên reserved, case collisions, hash mọi tệp |
+| lock_folder, remove_verified_source, move_new | `folder::backup` tạo archive có xác thực, giữ nguồn; chưa khóa thực sự | Giữ nguồn cho đến khi archive cuối cùng đã xác thực bằng handle, journal và kiểm tra danh tính trước khi xóa; không overwrite |
+| unlock_folder, private_stage, verify_published_directory | `folder::restore_copy` xác thực hai lượt, giải nén giới hạn TAR/PAX vào vùng DACL riêng, đối chiếu SHA-256; giữ archive | Stage ACL chỉ user + SYSTEM, xác thực GCM trước publish, chống traversal, rename giữ đúng Unicode, journal, đối chiếu SHA-256, giữ archive đến khi xác thực hoàn tất |
 | WinArchiveProtection, acl_with_protection, source_acl_warning | Chưa port | Windows API RAII handles, quyền deny và gỡ chính xác ACE do app thêm, không ghi đè ACL tùy chỉnh; kiểm thử NTFS tài khoản khác; không tuyên bố chống admin tuyệt đối |
-| dpapi, settings, OperationKeys | Chưa port | Đọc cấu hình cũ an toàn, DPAPI, save atomic, không log password, giới hạn lifetime của key, instance lock tương thích |
+| dpapi, settings, OperationKeys | `dpapi.rs` primitive native, chưa tích hợp settings/đổi mật khẩu | Đọc cấu hình cũ an toàn, DPAPI, save atomic, không log password, giới hạn lifetime của key, instance lock tương thích |
 | RestartSession, resolve_conflict, verified_chrome | Chưa port | Restart Manager, PID + creation time + signer identity, consent đóng Chrome, không force kill, kiểm thử xung đột |
 | trusted_chrome, chrome_args | Chưa port | WinVerifyTrust, Google LLC, giữ handle chống thay executable, argv Unicode, đúng profile scope |
 | cache_scope, cache_targets, prepare_cache_processes, clean_chrome_cache | Chưa port | Allowlist cache gốc, không xóa cookies/sessions, xác minh Chrome đã đóng đúng profile, reject junction/ADS/hardlink, không mở rộng phạm vi |
@@ -34,3 +34,13 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 - Kiểm thử bridge Python tại môi trường Linux: TAR từ fixture cũ và TAR từ writer gốc khớp byte; tag bị sửa bị từ chối. Rust chưa biên dịch ở đây.
 - Không bỏ gate prerelease/lockfile; chưa đủ điều kiện phát hành chính thức.
 - GitHub Actions run 48186335122 báo lỗi E0425 ở BROWSEINFOW/SHBrowseForFolderW/SHGetPathFromIDListW và E0308 ở các hằng SB_*. Đã thêm Win32_UI_Shell_Common và chuyển mã cuộn về i32; cần build lại để xác minh.
+
+## Bước chuyển đổi mới (chưa nghiệm thu)
+
+- `folder.rs`: tạo bản sao mã hóa và khôi phục không xóa nguồn, TAR/PAX với metadata giới hạn 128 KiB, không tạo TAR plaintext trên đĩa, đối chiếu nội dung SHA-256; giữ bản tạm nếu lỗi.
+- `win_fs.rs`: guard handle, ACL riêng (current user + SYSTEM), kiểm tra ADS/hardlink/reparse và publish không thay thế bằng FILE_RENAME_INFO. Chưa có kiểm thử tài khoản khác, crash/power loss hoặc stress cạnh tranh.
+- `dpapi.rs`: port nguyên primitive CryptProtectData/CryptUnprotectData, không tích hợp file settings.
+- UI: tạo bản mã hóa, xác nhận mật khẩu hai lần, kiểm tra `.lock`, khôi phục bản sao trên worker. Chưa bật đổi mật khẩu, cache, launch, auto-open.
+- `tests/folder_copy.rs` và DPAPI unit tests: Windows CI phải chạy. Không có Rust compiler/Windows SDK tại môi trường sửa mã.
+- Bộ kiểm thử legacy trên Linux chạy 66 test, 65 đạt và 1 NTFS bỏ qua. Đây không phải kết quả kiểm thử Rust.
+- Các gate chính thức giữ nguyên: chưa xóa dữ liệu nguồn, chưa có journal/Anti-Delete, chưa có quản lý Chrome và settings đầy đủ; chưa có bản chính thức.

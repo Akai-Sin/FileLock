@@ -2,7 +2,8 @@ FILELOCK — BẢN THỬ NGHIỆM NATIVE RUST
 ====================================
 
 ĐÂY LÀ BẢN CHUYỂN ĐỔI MỘT PHẦN, CHƯA PHẢI FILELOCK HOÀN CHỈNH.
-Không sử dụng bản thử nghiệm để khóa, mở khóa hoặc thay thế dữ liệu quan trọng.
+Chỉ thử bằng dữ liệu mẫu. Tạo bản mã hóa và khôi phục bản sao KHÔNG xóa nguồn.
+Chưa thay thế được quy trình khóa/mở khóa đầy đủ của bản Python.
 Chưa biên dịch Rust hoặc kiểm thử Windows. Không có EXE dựng sẵn.
 Bản gốc được giữ nguyên trong legacy\FileLock-legacy.zip, bao gồm Tkinter và
 WinUI thử nghiệm. Giải nén bản cũ vào thư mục riêng nếu cần tiếp tục sử dụng.
@@ -22,10 +23,15 @@ WinUI thử nghiệm. Giải nén bản cũ vào thư mục riêng nếu cần t
   scrypt N=131072 r=8 p=1, key 32 byte, salt 16 byte, nonce 12 byte, tag 16
   byte, AAD=header đầy đủ, giới hạn 60 GiB. RAM đệm theo khối 4 MiB; không
   ghi plaintext trong chức năng xác thực. Chưa xác nhận bằng Rust compiler.
-  Chỉ mã hóa luồng TAR do caller cung cấp trong test; không có khóa folder.
-- Không ghi settings cũ, không đọc DPAPI, không mở hoặc đóng Chrome, không
-  chỉnh ACL, không xóa/đổi tên tệp nguồn, không dọn cache. Các nút liên quan
-  bị vô hiệu hóa cố ý. Bản Rust không gọi Python hoặc C# lúc chạy.
+  src/folder.rs tạo TAR streaming từ thư mục, xác thực archive trước khi
+  publish; khôi phục bản sao hai lượt GCM vào thư mục DACL riêng. Không xóa
+  nguồn hoặc archive; giữ bản tạm nếu có lỗi. Chưa có journal/anti-delete.
+  src/win_fs.rs kiểm tra reparse/EFS/offline, hardlink, ADS, giữ handle cha,
+  tạo vùng khôi phục với DACL user+SYSTEM và rename theo handle.
+  src/dpapi.rs gọi DPAPI gốc Windows, chưa nối cơ sở lưu mật khẩu.
+- Không ghi settings cũ, chưa lưu/đổi mật khẩu, chưa mở hoặc đóng Chrome,
+  không chỉnh ACL nguồn, không xóa/đổi tên tệp nguồn, không dọn cache. Nút
+  chưa hoàn thiện bị vô hiệu hóa. Bản Rust không gọi Python/C# lúc chạy.
 
 2. BUILD TRÊN WINDOWS 10/11 x64
 Cài Rust stable x64 MSVC: https://rustup.rs/
@@ -58,22 +64,34 @@ Kiểm tra mở app, minimize/restore, maximize/restore, DPI 100/125/150%,
 scroll, kéo resize, đa màn hình và Chrome Remote Desktop. Không giả định
 chuyển sang Rust sẽ tự động hết lỗi nhấp nháy/giật ngang.
 
-4. KIỂM TRA TỆP .lock MẪU (CHỈ ĐỌC)
+4. KIỂM TRA VÀ KHÔI PHỤC TỆP .lock MẪU
 Chọn DUYỆT -> Không (chọn tệp .lock) -> tests\fixtures\python-v1.lock.
 Mật khẩu mẫu công khai: Fixture-mật-khẩu-2026
 Nhấn KIỂM TRA TỆP .lock, không ghi plaintext, không sửa archive. Kết quả
 mong đợi: xác thực 10240 byte TAR, SHA-256 ghi trong fixtures\fixture.json.
-Thử mật khẩu sai. Không coi thành công xác thực GCM là thành công giải nén,
-khôi phục ACL hay kiểm thử giao dịch. Các tệp mẫu không chứa dữ liệu riêng.
+Thử mật khẩu sai. Các tệp mẫu không chứa dữ liệu riêng.
+
+- TẠO BẢN MÃ HÓA: chọn thư mục mẫu, nhập mật khẩu >=8 ký tự hai lần,
+  mỗi lần nhấn nút. Kết quả dự kiến là thư mục gốc vẫn tồn tại và xuất hiện
+  tệp .lock ở cùng thư mục cha. Không ghi đè tệp đã tồn tại.
+- KHÔI PHỤC BẢN SAO: chọn tệp .lock, nhập mật khẩu. Chỉ khi thư mục đích
+  chưa tồn tại; giữ nguyên archive. Không tạo TAR plaintext trên đĩa.
+  Vùng khôi phục DACL riêng; nếu lỗi giữa chừng có thể còn .lock-restore-*
+  chứa plaintext, cần kiểm tra thủ công. Không tự xóa thư mục tạm.
+- Không dùng hai nút mới cho dữ liệu quan trọng khi chưa nghiệm thu Windows.
+- Các nút đổi/xóa mật khẩu lưu và Chrome vẫn chưa hoạt động.
 
 5. TÌNH TRẠNG KIỂM THỬ
 - Đã tạo fixture bằng EncryptedWriter của bản FileLock.py không sửa và đọc
   lại đúng TAR bằng EncryptedReader gốc; SHA-256 khớp.
 - Đã kiểm tra định dạng ZIP, SHA-256 bản fallback, cấu hình TOML và fixture.
-- Đã viết 9 test Rust crypto + 2 test layout. Chưa chạy các test Rust.
+- Đã bổ sung 6 test Windows sao lưu/khôi phục (Unicode, dữ liệu >4 MiB,
+  đích trùng, mật khẩu sai, fixture Python, hardlink, ADS, traversal, PAX
+  quá lớn) và 3 test DPAPI. Chưa chạy các test Rust mới.
+- Bộ test Python legacy chạy trên Linux: 65 đạt, 1 NTFS bỏ qua.
 - Không có kiểm thử compile/link Win32, giao diện thực tế, NTFS, animation,
   hiệu năng hoặc tương thích writer Rust -> reader Python.
-- Xem MIGRATION.md để biết phần cần triển khai tiếp. Không thay đổi GitHub,
+- Xem MIGRATION.md để biết phần cần triển khai tiếp. Xem GitHub Actions để xác nhận kết quả build mới nhất. Không thay đổi
   Google Drive hay settings hệ thống.
 
 Tài liệu tham chiếu:

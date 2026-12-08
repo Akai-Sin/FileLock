@@ -84,5 +84,5 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = "preview-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          gh release create $tag --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --prerelease --latest=false --title 'FileLock Rust Preview' --notes 'Experimental build. Folder locking and recovery are not implemented. Do not use for important data.' dist/FileLock.exe dist/FileLock-Setup.exe dist/FileLock-Offline-Setup.exe dist/SHA256SUMS.txt dist/Cargo.lock
+          gh release create $tag --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --prerelease --latest=false --title 'FileLock Rust Preview' --notes 'Experimental build. Non-destructive backup and restore-copy only. Full locking, transaction recovery and protection are not implemented. Use only test data.' dist/FileLock.exe dist/FileLock-Setup.exe dist/FileLock-Offline-Setup.exe dist/SHA256SUMS.txt dist/Cargo.lock
           if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }

@@ -1,0 +1,19 @@
+#![cfg(windows)]
+use filelock::{folder::{backup,restore_copy},crypto::{authenticate_file,encode_tar}};
+use std::{fs,io::Cursor,path::{Path,PathBuf}};
+const PW:&[u8]="Mật-khẩu-kiểm-thử-2026".as_bytes();
+struct Fixture(PathBuf);
+impl Fixture{fn new()->Self{let mut r=[0u8;16];openssl::rand::rand_bytes(&mut r).unwrap();let p=std::env::temp_dir().join(format!("filelock-test-{}",r.iter().map(|x|format!("{x:02x}")).collect::<String>()));fs::create_dir(&p).unwrap();Self(p)}fn path(&self)->&Path{&self.0}}
+impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+#[test]fn backup_and_restore_unicode(){
+    let t=Fixture::new();let src=t.path().join("Thư mục 日本語");fs::create_dir(&src).unwrap();fs::create_dir(src.join("rỗng")).unwrap();fs::create_dir(src.join("nhánh")).unwrap();fs::write(src.join("nhánh").join("dữ liệu.txt"),b"sample").unwrap();fs::write(src.join("large.bin"),vec![0xa5;4*1024*1024+27]).unwrap();
+    let archive=backup(&src,PW).unwrap();assert!(src.is_dir());assert!(archive.is_file());authenticate_file(&archive,PW).unwrap();assert!(backup(&src,PW).is_err());assert!(restore_copy(&archive,PW).is_err());
+    fs::rename(&src,t.path().join("original")).unwrap();assert!(restore_copy(&archive,b"wrong password").is_err());assert!(!src.exists());
+    assert_eq!(restore_copy(&archive,PW).unwrap(),src);assert!(archive.exists());assert_eq!(fs::read(src.join("nhánh").join("dữ liệu.txt")).unwrap(),b"sample");assert_eq!(fs::read(src.join("large.bin")).unwrap(),vec![0xa5;4*1024*1024+27]);assert!(src.join("rỗng").is_dir());
+}
+#[test]fn restore_original_python_fixture(){let t=Fixture::new();let p=t.path().join("fixture.lock");fs::write(&p,include_bytes!("fixtures/python-v1.lock")).unwrap();let dest=restore_copy(&p,"Fixture-mật-khẩu-2026".as_bytes()).unwrap();assert!(dest.is_dir());assert!(p.is_file());assert_eq!(fs::read(dest.join("Tiếng Việt.txt")).unwrap().len(),19);assert_eq!(fs::read(dest.join("hello.txt")).unwrap().len(),46);}
+#[test]fn refuses_hardlinks(){let t=Fixture::new();let src=t.path().join("folder");fs::create_dir(&src).unwrap();fs::write(src.join("a"),b"sample").unwrap();fs::hard_link(src.join("a"),src.join("b")).unwrap();assert!(backup(&src,PW).is_err());assert!(src.join("a").exists());assert!(!t.path().join("folder.lock").exists());}
+#[test]fn refuses_ads(){let t=Fixture::new();let src=t.path().join("folder");fs::create_dir(&src).unwrap();fs::write(src.join("a"),b"sample").unwrap();fs::write(src.join("a:extra"),b"ads").unwrap();assert!(backup(&src,PW).is_err());assert_eq!(fs::read(src.join("a:extra")).unwrap(),b"ads");}
+#[test]fn rejects_authenticated_traversal(){let t=Fixture::new();let archive=t.path().join("bad.lock");let mut bytes=Vec::new();{let mut builder=tar::Builder::new(&mut bytes);let mut h=tar::Header::new_gnu();h.set_size(3);h.set_mode(0o600);h.set_entry_type(tar::EntryType::Regular);builder.append_pax_extensions([("path",b"../escape.txt".as_slice())]).unwrap();builder.append_data(&mut h,"entry",&b"bad"[..]).unwrap();builder.finish().unwrap();}let mut out=fs::File::create(&archive).unwrap();encode_tar(&mut Cursor::new(bytes),&mut out,PW).unwrap();drop(out);assert!(restore_copy(&archive,PW).is_err());assert!(archive.is_file());assert!(!t.path().join("escape.txt").exists());assert!(!t.path().join("bad").exists());}
+
+#[test]fn rejects_oversize_pax_metadata(){let t=Fixture::new();let archive=t.path().join("oversize.lock");let mut h=tar::Header::new_ustar();h.set_path("pax").unwrap();h.set_mode(0o600);h.set_size(1024*1024*1024);h.set_entry_type(tar::EntryType::XHeader);h.set_cksum();let mut out=fs::File::create(&archive).unwrap();encode_tar(&mut Cursor::new(h.as_bytes()),&mut out,PW).unwrap();drop(out);assert!(restore_copy(&archive,PW).is_err());assert!(archive.exists());assert!(!t.path().join("oversize").exists());}
