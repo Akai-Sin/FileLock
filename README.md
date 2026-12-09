@@ -13,3 +13,5 @@ Development binaries are uploaded before acceptance tests run, so a failed test 
 ACL consent is automatic for all data selected for FileLock lock/unlock, including Chrome profiles. Operation confirmation and access checks remain. Restored folders use private ACLs; custom original NTFS ACLs are not preserved. No elevation or unrelated ACL changes are attempted.
 
 Full lock/unlock transactions are bounded to 65,536 filesystem entries (including the root), and final verification uses up to 16 workers. Actual capacity depends on available Windows kernel handles and memory. Backup-only mode retains its separate archive limits.
+
+The Windows CI artifact includes `FileLock.zip`, containing the executable, both installers, checksums and instructions. Use the offline setup before a matching GitHub release exists.

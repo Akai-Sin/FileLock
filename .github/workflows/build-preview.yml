@@ -53,11 +53,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Online installer build failed' }
           Copy-Item Cargo.lock dist/Cargo.lock
           Get-ChildItem dist/*.exe | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash,$_.Name } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+      - name: Package standalone FileLock.zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Offline setup is self-contained; the online installer needs a matching release.
+          Compress-Archive -LiteralPath @('dist/FileLock.exe','dist/FileLock-Offline-Setup.exe','dist/FileLock-Setup.exe','dist/SHA256SUMS.txt','README.txt') -DestinationPath dist/FileLock.zip
+          Get-FileHash dist/FileLock.zip -Algorithm SHA256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: FileLock-Windows-preview
           path: |
             dist/*.exe
+            dist/FileLock.zip
             dist/Cargo.lock
             dist/SHA256SUMS.txt
           if-no-files-found: error
@@ -92,5 +100,5 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = "preview-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          gh release create $tag --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --prerelease --latest=false --title 'FileLock Rust Preview' --notes 'Development build with full lock/unlock enabled. Keep independent backups; Windows acceptance and persistent ACL protection may be incomplete. Not a production endorsement.' dist/FileLock.exe dist/FileLock-Setup.exe dist/FileLock-Offline-Setup.exe dist/SHA256SUMS.txt dist/Cargo.lock
+          gh release create $tag --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --prerelease --latest=false --title 'FileLock Rust Preview' --notes 'Development build with full lock/unlock enabled. Keep independent backups; Windows acceptance and persistent ACL protection may be incomplete. Not a production endorsement.' dist/FileLock.exe dist/FileLock-Setup.exe dist/FileLock-Offline-Setup.exe dist/FileLock.zip dist/SHA256SUMS.txt dist/Cargo.lock
           if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
