@@ -61,3 +61,5 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 - Chặn khi còn chrome.exe trong snapshot hệ thống, không kill tiến trình; xác minh lại phạm vi giữa các target. Mỗi target được kiểm tra trước bằng handle độc quyền, từ chối ADS/hardlink/reparse, giới hạn số handle, xóa từng tệp qua handle. Snapshot không đảm bảo Chrome không khởi động lại; cần đóng Chrome hoàn toàn và không mở lại trong lúc dọn.
 - Thêm nút DỌN CACHE có xác nhận và worker, báo kết quả từng phần. Thêm test phạm vi, bảo toàn dữ liệu ngoài allowlist, handle độc quyền và hardlink. Chưa chạy trên Windows tại môi trường sửa mã.
 - Chưa bật xóa nguồn hoặc archive, ACL bền vững, tự khôi phục journal, tự mở Chrome sau unlock. Không phải bản chính thức.
+
+- Sắp xếp phạm vi cache cố định trước khi đối chiếu lại. Nút kiểm tra .lock dùng cùng một handle để xác thực toàn bộ AES-GCM và giữ bảo vệ sau xác thực, tránh khoảng trống giữa đóng tệp đã kiểm tra và mở lại tệp khác. Thêm test mật khẩu sai, tag sai và bảo vệ handle; chưa xác minh CI.

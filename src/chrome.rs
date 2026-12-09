@@ -101,6 +101,7 @@ fn cache_scope(profile:&Path)->io::Result<(Vec<PathBuf>,Vec<File>)>{
         if profiles==0{return Err(invalid("Không tìm thấy hồ sơ Chrome hợp lệ"));}
         for n in ROOT_CACHES{targets.push(profile.join(n));}
     }
+    targets.sort();
     Ok((targets,pins))
 }
 #[derive(Default,Debug)]

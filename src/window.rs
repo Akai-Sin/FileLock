@@ -1,6 +1,6 @@
 //! Win32 window + real native edit fields and owner-drawn buttons.
 //! Native frame by default; opt-in extended frame uses documented DWM messages.
-use filelock::{archive_guard::ArchiveGuard,chrome,crypto,folder,password_store,layout::*};
+use filelock::{archive_guard::ArchiveGuard,chrome,folder,password_store,layout::*};
 use crate::renderer::{Renderer,fill,rgb,blend};
 use std::{cell::RefCell, collections::BTreeMap, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, ptr::{null,null_mut}, sync::mpsc, time::Instant};
 use windows_sys::Win32::{Foundation::*,Graphics::{Gdi::*,Dwm::*},System::{LibraryLoader::*,Com::*},UI::{WindowsAndMessaging::*,Controls::*,Controls::Dialogs::*,Shell::*,HiDpi::*,Input::KeyboardAndMouse::*}};
@@ -103,10 +103,15 @@ impl App{
         self.log(match id{LOCK=>"Đang tạo bản mã hóa; giữ nguyên thư mục nguồn…",UNLOCK=>"Đang xác thực và khôi phục bản sao; giữ nguyên tệp .lock…",_=>"Đang xác thực AES-256-GCM; không ghi dữ liệu đã giải mã…"});
         let(tx,rx)=mpsc::channel();self.rx=Some(rx);std::thread::spawn(move||{
             let result=(||->std::io::Result<WorkerResult>{
+                if id==VERIFY{
+                    let (guard,v)=ArchiveGuard::hold_verified(&p,&pwd)?;
+                    let message=format!("Xác thực thành công: {} byte TAR; SHA-256 {}. Đang giữ handle chống ghi/xóa tới khi thoát FileLock.",v.plaintext_bytes,v.tar_sha256.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""));
+                    return Ok(WorkerResult{message,guard:Some((p.clone(),guard))});
+                }
                 let (archive,mut message)=match id{
                     LOCK=>{let v=folder::backup(&p,&pwd)?;let saved=match password_store::remember(&p,&pwd){Ok(())=>"Đã lưu mật khẩu DPAPI.".into(),Err(e)=>format!("Không lưu được mật khẩu: {e}")};let msg=format!("Đã tạo bản mã hóa: {}. Thư mục nguồn vẫn còn. {saved}",v.display());(v,msg)},
                     UNLOCK=>{let v=folder::restore_copy(&p,&pwd)?;let saved=match password_store::remember(&p,&pwd){Ok(())=>"Đã lưu mật khẩu DPAPI.".into(),Err(e)=>format!("Không lưu được mật khẩu: {e}")};(p.clone(),format!("Đã khôi phục bản sao: {}. Tệp .lock vẫn còn. {saved}",v.display()))},
-                    _=>{let v=crypto::authenticate_file(&p,&pwd)?;(p.clone(),format!("Xác thực thành công: {} byte TAR; SHA-256 {}",v.plaintext_bytes,v.tar_sha256.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("")))}
+                    _=>return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Thao tác không hợp lệ"))
                 };
                 let guard=match ArchiveGuard::hold(&archive){Ok(g)=>{message.push_str(" Đang giữ handle chống ghi/xóa tới khi thoát FileLock.");Some((archive,g))},Err(e)=>{message.push_str(&format!(" Không giữ được handle bảo vệ: {e}"));None}};
                 Ok(WorkerResult{message,guard})
