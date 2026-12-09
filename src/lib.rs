@@ -15,3 +15,5 @@ pub mod archive_path;
 #[cfg(windows)] pub mod archive_guard;
 
 #[cfg(windows)] mod journal;
+
+#[cfg(windows)] mod archive_acl;

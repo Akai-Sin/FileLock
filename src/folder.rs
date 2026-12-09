@@ -241,6 +241,7 @@ pub fn finalize_lock_verified(archive:&Path,password:&[u8])->io::Result<()>{
     // marker before the first irreversible removal. No path-based recursive
     // deletion: delete only previously authenticated entries by exact handles.
     let marker=Journal::begin(&source,archive,archive,"finalize-lock")?;
+    crate::archive_acl::protect(archive,&input)?;
     held.sort_by(|a,b| b.0.split('/').count().cmp(&a.0.split('/').count()).then_with(||a.1.cmp(&b.1)).then_with(||b.0.len().cmp(&a.0.len())));
     for (name,dir,f) in held{
         win_fs::remove_verified_entry(&f,dir).map_err(|e|io::Error::new(e.kind(),format!("Khóa chưa hoàn tất tại {name:?}: {e}; giữ nguyên archive và journal")))?;
@@ -302,7 +303,7 @@ pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{
     let source=archive.with_extension("");check_absolute(&source)?;
     let _parents=win_fs::pin_parents(archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?)?;
     journal::check(&source)?;
-    let mut input=win_fs::pin_for_verified_removal(archive,false)?;
+    let mut input=win_fs::pin(archive,false)?;
     let expected=crypto::authenticate(&mut input,password)?;
     let (tx,rx)=mpsc::sync_channel(2);
     let manifest=std::thread::scope(|scope|->io::Result<Extracted>{
@@ -316,6 +317,15 @@ pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{
     win_fs::guard_user_data(&source)?;win_fs::guard_user_data(archive)?;
     let _held=verified_tree(&source,&manifest,false)?;
     let marker=Journal::begin(&source,archive,archive,"finalize-unlock")?;
+    let id=crate::archive_acl::identity(&input)?;
+    crate::archive_acl::unprotect(archive,&input)?;
+    drop(input);
+    // Reopen for exact-handle deletion and verify identity AND authenticated
+    // content again. Never delete a replacement encountered in the gap.
+    let mut input=win_fs::pin_for_verified_removal(archive,false)?;
+    if crate::archive_acl::identity(&input)?!=id||crypto::authenticate(&mut input,password)?!=expected{
+        return Err(invalid("Archive đã thay đổi sau khi bỏ bảo vệ; giữ journal"));
+    }
     win_fs::remove_verified_entry(&input,false)?;
     drop(input);
     match fs::symlink_metadata(archive){

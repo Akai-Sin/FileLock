@@ -109,3 +109,7 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 ## Thay đổi hướng triển khai theo yêu cầu người dùng
 
 - Bật luồng khóa/mở khóa mặc định, không chờ nghiệm thu từng tính năng. Copy-only vẫn build được với --no-default-features. Giữ toàn bộ kiểm tra xác thực và đối chiếu dữ liệu, xác nhận trước thao tác xóa; không coi CI chưa chạy là đã đạt. Tiếp tục hoàn thiện ACL và các chức năng khác.
+
+## Anti-Delete bền vững NTFS
+
+- Port cơ chế file-level: nhận dạng volume/file index/creation time, lưu hồ sơ DACL gốc và trạng thái readonly bằng DPAPI trước thay đổi; ACE deny Everyone DELETE/WRITE_DATA/APPEND_DATA, readonly, DACL protected, giữ các ACE cũ. Không thay đổi owner, thư mục cha hay quyền hệ thống. Xác nhận ACL đã áp dụng, rollback nếu lỗi. Áp dụng trước xóa nguồn; gỡ đúng ACL theo hồ sơ chỉ sau khi đối chiếu bản restore, xác thực lại identity và archive khi mở handle xóa. Non-NTFS chỉ bảo vệ phiên. Owner/admin và quyền DELETE_CHILD có thể vượt qua; không chống xóa tuyệt đối. Hồ sơ giữ lại khi gián đoạn, chưa có GC. Chưa nghiệm thu Windows và có thể từ chối ACL Windows tự chuẩn hóa hoặc ACL cũ từ Python. Nếu bỏ bảo vệ thành công nhưng mở handle xóa thất bại, archive còn nguyên nhưng có thể không còn ACL bảo vệ; journal giữ lại. Cần kiểm tra dữ liệu và ACL thủ công. 
