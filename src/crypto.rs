@@ -34,7 +34,7 @@ fn aad(header:&[u8;HEADER],index:u32,len:u32)->[u8;HEADER+8]{
     b[HEADER..HEADER+4].copy_from_slice(&index.to_be_bytes());
     b[HEADER+4..].copy_from_slice(&len.to_le_bytes());b
 }
-fn digest(hash:Hasher,size:u64)->io::Result<Verified>{
+fn digest(mut hash:Hasher,size:u64)->io::Result<Verified>{
     let hash=hash.finish().map_err(crypto)?;let mut result=[0;32];result.copy_from_slice(hash.as_ref());
     Ok(Verified{plaintext_bytes:size,tar_sha256:result})
 }
@@ -150,7 +150,7 @@ impl<W:Write> EncryptSink<'_,W>{
 mod batch_tests{
     use super::*;
     #[test]fn mixed_write_sizes_and_flush_roundtrip(){
-        let data=vec![0x5au8;BLOCK+BATCH+12345];
+        let data=vec![0x5au8;2*BLOCK+12345];
         let mut encrypted=Vec::new();
         let pw=b"FileLock-test-password";
         let a=encode_with(&mut encrypted,pw,|w|{
@@ -165,6 +165,13 @@ mod batch_tests{
         let mut out=Vec::new();
         let b=decrypt_into(&mut std::io::Cursor::new(encrypted),pw,&mut out).unwrap();
         assert_eq!(a,b);assert_eq!(out,data);
+    }
+    #[test]fn bad_first_frame_never_outputs_plaintext(){
+        let pw=b"FileLock-test-password";let mut b=Vec::new();
+        encode_tar(&mut std::io::Cursor::new(b"secret payload"),&mut b,pw).unwrap();
+        b[HEADER+4]^=1;let mut out=Vec::new();
+        assert!(decrypt_into(&mut std::io::Cursor::new(b),pw,&mut out).is_err());
+        assert!(out.is_empty());
     }
     #[test]fn failed_output_cannot_finalize(){
         struct Fail{written:usize}

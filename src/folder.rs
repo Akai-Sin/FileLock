@@ -136,7 +136,7 @@ fn extract<R:Read>(input:&mut R,stage:&Path,write_disk:bool)->io::Result<Extract
         let parts=safe_member(name)?;if parts.len()>128{return Err(invalid("Cấu trúc thư mục quá sâu"));}let key=parts.join("/").to_lowercase();if seen.len()>=MAX_ENTRIES||!seen.insert(key){return Err(invalid("Trùng mục TAR hoặc quá nhiều mục"));}
         if meta.size.is_some_and(|n|raw_size!=0&&raw_size!=n){return Err(invalid("TAR/PAX size không khớp"));}let size=meta.size.unwrap_or(raw_size);let mtime=meta.mtime.or_else(||header.mtime().ok().and_then(|t|UNIX_EPOCH.checked_add(std::time::Duration::from_secs(t))));
         if kind.is_dir(){if size!=0{return Err(invalid("Kích thước thư mục TAR không hợp lệ"));}let path=ensure_dir(stage,&parts,&mut out,&mut pins,write_disk)?;if write_disk{if let Some(t)=mtime{directory_times.push((path,t));}}continue;}
-        if parts.is_empty(){return Err(invalid("Tệp TAR không có tên"));}sum=sum.checked_add(size).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Vượt giới hạn 60 GiB"))?;
+        if parts.is_empty(){return Err(invalid("Tệp TAR không có tên"));}sum=sum.checked_add(size).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Vượt giới hạn 1 TiB"))?;
         let parent=ensure_dir(stage,&parts[..parts.len()-1],&mut out,&mut pins,write_disk)?;
         let name=parts.join("/");let file_key=name.to_lowercase();
         if out.dirs.contains_key(&file_key)||out.dirs.len()+out.files.len()>=MAX_ENTRIES||!out.file_keys.insert(file_key){return Err(invalid("Xung đột tên hoặc quá nhiều mục TAR"));}

@@ -143,3 +143,5 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 ## Independent Rust .lock wire format
 
 - Replace monolithic Python-compatible AES-GCM stream with RustCrypto Argon2id and per-frame AES-256-GCM. New magic byte 02, fixed header, AAD with full header and index/length, mandatory authenticated EOF marker; reject v1 explicitly without mutation. Keep standard TAR/PAX inside rather than inventing another filesystem serialization. Increase payload cap to 1 TiB (filesystem limits still apply), 4 MiB bounded frame buffers, zeroize plaintext and key buffer. OpenSSL remains for RNG/SHA-256 and other code. Fixed Argon2id 64 MiB/3/4; no attacker-controlled cost. Remove Python interop CI and tests; keep legacy source and public fixture for old format rejection, reuse only TAR data for native tests. See FORMAT.md. New format not audited/benchmarked or Windows-tested yet.
+
+- Rà soát định dạng native: sửa binding Hasher mutable, test bỏ hằng BATCH cũ, cập nhật thông báo giới hạn TAR; thêm test không xuất plaintext khi frame đầu bị sửa và không tạo journal/destination nếu gặp archive v1. Chưa xác nhận build/test thành công.

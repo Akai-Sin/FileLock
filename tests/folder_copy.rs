@@ -160,3 +160,12 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     assert!(!t.path().join("reserved.LOCK.lock").exists());
     assert!(!t.path().join("reserved.LOCK.lock-journal").exists());
 }
+
+
+#[test]fn old_format_rejected_without_creating_restore_data(){
+    let t=Fixture::new();let p=t.path().join("old.lock");let bytes=include_bytes!("fixtures/python-v1.lock");
+    fs::write(&p,bytes).unwrap();
+    assert!(restore_copy(&p,"Fixture-mật-khẩu-2026".as_bytes()).is_err());
+    assert_eq!(fs::read(&p).unwrap(),bytes.as_slice());
+    assert!(!p.with_extension("").exists());assert!(!t.path().join("old.lock-journal").exists());
+}
