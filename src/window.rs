@@ -105,7 +105,12 @@ impl App{
             let result=(||->std::io::Result<WorkerResult>{
                 if id==VERIFY{
                     let (guard,v)=ArchiveGuard::hold_verified(&p,&pwd)?;
-                    let message=format!("Xác thực thành công: {} byte TAR; SHA-256 {}. Đang giữ handle chống ghi/xóa tới khi thoát FileLock.",v.plaintext_bytes,v.tar_sha256.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""));
+                    let mut message=format!("Xác thực thành công: {} byte TAR; SHA-256 {}. Đang giữ handle chống ghi/xóa tới khi thoát FileLock.",v.plaintext_bytes,v.tar_sha256.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""));
+                    match folder::reconcile_completed(&p,&pwd){
+                        Ok(true)=>message.push_str(" Hai bản dữ liệu khớp; đã dọn journal hoàn tất, không xóa dữ liệu."),
+                        Ok(false)=>{},
+                        Err(e)=>message.push_str(&format!(" Không thể đối chiếu journal: {e}. Giữ nguyên dữ liệu."))
+                    }
                     return Ok(WorkerResult{message,guard:Some((p.clone(),guard))});
                 }
                 let (archive,mut message)=match id{

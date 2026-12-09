@@ -17,3 +17,20 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 #[test]fn rejects_authenticated_traversal(){let t=Fixture::new();let archive=t.path().join("bad.lock");let mut bytes=Vec::new();{let mut builder=tar::Builder::new(&mut bytes);let mut h=tar::Header::new_gnu();h.set_size(3);h.set_mode(0o600);h.set_entry_type(tar::EntryType::Regular);builder.append_pax_extensions([("path",b"../escape.txt".as_slice())]).unwrap();builder.append_data(&mut h,"entry",&b"bad"[..]).unwrap();builder.finish().unwrap();}let mut out=fs::File::create(&archive).unwrap();encode_tar(&mut Cursor::new(bytes),&mut out,PW).unwrap();drop(out);assert!(restore_copy(&archive,PW).is_err());assert!(archive.is_file());assert!(!t.path().join("escape.txt").exists());assert!(!t.path().join("bad").exists());assert!(t.path().join("bad.lock-journal").is_file());}
 
 #[test]fn rejects_oversize_pax_metadata(){let t=Fixture::new();let archive=t.path().join("oversize.lock");let mut h=tar::Header::new_ustar();h.set_path("pax").unwrap();h.set_mode(0o600);h.set_size(1024*1024*1024);h.set_entry_type(tar::EntryType::XHeader);h.set_cksum();let mut out=fs::File::create(&archive).unwrap();encode_tar(&mut Cursor::new(h.as_bytes()),&mut out,PW).unwrap();drop(out);assert!(restore_copy(&archive,PW).is_err());assert!(archive.exists());assert!(!t.path().join("oversize").exists());}
+
+
+#[test]fn reconcile_completed_without_removing_data(){
+    use filelock::folder::reconcile_completed;
+    let t=Fixture::new();let src=t.path().join("reconcile");fs::create_dir(&src).unwrap();
+    fs::create_dir(src.join("empty")).unwrap();fs::write(src.join("a.txt"),b"original").unwrap();
+    let archive=backup(&src,PW).unwrap();let marker=t.path().join("reconcile.lock-journal");
+    let body=format!("FileLock-Rust journal\naction=backup-copy\nfolder={:?}\narchive={:?}\nstage={:?}\n",src.as_os_str(),archive.as_os_str(),t.path().join("ignored").as_os_str());
+    assert!(!reconcile_completed(&archive,PW).unwrap());
+    fs::write(&marker,&body).unwrap();
+    assert!(reconcile_completed(&archive,b"wrong password").is_err());assert!(marker.exists());
+    fs::write(src.join("a.txt"),b"modified").unwrap();
+    assert!(reconcile_completed(&archive,PW).is_err());assert!(marker.exists());assert!(archive.exists());
+    fs::write(src.join("a.txt"),b"original").unwrap();
+    assert!(reconcile_completed(&archive,PW).unwrap());assert!(!marker.exists());assert!(archive.exists());assert_eq!(fs::read(src.join("a.txt")).unwrap(),b"original");assert!(src.join("empty").is_dir());
+    fs::write(&marker,"untrusted marker").unwrap();assert!(reconcile_completed(&archive,PW).is_err());assert!(marker.exists());
+}

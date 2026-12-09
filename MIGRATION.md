@@ -67,3 +67,8 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 ## Sửa lỗi CI Windows
 
 - Run 48193409431 thất bại tại compile: FILE_DISPOSITION_INFO.DeleteFile yêu cầu bool; WTHelperProvDataFromStateData và WTHelperGetProvSignerFromChain yêu cầu feature Cryptography_Catalog và Cryptography_Sip. Đã sửa đúng kiểu và bổ sung feature, không tắt xác minh chữ ký hay bỏ test. Cần kiểm tra CI mới.
+
+## Đối chiếu journal hoàn tất (chưa nghiệm thu Windows)
+
+- Khi người dùng chọn Kiểm tra .lock, nếu có journal và cả hai bản cuối tồn tại, xác thực AES-GCM, phân tích TAR bằng cùng parser an toàn ở chế độ chỉ đọc và so sánh tên + SHA-256 từng tệp với thư mục thực tế. Quét thư mục hai lượt để nhận biết thay đổi. Chỉ dọn marker qua handle độc quyền nếu khớp. Không tin đường dẫn stage trong marker; không xóa hoặc di chuyển dữ liệu, không ghi TAR plaintext.
+- Chỉ đối chiếu giao dịch backup-copy/restore-copy đã hoàn tất, không phục hồi stage dở dang và không xác nhận toàn bộ metadata NTFS. Thêm kiểm thử mật khẩu sai, dữ liệu bị đổi, marker không tin cậy và trường hợp thành công. Chưa chạy CI mới.

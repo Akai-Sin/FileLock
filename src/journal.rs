@@ -3,7 +3,7 @@
 //! marker and every remaining data copy in place. Never interpret untrusted
 //! journal paths as commands; manual inspection is required at this stage.
 use crate::win_fs;
-use std::{fs::{self,File,OpenOptions},io::{self,Write},os::windows::fs::OpenOptionsExt,path::{Path,PathBuf}};
+use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},os::windows::fs::OpenOptionsExt,path::{Path,PathBuf}};
 pub struct Journal{file:File,path:PathBuf}
 fn marker(folder:&Path)->io::Result<PathBuf>{
     if !folder.is_absolute()||folder.file_name().is_none(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"Đường dẫn journal không hợp lệ"));}
@@ -20,6 +20,29 @@ impl Journal{
         // Contains no password, keys, decrypted data or executable commands.
         writeln!(file,"FileLock-Rust journal\naction={action}\nfolder={:?}\narchive={:?}\nstage={:?}",folder.as_os_str(),archive.as_os_str(),stage.as_os_str())?;
         file.sync_all()?;Ok(Self{file,path})
+    }
+    // Open only the marker derived from the caller-selected archive/folder.
+    // Never use a path recorded in the marker to access the filesystem.
+    pub(crate) fn open_completed_candidate(folder:&Path,archive:&Path)->io::Result<Option<Self>>{
+        let path=marker(folder)?;
+        match fs::symlink_metadata(&path){
+            Err(e)if e.kind()==io::ErrorKind::NotFound=>return Ok(None),
+            Err(e)=>return Err(e),Ok(m)=>win_fs::check(&m,false)?
+        }
+        let mut file=OpenOptions::new().read(true).access_mode(0x80010000).share_mode(0).custom_flags(0x00200000).open(&path)?;
+        win_fs::inspect_file(&file)?;
+        if file.metadata()?.len()>256*1024{return Err(io::Error::new(io::ErrorKind::InvalidData,"Journal quá lớn"));}
+        let mut body=String::new();(&mut file).take(256*1024+1).read_to_string(&mut body)?;
+        let mut lines=body.lines();
+        let expected_folder=format!("folder={:?}",folder.as_os_str());
+        let expected_archive=format!("archive={:?}",archive.as_os_str());
+        if lines.next()!=Some("FileLock-Rust journal")||
+            !matches!(lines.next(),Some("action=backup-copy"|"action=restore-copy"))||
+            lines.next()!=Some(expected_folder.as_str())||lines.next()!=Some(expected_archive.as_str())||
+            !lines.next().is_some_and(|x|x.starts_with("stage="))||lines.next().is_some(){
+            return Err(io::Error::new(io::ErrorKind::InvalidData,"Journal không khớp đường dẫn đã chọn; giữ nguyên"));
+        }
+        Ok(Some(Self{file,path}))
     }
     pub fn complete(self)->io::Result<()> {
         // Remove the exact marker through its held handle, not by pathname.
