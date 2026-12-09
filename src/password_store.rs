@@ -44,21 +44,28 @@ impl Store{
         Ok(Self{root,_parents:parents,_dir:dir,_lock:lock})
     }
     fn path(&self,k:&str)->PathBuf{self.root.join(record_name(k))}
-    fn read(&self,k:&str)->io::Result<Option<Zeroizing<Vec<u8>>>>{
-        let f=match win_fs::pin(&self.path(k),false){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e)};
-        if f.metadata()?.len()>MAX_RECORD{return Err(invalid("Mục mật khẩu quá lớn"));}
-        let mut b=Zeroizing::new(Vec::new());f.take(MAX_RECORD+1).read_to_end(&mut b)?;
-        if b.len()as u64>MAX_RECORD{return Err(invalid("Mục mật khẩu quá lớn"));}
-        let decoded=dpapi::unprotect(&b)?;Ok(Some(unpack(k,&decoded)?))
+    fn read_blob(&self,path:&Path,max:u64)->io::Result<Option<Zeroizing<Vec<u8>>>>{
+        let f=match win_fs::pin(path,false){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e)};
+        if f.metadata()?.len()>max{return Err(invalid("Record quá lớn"));}
+        let mut b=Zeroizing::new(Vec::new());f.take(max+1).read_to_end(&mut b)?;
+        if b.len()as u64>max{return Err(invalid("Record quá lớn"));}
+        Ok(Some(dpapi::unprotect(&b)?))
     }
-    fn write(&self,k:&str,password:&[u8])->io::Result<()>{
-        let p=self.path(k);match fs::symlink_metadata(&p){Ok(_)=>{let _=win_fs::pin(&p,false)?;},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e)}
-        let blob=dpapi::protect(&pack(k,password)?)?;let mut r=[0u8;16];openssl::rand::rand_bytes(&mut r).map_err(io::Error::other)?;
+    fn read(&self,k:&str)->io::Result<Option<Zeroizing<Vec<u8>>>>{
+        self.read_blob(&self.path(k),MAX_RECORD)?.map(|b|unpack(k,&b)).transpose()
+    }
+    fn write_blob(&self,p:&Path,plain:&[u8])->io::Result<()>{
+        match fs::symlink_metadata(&p){Ok(_)=>{let _=win_fs::pin(&p,false)?;},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e)}
+        let blob=dpapi::protect(plain)?;let mut r=[0u8;16];openssl::rand::rand_bytes(&mut r).map_err(io::Error::other)?;
         let tmp=self.root.join(format!("pending-{}",r.iter().map(|b|format!("{b:02x}")).collect::<String>()));
         let mut f=OpenOptions::new().write(true).create_new(true).share_mode(0).custom_flags(0x00200000).open(&tmp)?;
         // Keep any interrupted temporary record encrypted with DPAPI; never
         // truncate the active record before the new record is flushed.
         f.write_all(&blob)?;f.sync_all()?;drop(f);fs::rename(&tmp,&p).map_err(|e|io::Error::new(e.kind(),format!("Không publish được record DPAPI: {e}")))?;
+        Ok(())
+    }
+    fn write(&self,k:&str,password:&[u8])->io::Result<()>{
+        self.write_blob(&self.path(k),&pack(k,password)?)?;
         if self.read(k)?.as_ref().map(|x|x.as_slice())!=Some(password){return Err(invalid("Không xác minh được mật khẩu đã lưu"));}Ok(())
     }
     fn forget(&self,k:&str)->io::Result<()> {
@@ -66,6 +73,40 @@ impl Store{
     }
 }
 fn open()->io::Result<Store>{Store::open(root()?)}
+// Only explicitly selected paths are persisted. No password, log, command
+// line, or auto-execution state is included in this separate DPAPI record.
+const UI_MAGIC:&[u8]=b"FileLock-Rust-ui\0";
+const UI_MAX:u64=512*1024;
+fn pack_ui(paths:&[String;3])->io::Result<Zeroizing<Vec<u8>>>{
+    let mut b=Zeroizing::new(UI_MAGIC.to_vec());
+    for p in paths{
+        if p.len()>131068||p.contains('\0')||p.encode_utf16().count()>32767{return Err(invalid("Đường dẫn cấu hình quá dài hoặc không hợp lệ"));}
+        b.extend_from_slice(&(p.len()as u32).to_le_bytes());b.extend_from_slice(p.as_bytes());
+    }Ok(b)
+}
+fn unpack_ui(b:&[u8])->io::Result<[String;3]>{
+    let mut b=b.strip_prefix(UI_MAGIC).ok_or_else(||invalid("Sai định dạng cấu hình"))?;
+    let mut paths=[String::new(),String::new(),String::new()];
+    for p in &mut paths{
+        let n=u32::from_le_bytes(b.get(..4).ok_or_else(||invalid("Thiếu độ dài cấu hình"))?.try_into().unwrap())as usize;
+        b=&b[4..];if n>131068||n>b.len(){return Err(invalid("Độ dài cấu hình không hợp lệ"));}
+        *p=std::str::from_utf8(&b[..n]).map_err(|_|invalid("Cấu hình không phải Unicode"))?.to_owned();b=&b[n..];
+    }
+    if !b.is_empty(){return Err(invalid("Cấu hình chứa dữ liệu thừa"));}
+    pack_ui(&paths)?;Ok(paths)
+}
+impl Store{
+    fn read_ui(&self)->io::Result<Option<[String;3]>>{
+        self.read_blob(&self.root.join("ui-settings.dpapi"),UI_MAX)?.map(|b|unpack_ui(&b)).transpose()
+    }
+    fn write_ui(&self,paths:&[String;3])->io::Result<()>{
+        self.write_blob(&self.root.join("ui-settings.dpapi"),&pack_ui(paths)?)?;
+        if self.read_ui()?.as_ref()!=Some(paths){return Err(invalid("Không xác minh được cấu hình lưu"));}Ok(())
+    }
+}
+pub fn load_ui_paths()->io::Result<Option<[String;3]>>{open()?.read_ui()}
+pub fn save_ui_paths(paths:&[String;3])->io::Result<()>{open()?.write_ui(paths)}
+
 pub fn load(path:&Path)->io::Result<Option<Zeroizing<Vec<u8>>>>{open()?.read(&key(path)?)}
 pub fn remember(path:&Path,password:&[u8])->io::Result<()>{open()?.write(&key(path)?,password)}
 pub fn forget(path:&Path)->io::Result<()>{open()?.forget(&key(path)?)}
@@ -82,7 +123,13 @@ pub fn change(path:&Path,old:&[u8],new:&[u8])->io::Result<()> {
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn ui_record_is_separate_and_bounded(){
+        let paths=[r"C:\Tệp 日本語".to_owned(),r"C:\Chrome\Default".to_owned(),String::new()];
+        let b=pack_ui(&paths).unwrap();assert_eq!(unpack_ui(&b).unwrap(),paths);
+        assert!(unpack_ui(&b[..b.len()-1]).is_err());assert!(unpack_ui(&pack("path",b"password").unwrap()).is_err());
+        assert!(pack_ui(&["a\0b".to_owned(),String::new(),String::new()]).is_err());
+    }
     #[test]fn key_suffix_and_case(){assert_eq!(key(Path::new(r"c:\Test\Folder.lock")).unwrap(),key(Path::new(r"C:\Test\Folder")).unwrap());assert_ne!(key(Path::new(r"C:\Test\Folder")).unwrap(),key(Path::new(r"C:\Test\folder")).unwrap());assert!(key(Path::new("relative")).is_err());}
     #[test]fn bound_record(){let b=pack("path",b"some-password").unwrap();assert_eq!(unpack("path",&b).unwrap().as_slice(),b"some-password");assert!(unpack("other",&b).is_err());assert!(unpack("path",&b[..MAGIC.len()+2]).is_err());}
-    #[test]fn store_roundtrip(){let mut rnd=[0;16];openssl::rand::rand_bytes(&mut rnd).unwrap();let p=std::env::temp_dir().join(format!("filelock-pw-test-{}",rnd.iter().map(|x|format!("{x:02x}")).collect::<String>()));{let s=Store::open(p.clone()).unwrap();assert!(s.read("a").unwrap().is_none());s.write("a",b"test-password").unwrap();assert_eq!(s.read("a").unwrap().unwrap().as_slice(),b"test-password");assert!(Store::open(p.clone()).is_err());s.write("a",b"new-password").unwrap();assert_eq!(s.read("a").unwrap().unwrap().as_slice(),b"new-password");fs::copy(s.path("a"),s.path("b")).unwrap();assert!(s.read("b").is_err());s.forget("a").unwrap();assert!(s.read("a").unwrap().is_none());} {let s=Store::open(p.clone()).unwrap();assert!(s.read("a").unwrap().is_none());}fs::remove_dir_all(p).unwrap();}
+    #[test]fn store_roundtrip(){let mut rnd=[0;16];openssl::rand::rand_bytes(&mut rnd).unwrap();let p=std::env::temp_dir().join(format!("filelock-pw-test-{}",rnd.iter().map(|x|format!("{x:02x}")).collect::<String>()));{let s=Store::open(p.clone()).unwrap();assert!(s.read("a").unwrap().is_none());s.write("a",b"test-password").unwrap();assert_eq!(s.read("a").unwrap().unwrap().as_slice(),b"test-password");assert!(Store::open(p.clone()).is_err());s.write("a",b"new-password").unwrap();assert_eq!(s.read("a").unwrap().unwrap().as_slice(),b"new-password");fs::copy(s.path("a"),s.path("b")).unwrap();assert!(s.read("b").is_err());s.forget("a").unwrap();assert!(s.read("a").unwrap().is_none());let paths=["folder".to_owned(),"profile".to_owned(),"chrome".to_owned()];s.write_ui(&paths).unwrap();assert_eq!(s.read_ui().unwrap(),Some(paths));} {let s=Store::open(p.clone()).unwrap();assert!(s.read("a").unwrap().is_none());assert_eq!(s.read_ui().unwrap().unwrap()[1],"profile");}fs::remove_dir_all(p).unwrap();}
 }

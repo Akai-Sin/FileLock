@@ -30,7 +30,18 @@ impl App{
         let h=child(hwnd,"EDIT","",WS_BORDER|WS_VSCROLL|ES_MULTILINE as u32|ES_AUTOVSCROLL as u32|ES_READONLY as u32,ID_LOG);a.add(ID_LOG,h);
         for (id,t,enabled) in [(OPEN,"↗  MỞ THƯ MỤC",true),(LOCK,"−  TẠO BẢN MÃ HÓA",true),(REFRESH,"↻  LÀM MỚI TRẠNG THÁI",true),(CLEAR,"Xóa nhật ký",true),(BROWSE,"DUYỆT",true),(CHANGE,"ĐỔI MẬT KHẨU",true),(FORGET,"XÓA ĐÃ LƯU",true),(SHOW,"HIỆN",true),(UNLOCK,"▣  KHÔI PHỤC BẢN SAO",true),(VERIFY,"KIỂM TRA .lock",true),(BROWSE_PROFILE,"DUYỆT",true),(BROWSE_CHROME,"DUYỆT",true),(CACHE,"DỌN CACHE",true),(LAUNCH,"▶  MỞ CHROME PROFILE",true)]{let h=child(hwnd,"BUTTON",t,WS_TABSTOP|BS_OWNERDRAW as u32,id);a.add(id,h);if !enabled{EnableWindow(h,0);}}
         let h=child(hwnd,"BUTTON","Tự mở Chrome Profile sau khi mở khóa",BS_AUTOCHECKBOX as u32,AUTO);a.add(AUTO,h);EnableWindow(h,0);
-        a.log("Rust preview: tạo bản mã hóa và khôi phục bản sao; không xóa thư mục gốc hoặc tệp .lock.");a
+        a.log("Rust preview: tạo bản mã hóa và khôi phục bản sao; không xóa thư mục gốc hoặc tệp .lock.");
+        match password_store::load_ui_paths(){
+            Ok(Some(paths))=>{for (id,path) in [ID_FOLDER,ID_PROFILE,ID_CHROME].into_iter().zip(paths){set_text(a.control(id),&path);}a.refresh();},
+            Ok(None)=>{},Err(e)=>a.log(&format!("Không đọc được cấu hình đường dẫn: {e}"))
+        }a
+    }
+    unsafe fn save_ui(&mut self)->std::io::Result<()>{
+        let mut paths=[String::new(),String::new(),String::new()];
+        for (slot,id) in paths.iter_mut().zip([ID_FOLDER,ID_PROFILE,ID_CHROME]){
+            *slot=String::from_utf16(&get_text(self.control(id))).map_err(|_|std::io::Error::new(std::io::ErrorKind::InvalidData,"Đường dẫn Unicode không hợp lệ"))?;
+        }
+        password_store::save_ui_paths(&paths)
     }
     unsafe fn add(&mut self,id:i32,h:HWND){assert!(!h.is_null(),"Native control creation failed");SendMessageW(h,WM_SETFONT,self.font as usize,0);self.controls.push((id,h));}
     fn control(&self,id:i32)->HWND{self.controls.iter().find(|(i,_)|*i==id).map(|(_,h)|*h).unwrap_or(null_mut())}
@@ -174,7 +185,7 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
         WM_DRAWITEM=>{if l!=0{let d=&*(l as *const DRAWITEMSTRUCT);if d.CtlType==ODT_BUTTON{draw_button(d);return 1;}}},
         WM_COMMAND=>{let id=(w&0xffff)as i32;let notification=(w>>16)&0xffff;if id==ID_FOLDER&&notification==EN_CHANGE as usize{app_mut(|a|if !a.busy{a.pending_pw=None;a.pending_change=None;set_text(a.control(ID_PW),"");a.refresh()});}else if notification==BN_CLICKED as usize{command(hwnd,id);}return 0;},
         WM_TIMER if w==TIMER=>{app_mut(|a|a.tick());return 0;},
-        WM_CLOSE=>{if app_mut(|a|a.busy).unwrap_or(false){MessageBoxW(hwnd,wide("Đang xử lý dữ liệu, hãy chờ thao tác kết thúc.").as_ptr(),wide("FileLock").as_ptr(),MB_OK|MB_ICONINFORMATION);return 0;}DestroyWindow(hwnd);return 0;},
+        WM_CLOSE=>{if app_mut(|a|a.busy).unwrap_or(false){MessageBoxW(hwnd,wide("Đang xử lý dữ liệu, hãy chờ thao tác kết thúc.").as_ptr(),wide("FileLock").as_ptr(),MB_OK|MB_ICONINFORMATION);return 0;}if let Some(Err(e))=app_mut(|a|a.save_ui()){MessageBoxW(hwnd,wide(&format!("Không lưu được cấu hình đường dẫn: {e}")).as_ptr(),wide("FileLock").as_ptr(),MB_OK|MB_ICONWARNING);}DestroyWindow(hwnd);return 0;},
         WM_DESTROY=>{KillTimer(hwnd,TIMER);APP.with(|x|{if let Ok(mut b)=x.try_borrow_mut(){if let Some(mut a)=b.take(){DeleteObject(a.font);for f in a.fonts.drain(..){DeleteObject(f);}for f in a.label_fonts.values(){DeleteObject(*f);}DeleteObject(a.field);}}});PostQuitMessage(0);return 0;},
         _=>{}
     }DefWindowProcW(hwnd,msg,w,l)

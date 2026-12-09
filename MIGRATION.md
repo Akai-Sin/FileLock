@@ -94,3 +94,7 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 ## CI 48196631883
 
 - Windows đã biên dịch và chạy 18 unit test, 17 đạt, `password_store::tests::store_roundtrip` lỗi sharing violation (32) khi ghi record lần đầu. Thư mục store nay được mở với READ_CONTROL + FILE_READ_ATTRIBUTES, không yêu cầu DELETE/WRITE_ATTRIBUTES như staging directory, vẫn giữ deny-delete sharing và kiểm tra DACL. Thêm ngữ cảnh lỗi publish, xóa record qua handle. Đây là sửa theo nguyên nhân nghi ngờ; cần CI xác nhận, chưa bỏ test.
+
+## Lưu cấu hình đường dẫn
+
+- Lưu/đọc ba trường đường dẫn thư mục, Chrome Profile và chrome.exe bằng DPAPI record riêng, giới hạn độ dài, kiểm tra Unicode và ghi atomic qua store.guard. Không ghi password từ UI, nhật ký hoặc lệnh thực thi; không tự mở chương trình khi load. Lưu lúc đóng bình thường; không đảm bảo lưu khi ứng dụng bị kill. Thêm unit test encode/decode và roundtrip store. Chưa nghiệm thu CI.
