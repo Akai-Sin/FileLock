@@ -90,6 +90,11 @@ impl App{
     unsafe fn operation(&mut self,id:i32){
         if self.busy{return;}let p=self.path(ID_FOLDER);if !p.is_absolute(){self.log("Hãy chọn đường dẫn tuyệt đối.");return;}
         if (id==LOCK&&!p.is_dir())||(id!=LOCK&&!p.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))){self.log("Chọn thư mục để tạo bản mã hóa, hoặc tệp .lock để kiểm tra/khôi phục.");return;}
+        let recovery=if id==UNLOCK&&p.with_extension("").exists(){
+            let prompt="Thư mục đích đã tồn tại. Khôi phục sang một thư mục FileLock-recovered mới, giữ nguyên cả thư mục cũ và tệp .lock?";
+            if MessageBoxW(self.hwnd,wide(prompt).as_ptr(),wide("Khôi phục riêng").as_ptr(),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES{return;}
+            true
+        }else{false};
         self.pending_change=None;let Some(mut pwd)=self.read_password() else{return;};
         if id==LOCK{
             match password_store::load(&p){
@@ -115,7 +120,7 @@ impl App{
                 }
                 let (archive,mut message)=match id{
                     LOCK=>{let v=folder::backup(&p,&pwd)?;let saved=match password_store::remember(&p,&pwd){Ok(())=>"Đã lưu mật khẩu DPAPI.".into(),Err(e)=>format!("Không lưu được mật khẩu: {e}")};let msg=format!("Đã tạo bản mã hóa: {}. Thư mục nguồn vẫn còn. {saved}",v.display());(v,msg)},
-                    UNLOCK=>{let v=folder::restore_copy(&p,&pwd)?;let saved=match password_store::remember(&p,&pwd){Ok(())=>"Đã lưu mật khẩu DPAPI.".into(),Err(e)=>format!("Không lưu được mật khẩu: {e}")};(p.clone(),format!("Đã khôi phục bản sao: {}. Tệp .lock vẫn còn. {saved}",v.display()))},
+                    UNLOCK=>{let v=if recovery{folder::restore_recovery_copy(&p,&pwd)?}else{folder::restore_copy(&p,&pwd)?};let saved=match password_store::remember(&p,&pwd){Ok(())=>"Đã lưu mật khẩu DPAPI.".into(),Err(e)=>format!("Không lưu được mật khẩu: {e}")};(p.clone(),format!("Đã khôi phục bản sao: {}. Tệp .lock vẫn còn. {saved}",v.display()))},
                     _=>return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Thao tác không hợp lệ"))
                 };
                 let guard=match ArchiveGuard::hold_verified(&archive,&pwd){Ok((g,_))=>{message.push_str(" Đang giữ handle chống ghi/xóa tới khi thoát FileLock.");Some((archive,g))},Err(e)=>{message.push_str(&format!(" Không giữ được handle bảo vệ: {e}"));None}};

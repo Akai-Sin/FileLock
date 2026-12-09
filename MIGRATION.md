@@ -84,3 +84,5 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 
 - `finalize_lock_verified` xác thực archive, phân tích manifest, giữ handle nguồn độc quyền, kiểm tra từng SHA-256 và tên, từ chối dữ liệu ngoài archive, ADS/hardlink/reparse, file chỉ đọc và cây quá 8192 mục. Tạo journal trước khi xóa, chỉ xóa mục đã kiểm tra qua handle, thư mục từ sâu đến nông; luôn giữ archive. Không ép quyền/xóa đệ quy, không bảo đảm secure erase hoặc toàn bộ metadata NTFS.
 - Thêm test khóa rồi restore trên dữ liệu mẫu; sai mật khẩu, dữ liệu thay đổi, mục mới, file đang mở phải không làm mất nguồn. Chưa nghiệm thu CI/NTFS thật. UI giữ backup/restore-copy; chưa bật finalize cho dữ liệu người dùng. Cần phục hồi sang đích khác khi finalize bị gián đoạn, xác minh metadata và stress/fault injection trước khi bật.
+
+- Thêm restore_recovery_copy, tạo thư mục FileLock-recovered-* cùng thư mục cha, không ghi đè nguồn còn sót hoặc journal cũ. UI hỏi xác nhận khi đích thông thường đã tồn tại. Test giữ source, archive và marker finalize bị gián đoạn. Không tự dọn bất kỳ bản phục hồi nào. Chưa nghiệm thu CI.

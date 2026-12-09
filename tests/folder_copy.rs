@@ -92,3 +92,18 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     assert_eq!(restore_copy(&archive,PW).unwrap(),src);
     assert_eq!(fs::read(src.join("a")).unwrap(),b"keep");assert_eq!(fs::read(src.join("sub").join("b")).unwrap(),b"content");assert!(src.join("empty").is_dir());
 }
+
+
+#[test]fn recovery_copy_preserves_partial_source_and_finalize_journal(){
+    use filelock::folder::restore_recovery_copy;
+    let t=Fixture::new();let archive=t.path().join("partial.lock");
+    fs::write(&archive,include_bytes!("fixtures/python-v1.lock")).unwrap();
+    let source=archive.with_extension("");fs::create_dir(&source).unwrap();fs::write(source.join("leftover"),b"keep").unwrap();
+    let marker=t.path().join("partial.lock-journal");fs::write(&marker,"interrupted finalize-lock").unwrap();
+    let pw="Fixture-mật-khẩu-2026".as_bytes();
+    assert!(restore_recovery_copy(&archive,b"wrong password").is_err());
+    let dest=restore_recovery_copy(&archive,pw).unwrap();
+    assert_ne!(dest,source);assert!(dest.file_name().unwrap().to_string_lossy().starts_with("FileLock-recovered-"));
+    assert!(dest.join("hello.txt").is_file());assert_eq!(fs::read(source.join("leftover")).unwrap(),b"keep");
+    assert_eq!(fs::read_to_string(marker).unwrap(),"interrupted finalize-lock");assert!(archive.exists());
+}
