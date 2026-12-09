@@ -63,3 +63,7 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 - Chưa bật xóa nguồn hoặc archive, ACL bền vững, tự khôi phục journal, tự mở Chrome sau unlock. Không phải bản chính thức.
 
 - Sắp xếp phạm vi cache cố định trước khi đối chiếu lại. Nút kiểm tra .lock dùng cùng một handle để xác thực toàn bộ AES-GCM và giữ bảo vệ sau xác thực, tránh khoảng trống giữa đóng tệp đã kiểm tra và mở lại tệp khác. Thêm test mật khẩu sai, tag sai và bảo vệ handle; chưa xác minh CI.
+
+## Sửa lỗi CI Windows
+
+- Run 48193409431 thất bại tại compile: FILE_DISPOSITION_INFO.DeleteFile yêu cầu bool; WTHelperProvDataFromStateData và WTHelperGetProvSignerFromChain yêu cầu feature Cryptography_Catalog và Cryptography_Sip. Đã sửa đúng kiểu và bổ sung feature, không tắt xác minh chữ ký hay bỏ test. Cần kiểm tra CI mới.

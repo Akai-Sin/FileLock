@@ -72,7 +72,7 @@ pub fn private_dir(path:&Path)->io::Result<File>{
     // Used for exclusive diagnostic-marker handles and individually validated
     // cache-file handles. Never called on source folders or .lock archives.
     pub fn delete_marker(f:&File)->io::Result<()>{unsafe{
-        let info=FILE_DISPOSITION_INFO{DeleteFile:1};
+        let info=FILE_DISPOSITION_INFO{DeleteFile:true};
         if SetFileInformationByHandle(f.as_raw_handle() as HANDLE,FileDispositionInfo,(&info as *const FILE_DISPOSITION_INFO).cast(),std::mem::size_of::<FILE_DISPOSITION_INFO>()as u32)==0{return Err(err());}Ok(())
     }}
     pub fn rename_held(f:&File,dest:&Path)->io::Result<()>{unsafe{
