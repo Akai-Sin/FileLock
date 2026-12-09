@@ -13,3 +13,5 @@ Lần khóa đầu: nhập mật khẩu và xác nhận lại. Những lần kh�
 Anti-Delete bổ sung chặn ghi thuộc tính/EA của archive. Nếu thư mục cha có DELETE_CHILD, app cảnh báo có thể bị vượt qua khi đóng app; không tự sửa ACL thư mục cha. Giữ bản sao dự phòng.
 
 Anti-Delete: chống xóa nhầm trực tiếp tệp .lock và ghi sửa thông thường. Không xử lý xóa thư mục cha, Administrator hay API cố tình bỏ readonly. Không chỉnh ACL thư mục cha. Tự giữ lại handle của archive đã bảo vệ khi khởi động, chọn đường dẫn hoặc làm mới, nếu hồ sơ ACL khớp. Giữ bản sao độc lập.
+
+Giao diện: DUYỆT mở hộp thoại thư mục tại This PC; TỆP .lock mở hộp thoại chọn archive tại This PC. Không có popup hỏi loại đường dẫn. Trạng thái mật khẩu hiển thị sự tồn tại của hồ sơ DPAPI, không xác thực mật khẩu; lúc khóa app vẫn kiểm tra bản ghi. Nhật ký có thời gian địa phương.

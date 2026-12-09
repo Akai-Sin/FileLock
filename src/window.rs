@@ -3,7 +3,7 @@
 use filelock::{archive_guard::ArchiveGuard,chrome,folder,password_store,layout::*};
 use crate::renderer::{Renderer,fill,rgb,blend};
 use std::{cell::RefCell, collections::BTreeMap, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, ptr::{null,null_mut}, sync::mpsc, time::Instant};
-use windows_sys::Win32::{Foundation::*,Graphics::{Gdi::*,Dwm::*},System::{LibraryLoader::*,Com::*},UI::{WindowsAndMessaging::*,Controls::*,Controls::Dialogs::*,Shell::*,HiDpi::*,Input::KeyboardAndMouse::*}};
+use windows_sys::Win32::{Foundation::*,Graphics::{Gdi::*,Dwm::*},System::{LibraryLoader::*,Com::*},UI::{WindowsAndMessaging::*,Controls::*,Shell::*,HiDpi::*,Input::KeyboardAndMouse::*}};
 use zeroize::{Zeroize,Zeroizing};
 const ID_FOLDER:i32=101;const ID_PW:i32=102;const ID_PROFILE:i32=103;const ID_CHROME:i32=104;const ID_LOG:i32=105;
 const OPEN:i32=201;const LOCK:i32=202;const REFRESH:i32=203;const CLEAR:i32=204;const BROWSE:i32=205;const CHANGE:i32=206;const FORGET:i32=207;const SHOW:i32=208;const UNLOCK:i32=209;const BROWSE_PROFILE:i32=210;const BROWSE_CHROME:i32=211;const CACHE:i32=212;const LAUNCH:i32=213;const AUTO:i32=214;
@@ -134,7 +134,7 @@ impl App{
     }
     unsafe fn launch_chrome(&mut self){
         if self.busy{return;}let profile=self.path(ID_PROFILE);let exe=self.path(ID_CHROME);self.pending_pw=None;self.pending_change=None;self.busy=true;
-        for id in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,BROWSE_ARCHIVE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE,AUTO]{EnableWindow(self.control(id),0);}
+        for id in [OPEN,SHOW,LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,BROWSE_ARCHIVE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE,AUTO]{EnableWindow(self.control(id),0);}
         self.log("Đang xác minh và mở Chrome Profile…");let(tx,rx)=mpsc::channel();self.rx=Some(rx);std::thread::spawn(move||{let r=chrome::launch(&profile,&exe).map(|_|WorkerResult{message:"Đã gửi lệnh mở Chrome Profile.".into(),guard:None,selection:None}).map_err(|e|e.to_string());let _=tx.send(r);});
     }
     unsafe fn clean_cache(&mut self){
@@ -144,7 +144,7 @@ impl App{
         let prompt=format!("Dọn các tệp cache có thể tái tạo trong:\n{}\n\nĐóng toàn bộ Chrome trước khi tiếp tục. Không xóa cookies, session, extension storage hoặc Service Worker. Có thể chỉ dọn được một phần.",profile.display());
         if MessageBoxW(self.hwnd,wide(&prompt).as_ptr(),wide("Dọn cache Chrome").as_ptr(),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES{return;}
         self.pending_pw=None;self.pending_change=None;self.busy=true;
-        for id in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,BROWSE_ARCHIVE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE,AUTO]{EnableWindow(self.control(id),0);}
+        for id in [OPEN,SHOW,LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,BROWSE_ARCHIVE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE,AUTO]{EnableWindow(self.control(id),0);}
         self.log("Đang kiểm tra phạm vi và dọn cache Chrome…");
         let(tx,rx)=mpsc::channel();self.rx=Some(rx);
         std::thread::spawn(move||{
@@ -209,7 +209,7 @@ impl App{
                 self.guards.retain(|path,_|path!=&p&&!(actual.is_some()&&std::fs::canonicalize(path).ok()==actual));
             }
         }
-        self.busy=true;for field in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,BROWSE_ARCHIVE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE,AUTO]{EnableWindow(self.control(field),0);}
+        self.busy=true;for field in [OPEN,SHOW,LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,BROWSE_ARCHIVE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE,AUTO]{EnableWindow(self.control(field),0);}
         self.log(match id{LOCK if finalize=>"Đang tạo archive và đối chiếu nguồn trước khi khóa…",UNLOCK if finalize=>"Đang khôi phục, đối chiếu và hoàn tất mở khóa…",LOCK=>"Đang tạo bản mã hóa; giữ nguyên thư mục nguồn…",UNLOCK=>"Đang xác thực và khôi phục bản sao; giữ nguyên tệp .lock và bản tạm trước đó…",_=>"Đang xác thực AES-256-GCM; không ghi dữ liệu đã giải mã…"});
         let(tx,rx)=mpsc::channel();self.rx=Some(rx);std::thread::spawn(move||{
             let result=(||->std::io::Result<WorkerResult>{
@@ -270,7 +270,7 @@ impl App{
             })().map_err(|e|e.to_string());let _=tx.send(result);
         });
     }
-    unsafe fn tick(&mut self){if !self.busy&&self.path_dirty.is_some_and(|t|t.elapsed().as_millis()>=250){self.refresh();self.reattach_protection();}let result=self.rx.as_ref().map(|r|r.try_recv());match result{Some(Ok(v))=>{self.rx=None;self.busy=false;for id in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,BROWSE_ARCHIVE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(id),1);}EnableWindow(self.control(AUTO),if FINALIZE{1}else{0});match v{Ok(v)=>{if let Some((p,g))=v.guard{self.guards.insert(p,g);}if let Some(p)=v.selection{let text:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain(Some(0)).collect();SetWindowTextW(self.control(ID_FOLDER),text.as_ptr());}self.log(&v.message);},Err(e)=>self.log(&format!("Không hoàn tất: {e}"))}self.refresh();self.reattach_protection();},Some(Err(mpsc::TryRecvError::Disconnected))=>{self.rx=None;self.busy=false;for id in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,BROWSE_ARCHIVE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(id),1);}EnableWindow(self.control(AUTO),if FINALIZE{1}else{0});self.log("Tiến trình bị gián đoạn. Kiểm tra bản tạm nếu có; không xóa bản gốc.");self.refresh();self.reattach_protection();},_=>{}}if !self.moving&&IsIconic(self.hwnd)==0&&IsWindowVisible(self.hwnd)!=0{InvalidateRect(self.hwnd,null(),0);}}
+    unsafe fn tick(&mut self){if !self.busy&&self.path_dirty.is_some_and(|t|t.elapsed().as_millis()>=250){self.refresh();self.reattach_protection();}let result=self.rx.as_ref().map(|r|r.try_recv());match result{Some(Ok(v))=>{self.rx=None;self.busy=false;for id in [OPEN,SHOW,LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,BROWSE_ARCHIVE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(id),1);}EnableWindow(self.control(AUTO),if FINALIZE{1}else{0});match v{Ok(v)=>{if let Some((p,g))=v.guard{self.guards.insert(p,g);}if let Some(p)=v.selection{let text:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain(Some(0)).collect();SetWindowTextW(self.control(ID_FOLDER),text.as_ptr());}self.log(&v.message);},Err(e)=>self.log(&format!("Không hoàn tất: {e}"))}self.refresh();self.reattach_protection();},Some(Err(mpsc::TryRecvError::Disconnected))=>{self.rx=None;self.busy=false;for id in [OPEN,SHOW,LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,BROWSE_ARCHIVE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(id),1);}EnableWindow(self.control(AUTO),if FINALIZE{1}else{0});self.log("Tiến trình bị gián đoạn. Kiểm tra bản tạm nếu có; không xóa bản gốc.");self.refresh();self.reattach_protection();},_=>{}}if !self.moving&&IsIconic(self.hwnd)==0&&IsWindowVisible(self.hwnd)!=0{InvalidateRect(self.hwnd,null(),0);}}
     unsafe fn paint(&mut self,dc:HDC){let mut r:RECT=std::mem::zeroed();GetClientRect(self.hwnd,&mut r);let(w,h)=(r.right,r.bottom);if w<1||h<1{return;}let mem=CreateCompatibleDC(dc);if mem.is_null(){return;}let bmp=CreateCompatibleBitmap(dc,w,h);if bmp.is_null(){DeleteDC(mem);return;}let old=SelectObject(mem,bmp);let s=scale(self.hwnd);let top=if custom(){px(34,s)}else{0};let l=Layout::new((w as f32/s).round() as i32);let key=(w,h,top,self.scroll,(s*96.) as i32);
         if self.scene.as_ref().map(|c|c.key)!=Some(key){self.scene=None;let bgdc=CreateCompatibleDC(dc);if !bgdc.is_null(){let b=CreateCompatibleBitmap(dc,w,h);if !b.is_null(){let o=SelectObject(bgdc,b);self.renderer.background(bgdc,w,h,l,s,top,self.scroll,self.force_gdi);self.scene=Some(SceneCache{dc:bgdc,bmp:b,old:o,key});}else{DeleteDC(bgdc);}}}
         if let Some(c)=&self.scene{BitBlt(mem,0,0,w,h,c.dc,0,0,SRCCOPY);}else{self.renderer.background(mem,w,h,l,s,top,self.scroll,self.force_gdi);}
@@ -289,11 +289,60 @@ impl App{
 unsafe fn font(size:i32,bold:bool,s:f32)->HFONT{CreateFontW(-px(size,s),0,0,0,if bold{700}else{400},0,0,0,DEFAULT_CHARSET as u32,0,0,CLEARTYPE_QUALITY as u32,0,wide("Segoe UI").as_ptr())}
 unsafe fn draw_label(dc:HDC,b:Rect,txt:&str,f:HFONT,color:u32){let old=SelectObject(dc,f);SetBkMode(dc,TRANSPARENT as i32);SetTextColor(dc,rgb(color));let mut r=RECT{left:b.x,top:b.y,right:b.x+b.w,bottom:b.y+b.h};let t=wide(txt);DrawTextW(dc,t.as_ptr() as *mut u16,t.len() as i32-1,&mut r,DT_LEFT|DT_WORDBREAK|DT_NOPREFIX);SelectObject(dc,old);}
 unsafe fn draw_button(d:&DRAWITEMSTRUCT){let r=d.rcItem;let disabled=d.itemState&ODS_DISABLED!=0;let pressed=d.itemState&ODS_SELECTED!=0;let base=match d.CtlID as i32{OPEN=>GREEN,LOCK=>ORANGE,UNLOCK|LAUNCH=>ACCENT,_=>RAISED};let bg=if disabled{blend(base,FIELD,0.65)}else if pressed{blend(base,WHITE,0.20)}else{base};fill(d.hDC,Rect::new(r.left,r.top,r.right-r.left,r.bottom-r.top),bg);let text= get_text(d.hwndItem);let mut r=r;SetBkMode(d.hDC,TRANSPARENT as i32);SetTextColor(d.hDC,rgb(if disabled{SOFT}else if base==RAISED{WHITE}else{0x0A101E}));let f=font(13,true,scale(d.hwndItem));let old=SelectObject(d.hDC,f);DrawTextW(d.hDC,text.as_ptr() as *mut u16,text.len() as i32,&mut r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);SelectObject(d.hDC,old);DeleteObject(f);if d.itemState&ODS_FOCUS!=0{DrawFocusRect(d.hDC,&r);}}
-unsafe fn pick_file(owner:HWND,chrome:bool)->Option<PathBuf>{let mut buffer=vec![0u16;32768];let filter=if chrome{"Chrome executable\0chrome.exe\0Executable (*.exe)\0*.exe\0\0"}else{"FileLock (*.lock)\0*.lock\0\0"};let filter:Vec<u16>=filter.encode_utf16().collect();let mut o:OPENFILENAMEW=std::mem::zeroed();o.lStructSize=std::mem::size_of::<OPENFILENAMEW>() as u32;o.hwndOwner=owner;o.lpstrFilter=filter.as_ptr();o.lpstrFile=buffer.as_mut_ptr();o.nMaxFile=buffer.len() as u32;o.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_DONTADDTORECENT; if GetOpenFileNameW(&mut o)!=0{let n=buffer.iter().position(|c|*c==0).unwrap_or(buffer.len());Some(PathBuf::from(OsString::from_wide(&buffer[..n])))}else{None}}
-unsafe fn pick_folder(owner:HWND)->Option<PathBuf>{let mut disp=[0u16;260];let title=wide("Chọn thư mục");let mut b:BROWSEINFOW=std::mem::zeroed();b.hwndOwner=owner;b.pszDisplayName=disp.as_mut_ptr();b.lpszTitle=title.as_ptr();b.ulFlags=BIF_RETURNONLYFSDIRS|BIF_NEWDIALOGSTYLE;let item=SHBrowseForFolderW(&b);if item.is_null(){return None;}let mut path=[0u16;260];let ok=SHGetPathFromIDListW(item,path.as_mut_ptr());CoTaskMemFree(item.cast());if ok==0{return None;}let n=path.iter().position(|c|*c==0).unwrap_or(path.len());Some(PathBuf::from(OsString::from_wide(&path[..n])))}
+// Modern Windows Shell browser. Both file and directory actions start
+// at This PC rather than remembering an unrelated previous dialog.
+#[derive(Clone,Copy)]
+enum PickKind{Folder,Archive,Chrome}
+unsafe fn pick_native(owner:HWND,kind:PickKind)->windows::core::Result<Option<PathBuf>>{
+    use windows::{core::{w,Error,HRESULT},Win32::{
+        Foundation::HWND as NativeHwnd,
+        System::Com::{CoCreateInstance,CLSCTX_INPROC_SERVER},
+        UI::Shell::{IFileOpenDialog,IShellItem,FileOpenDialog,FOLDERID_ComputerFolder,SHGetKnownFolderItem,KNOWN_FOLDER_FLAG,SIGDN_FILESYSPATH,
+            FOS_FORCEFILESYSTEM,FOS_PATHMUSTEXIST,FOS_FILEMUSTEXIST,FOS_PICKFOLDERS,FOS_NOCHANGEDIR,FOS_DONTADDTORECENT,
+            Common::COMDLG_FILTERSPEC}
+    }};
+    let dialog:IFileOpenDialog=CoCreateInstance(&FileOpenDialog,None,CLSCTX_INPROC_SERVER)?;
+    let options=dialog.GetOptions()?|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_NOCHANGEDIR|FOS_DONTADDTORECENT;
+    match kind{
+        PickKind::Folder=>{
+            dialog.SetOptions(options|FOS_PICKFOLDERS)?;
+            dialog.SetTitle(w!("FileLock — Chọn thư mục"))?;
+            dialog.SetOkButtonLabel(w!("Chọn thư mục"))?;
+        }
+        PickKind::Archive=>{
+            dialog.SetOptions(options|FOS_FILEMUSTEXIST)?;
+            dialog.SetFileTypes(&[COMDLG_FILTERSPEC{pszName:w!("FileLock (*.lock)"),pszSpec:w!("*.lock")}])?;
+            dialog.SetTitle(w!("FileLock — Chọn tệp .lock"))?;
+            dialog.SetOkButtonLabel(w!("Chọn tệp .lock"))?;
+        }
+        PickKind::Chrome=>{
+            dialog.SetOptions(options|FOS_FILEMUSTEXIST)?;
+            dialog.SetFileTypes(&[COMDLG_FILTERSPEC{pszName:w!("Google Chrome (chrome.exe)"),pszSpec:w!("chrome.exe")}])?;
+            dialog.SetTitle(w!("FileLock — Chọn ứng dụng Chrome"))?;
+        }
+    }
+    let computer:IShellItem=SHGetKnownFolderItem(&FOLDERID_ComputerFolder,KNOWN_FOLDER_FLAG(0),None)?;
+    dialog.SetFolder(&computer)?;
+    if let Err(e)=dialog.Show(Some(NativeHwnd(owner))){
+        if e.code()==HRESULT(0x800704c7u32 as i32){return Ok(None);}
+        return Err(e);
+    }
+    let item=dialog.GetResult()?;
+    let raw=item.GetDisplayName(SIGDN_FILESYSPATH)?;
+    if raw.0.is_null(){return Err(Error::from_hresult(HRESULT(0x80004005u32 as i32)));}
+    let path=PathBuf::from(OsString::from_wide(raw.as_wide()));
+    CoTaskMemFree(raw.0.cast());
+    let valid=path.is_absolute()&&match kind{
+        PickKind::Folder=>path.is_dir(),
+        PickKind::Archive=>path.is_file()&&path.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")),
+        PickKind::Chrome=>path.is_file()&&path.file_name().is_some_and(|x|x.eq_ignore_ascii_case("chrome.exe"))
+    };
+    if !valid{return Err(Error::from_hresult(HRESULT(0x80070057u32 as i32)));}
+    Ok(Some(path))
+}
 fn app_mut<T>(f:impl FnOnce(&mut App)->T)->Option<T>{APP.with(|a|{let mut b=a.try_borrow_mut().ok()?;b.as_mut().map(f)})}
 unsafe fn command(hwnd:HWND,id:i32){
-    if [BROWSE,BROWSE_ARCHIVE,BROWSE_PROFILE,BROWSE_CHROME].contains(&id){if app_mut(|a|a.busy).unwrap_or(true){return;}let picked=match id{BROWSE|BROWSE_PROFILE=>pick_folder(hwnd),BROWSE_ARCHIVE=>pick_file(hwnd,false),_=>pick_file(hwnd,true)};if let Some(path)=picked{app_mut(|a|{let field=match id{BROWSE|BROWSE_ARCHIVE=>ID_FOLDER,BROWSE_PROFILE=>ID_PROFILE,_=>ID_CHROME};let wide:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).chain(Some(0)).collect();SetWindowTextW(a.control(field),wide.as_ptr());if field==ID_FOLDER{a.pending_pw=None;a.pending_change=None;set_text(a.control(ID_PW),"");}a.refresh();if field==ID_FOLDER{a.reattach_protection();}});}return;}
+    if [BROWSE,BROWSE_ARCHIVE,BROWSE_PROFILE,BROWSE_CHROME].contains(&id){if app_mut(|a|a.busy).unwrap_or(true){return;}let kind=match id{BROWSE|BROWSE_PROFILE=>PickKind::Folder,BROWSE_ARCHIVE=>PickKind::Archive,_=>PickKind::Chrome};let picked=match pick_native(hwnd,kind){Ok(v)=>v,Err(e)=>{app_mut(|a|a.log(&format!("Không mở được hộp thoại hoặc đường dẫn không hợp lệ: {e}")));return;}};if let Some(path)=picked{app_mut(|a|{let field=match id{BROWSE|BROWSE_ARCHIVE=>ID_FOLDER,BROWSE_PROFILE=>ID_PROFILE,_=>ID_CHROME};let wide:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).chain(Some(0)).collect();SetWindowTextW(a.control(field),wide.as_ptr());if field==ID_FOLDER{a.pending_pw=None;a.pending_change=None;set_text(a.control(ID_PW),"");}a.refresh();if field==ID_FOLDER{a.reattach_protection();}});}return;}
     app_mut(|a|match id{REFRESH=>{a.refresh();a.reattach_protection();},CLEAR=>{a.logs.clear();set_text(a.control(ID_LOG),"");a.footer="Sẵn sàng".into();InvalidateRect(hwnd,null(),0);},SHOW=>{a.show_pw=!a.show_pw;SendMessageW(a.control(ID_PW),EM_SETPASSWORDCHAR,if a.show_pw{0}else{0x2022},0);InvalidateRect(a.control(ID_PW),null(),1);set_text(a.control(SHOW),if a.show_pw{"ẨN"}else{"HIỆN"});},CHANGE=>a.change_password(),FORGET=>a.forget_password(),LAUNCH=>a.launch_chrome(),CACHE=>a.clean_cache(),LOCK|UNLOCK|VERIFY=>a.operation(id),OPEN=>{let p=a.path(ID_FOLDER);if p.is_dir()&&p.is_absolute(){let path:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain(Some(0)).collect();let ret=ShellExecuteW(hwnd,wide("open").as_ptr(),path.as_ptr(),null(),null(),SW_SHOWNORMAL);if ret as usize<=32{a.log("Không mở được thư mục.");}}else{a.log("Hãy chọn thư mục hiện có.");}},_=>{}});
 }
 unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
