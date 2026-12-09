@@ -19,10 +19,10 @@ unsafe fn get_text(h:HWND)->Vec<u16>{let n=GetWindowTextLengthW(h).max(0) as usi
 unsafe fn set_text(h:HWND,s:&str){SetWindowTextW(h,wide(s).as_ptr());}
 unsafe fn child(h:HWND,class:&str,text:&str,style:u32,id:i32)->HWND{CreateWindowExW(0,wide(class).as_ptr(),wide(text).as_ptr(),WS_CHILD|WS_VISIBLE|style,0,0,1,1,h,id as usize as HMENU,GetModuleHandleW(null()),null())}
 unsafe fn scale(h:HWND)->f32{let dpi=GetDpiForWindow(h);if dpi==0{1.0}else{dpi as f32/96.}}
-// Single-line EDIT aligns horizontally, but Windows positions its text at
-// the top of a tall client area. Keep the original outer box and center
-// a native one-line client area inside it. Native text/IME/caret/password
-// behavior is retained; the added vertical padding is nonclient area.
+// Tk Entry has one flat highlight border. Draw that border and background
+// on the canvas, and place a borderless native single-line EDIT inside it.
+// Do not alter WM_NCCALCSIZE/WM_NCPAINT: native EDIT must not paint any
+// second border around the shorter line-height client area.
 fn centered_insets(height:i32,line:i32)->(i32,i32){
     let spare=height.saturating_sub(line.max(1)).max(0);
     (spare/2,spare-spare/2)
@@ -31,73 +31,73 @@ unsafe fn edit_line_height(hwnd:HWND)->i32{
     let dc=GetDC(hwnd);if dc.is_null(){return px(20,scale(hwnd)).max(1);}
     let f=SendMessageW(hwnd,WM_GETFONT,0,0)as HFONT;
     let old=if f.is_null(){null_mut()}else{SelectObject(dc,f)};
-    let mut tm:TEXTMETRICW=std::mem::zeroed();
-    let ok=GetTextMetricsW(dc,&mut tm)!=0;
+    let mut tm:TEXTMETRICW=std::mem::zeroed();let ok=GetTextMetricsW(dc,&mut tm)!=0;
     if !old.is_null(){SelectObject(dc,old);}ReleaseDC(hwnd,dc);
-    // Preserve the EDIT control's own small internal text/caret padding.
-    if ok{tm.tmHeight+px(4,scale(hwnd)).max(2)}else{px(20,scale(hwnd)).max(1)}
+    if ok{tm.tmHeight+px(2,scale(hwnd)).max(1)}else{px(20,scale(hwnd)).max(1)}
 }
-unsafe fn paint_edit_padding(hwnd:HWND){
-    let mut outer:RECT=std::mem::zeroed();let mut client:RECT=std::mem::zeroed();
-    if GetWindowRect(hwnd,&mut outer)==0||GetClientRect(hwnd,&mut client)==0{return;}
-    let mut origin=POINT{x:0,y:0};if ClientToScreen(hwnd,&mut origin)==0{return;}
-    let x=origin.x-outer.left;let y=origin.y-outer.top;
-    let width=outer.right-outer.left;let height=outer.bottom-outer.top;
-    let dpi=GetDpiForWindow(hwnd).max(96);
-    let bx=GetSystemMetricsForDpi(SM_CXBORDER,dpi).max(1);
-    let by=GetSystemMetricsForDpi(SM_CYBORDER,dpi).max(1);
-    let dc=GetWindowDC(hwnd);if dc.is_null(){return;}
-    // Do not repaint native text/caret, selection, or the original border.
-    ExcludeClipRect(dc,x,y,x+client.right,y+client.bottom);
-    if width>2*bx&&height>2*by{fill(dc,Rect::new(bx,by,width-2*bx,height-2*by),FIELD);}
-    ReleaseDC(hwnd,dc);
+fn inner_edit_rect(outer:Rect,line:i32,inset:i32)->Rect{
+    let inset=inset.max(1).min((outer.w.saturating_sub(1)/2).max(0)).min((outer.h.saturating_sub(1)/2).max(0));
+    let available=(outer.h-2*inset).max(1);
+    let line=line.clamp(1,available);
+    let (top,_)=centered_insets(available,line);
+    Rect::new(outer.x+inset,outer.y+inset+top,(outer.w-2*inset).max(1),line)
 }
-unsafe extern "system" fn centered_edit_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,id:usize,_data:usize)->LRESULT{
-    match msg{
-        WM_NCCALCSIZE if l!=0=>{
-            let result=DefSubclassProc(hwnd,msg,w,l);
-            let r=if w!=0{&mut (*(l as *mut NCCALCSIZE_PARAMS)).rgrc[0]}else{&mut *(l as *mut RECT)};
-            let (top,bottom)=centered_insets(r.bottom-r.top,edit_line_height(hwnd));
-            r.top+=top;r.bottom-=bottom;
-            if top!=0||bottom!=0{return 0;}return result;
-        },
-        WM_NCPAINT=>{let result=DefSubclassProc(hwnd,msg,w,l);paint_edit_padding(hwnd);return result;},
-        WM_SETFONT=>{
-            let result=DefSubclassProc(hwnd,msg,w,l);
-            SetWindowPos(hwnd,null_mut(),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
-            return result;
-        },
-        WM_NCLBUTTONDOWN if w==HTBORDER as usize=>{
-            // Clicking the vertical padding still focuses the actual EDIT
-            // and places the native caret at the clicked horizontal position.
-            if IsWindowEnabled(hwnd)!=0{
-                let mut pt=POINT{x:(l as i16)as i32,y:((l>>16)as i16)as i32};
-                let mut r:RECT=std::mem::zeroed();GetClientRect(hwnd,&mut r);
-                if ScreenToClient(hwnd,&mut pt)!=0&&pt.x>=0&&pt.x<r.right&&r.bottom>0{
-                    let y=pt.y.clamp(0,r.bottom-1);
-                    SetFocus(hwnd);let mouse=(pt.x as u16 as u32)|((y as u16 as u32)<<16);
-                    SendMessageW(hwnd,WM_LBUTTONDOWN,1,mouse as isize);return 0;
-                }
-            }
-        },
-        WM_NCDESTROY=>{RemoveWindowSubclass(hwnd,Some(centered_edit_proc),id);},
-        _=>{}
+unsafe fn centered_edit_rect(hwnd:HWND,outer:Rect)->Rect{
+    inner_edit_rect(outer,edit_line_height(hwnd),px(1,scale(hwnd)))
+}
+unsafe fn init_flat_edit(hwnd:HWND){
+    // Match Tk's small left/right inner padding, without adding a border.
+    let margin=px(2,scale(hwnd)).max(1) as isize;
+    SendMessageW(hwnd,EM_SETMARGINS,3,margin|(margin<<16));
+}
+fn scaled_rect(r:Rect,s:f32,offset:i32)->Rect{
+    Rect::new(px(r.x,s),offset+px(r.y,s),px(r.w,s),px(r.h,s))
+}
+fn main_edit_boxes(l:Layout)->[(i32,Rect);4]{
+    let x=l.right+21;let width=l.rw-137;
+    [(ID_FOLDER,Rect::new(x,191,width,39)),(ID_PW,Rect::new(x,388,width,37)),
+     (ID_PROFILE,Rect::new(x,621,width,36)),(ID_CHROME,Rect::new(x,698,width,36))]
+}
+unsafe fn draw_edit_box(dc:HDC,r:Rect,edit:HWND,s:f32){
+    if r.w<=0||r.h<=0{return;}
+    let edge=if !edit.is_null()&&GetFocus()==edit&&IsWindowEnabled(edit)!=0{ACCENT}else{BORDER};
+    let stroke=px(1,s).max(1).min(r.w).min(r.h);
+    fill(dc,r,edge);
+    if r.w>stroke*2&&r.h>stroke*2{
+        fill(dc,Rect::new(r.x+stroke,r.y+stroke,r.w-stroke*2,r.h-stroke*2),FIELD);
     }
-    DefSubclassProc(hwnd,msg,w,l)
 }
-unsafe fn center_edit(hwnd:HWND){
-    if SetWindowSubclass(hwnd,Some(centered_edit_proc),1,0)!=0{
-        SetWindowPos(hwnd,null_mut(),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
-    }
+fn rect_contains(r:Rect,x:i32,y:i32)->bool{
+    x>=r.x&&y>=r.y&&x<r.x.saturating_add(r.w)&&y<r.y.saturating_add(r.h)
+}
+unsafe fn focus_edit_padding(parent:HWND,edit:HWND,l:LPARAM){
+    if edit.is_null()||IsWindowEnabled(edit)==0{return;}
+    let mut pt=POINT{x:(l as i16)as i32,y:((l>>16)as i16)as i32};
+    if ClientToScreen(parent,&mut pt)==0||ScreenToClient(edit,&mut pt)==0{return;}
+    let mut r:RECT=std::mem::zeroed();if GetClientRect(edit,&mut r)==0||r.right<=0||r.bottom<=0{return;}
+    // Forward clicks in the painted padding to the real editor; native
+    // selection, caret positioning, capture and IME remain in charge.
+    SetFocus(edit);
+    let x=pt.x.clamp(0,r.right-1);let y=pt.y.clamp(0,r.bottom-1);
+    SendMessageW(edit,WM_LBUTTONDOWN,1,((x as u16 as u32)|((y as u16 as u32)<<16))as isize);
 }
 #[cfg(test)]
 mod center_edit_tests{
-    use super::centered_insets;
+    use super::*;
     #[test]fn vertical_padding_is_balanced(){
         assert_eq!(centered_insets(37,20),(8,9));
         assert_eq!(centered_insets(36,20),(8,8));
         assert_eq!(centered_insets(18,20),(0,0));
         assert_eq!(centered_insets(54,30),(12,12));
+    }
+    #[test]fn editor_has_one_outer_border_and_balanced_padding(){
+        for (height,line,inset) in [(39,19,1),(37,19,1),(36,19,1),(59,28,2),(3,20,1)]{
+            let outer=Rect::new(10,20,335,height);let inner=inner_edit_rect(outer,line,inset);
+            let top=inner.y-outer.y;let bottom=outer.y+outer.h-inner.y-inner.h;
+            assert!(top>=1&&bottom>=1&&(top-bottom).abs()<=1);
+            assert!(inner.x>outer.x&&inner.x+inner.w<outer.x+outer.w);
+            assert!(inner.h>=1);
+        }
     }
 }
 fn custom()->bool{CUSTOM.with(|c|c.get())}
@@ -109,7 +109,7 @@ impl App{
     unsafe fn new(hwnd:HWND,icon:HICON)->Self{
         let font=font(14,false,scale(hwnd));
         let mut a=Self{hwnd,controls:vec![],font,log_font:null_mut(),log_scroll:(-1,-1,-1),label_fonts:BTreeMap::new(),scene:None,frame:None,particles:crate::renderer::Particles::new(),header:crate::renderer::header_rgba(),last_motion:Instant::now(),hover:null_mut(),wheel_remainder:0,field:CreateSolidBrush(rgb(FIELD)),renderer:Renderer::new(),icon,scroll:0,moving:false,show_pw:false,busy:false,active_action:0,rx:None,guards:BTreeMap::new(),status:"● CHƯA CHỌN THƯ MỤC".into(),detail:"Chọn đường dẫn thư mục hoặc tệp .lock để kiểm tra.".into(),current:"Chưa chọn đường dẫn".into(),saved_label:"Chưa lưu mật khẩu".into(),saved_color:SOFT,path_dirty:None,footer:"Sẵn sàng".into(),logs:vec![],start:Instant::now(),force_gdi:std::env::args().any(|x|x=="--gdi")};
-        for (id,secret) in [(ID_FOLDER,false),(ID_PW,true),(ID_PROFILE,false),(ID_CHROME,false)]{let h=child(hwnd,"EDIT","",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL as u32|if secret{ES_PASSWORD as u32}else{0},id);SendMessageW(h,EM_SETLIMITTEXT,if secret{1024}else{32767},0);a.add(id,h);center_edit(h);}
+        for (id,secret) in [(ID_FOLDER,false),(ID_PW,true),(ID_PROFILE,false),(ID_CHROME,false)]{let h=child(hwnd,"EDIT","",WS_TABSTOP|ES_AUTOHSCROLL as u32|if secret{ES_PASSWORD as u32}else{0},id);SendMessageW(h,EM_SETLIMITTEXT,if secret{1024}else{32767},0);a.add(id,h);init_flat_edit(h);}
         let h=child(hwnd,"EDIT","",WS_BORDER|ES_MULTILINE as u32|ES_AUTOVSCROLL as u32|ES_READONLY as u32,ID_LOG);a.add(ID_LOG,h);
         SendMessageW(h,EM_SETMARGINS,3,((px(9,scale(hwnd))as isize)<<16)|px(9,scale(hwnd))as isize);
         a.log_font=log_font(scale(hwnd));if !a.log_font.is_null(){SendMessageW(h,WM_SETFONT,a.log_font as usize,0);}
@@ -196,8 +196,8 @@ impl App{
         }
     }
     unsafe fn layout(&mut self){if IsIconic(self.hwnd)!=0{return;}let mut r:RECT=std::mem::zeroed();GetClientRect(self.hwnd,&mut r);let s=scale(self.hwnd);let top=if custom(){px(34,s)}else{0};let l=Layout::new((r.right as f32/s).round() as i32);let full=px(HEIGHT,s)+top;self.scroll=self.scroll.clamp(0,(full-r.bottom).max(0));
-        let x=l.left;let p=x+21;let rgt=l.right;let q=rgt+21;let lw=l.lw;let rw=l.rw;let placements=[(OPEN,Rect::new(p-3,386,lw-36,36)),(LOCK,Rect::new(p-3,432,lw-36,36)),(REFRESH,Rect::new(p-3,478,lw-36,36)),(CLEAR,Rect::new(x+lw-116,640,96,23)),(ID_LOG,Rect::new(p-3,669,lw-51,193)),(LOG_BAR,Rect::new(x+lw-37,669,15,193)),(ID_FOLDER,Rect::new(q,191,rw-137,39)),(BROWSE,Rect::new(rgt+rw-94,191,74,39)),(CHANGE,Rect::new(rgt+rw-254,323,136,31)),(FORGET,Rect::new(rgt+rw-110,323,90,31)),(ID_PW,Rect::new(q,388,rw-137,37)),(SHOW,Rect::new(rgt+rw-94,388,74,37)),(UNLOCK,Rect::new(q,465,rw-42,37)),(ID_PROFILE,Rect::new(q,621,rw-137,36)),(BROWSE_PROFILE,Rect::new(rgt+rw-94,621,74,36)),(ID_CHROME,Rect::new(q,698,rw-137,36)),(BROWSE_CHROME,Rect::new(rgt+rw-94,698,74,36)),(AUTO,Rect::new(q,747,rw-42,24)),(CACHE,Rect::new(rgt+rw-140,773,119,27)),(LAUNCH,Rect::new(q,841,rw-42,37))];
-        let mut defer=BeginDeferWindowPos(placements.len() as i32);for (id,b) in placements {let h=self.control(id);let xx=px(b.x,s);let yy=top+px(b.y,s)-self.scroll;let ww=px(b.w,s);let hh=px(b.h,s);if custom(){ShowWindow(h,if yy<top{SW_HIDE}else{SW_SHOWNA});}if !defer.is_null(){defer=DeferWindowPos(defer,h,null_mut(),xx,yy,ww,hh,SWP_NOZORDER|SWP_NOACTIVATE);}else{MoveWindow(h,xx,yy,ww,hh,1);}}if !defer.is_null(){EndDeferWindowPos(defer);}InvalidateRect(self.hwnd,null(),0);
+        let x=l.left;let p=x+21;let rgt=l.right;let q=rgt+21;let lw=l.lw;let rw=l.rw;let placements=[(OPEN,Rect::new(p-3,386,lw-36,36)),(LOCK,Rect::new(p-3,432,lw-36,36)),(REFRESH,Rect::new(p-3,478,lw-36,36)),(CLEAR,Rect::new(x+lw-116,640,96,23)),(ID_LOG,Rect::new(p-3,669,lw-51,193)),(LOG_BAR,Rect::new(x+lw-37,669,15,193)),(BROWSE,Rect::new(rgt+rw-94,191,74,39)),(CHANGE,Rect::new(rgt+rw-254,323,136,31)),(FORGET,Rect::new(rgt+rw-110,323,90,31)),(SHOW,Rect::new(rgt+rw-94,388,74,37)),(UNLOCK,Rect::new(q,465,rw-42,37)),(BROWSE_PROFILE,Rect::new(rgt+rw-94,621,74,36)),(BROWSE_CHROME,Rect::new(rgt+rw-94,698,74,36)),(AUTO,Rect::new(q,747,rw-42,24)),(CACHE,Rect::new(rgt+rw-140,773,119,27)),(LAUNCH,Rect::new(q,841,rw-42,37))];
+        let mut defer=BeginDeferWindowPos(placements.len() as i32+4);for (id,b) in placements.into_iter().chain(main_edit_boxes(l)) {let h=self.control(id);let outer=scaled_rect(b,s,top-self.scroll);let inner=if [ID_FOLDER,ID_PW,ID_PROFILE,ID_CHROME].contains(&id){centered_edit_rect(h,outer)}else{outer};let (xx,yy,ww,hh)=(inner.x,inner.y,inner.w,inner.h);if custom(){ShowWindow(h,if outer.y<top{SW_HIDE}else{SW_SHOWNA});}if !defer.is_null(){defer=DeferWindowPos(defer,h,null_mut(),xx,yy,ww,hh,SWP_NOZORDER|SWP_NOACTIVATE);}else{MoveWindow(h,xx,yy,ww,hh,1);}}if !defer.is_null(){EndDeferWindowPos(defer);}InvalidateRect(self.hwnd,null(),0);
     }
     unsafe fn read_password(&mut self)->Option<Zeroizing<Vec<u8>>>{
         let h=self.control(ID_PW);let mut raw=Zeroizing::new(get_text(h));let decoded=String::from_utf16(&raw);raw.zeroize();set_text(h,"");SendMessageW(h,EM_EMPTYUNDOBUFFER,0,0);if self.show_pw{self.show_pw=false;SendMessageW(h,EM_SETPASSWORDCHAR,0x2022,0);set_text(self.control(SHOW),"HIỆN");InvalidateRect(h,null(),1);}
@@ -417,6 +417,7 @@ impl App{
         if let Some(header)=&self.header{
             crate::renderer::overlay_rgba(pixels,w,h,px(25,s),top+px(21,s)-self.scroll,px(56,s),px(56,s),header,56,56);
         }else{DrawIconEx(mem,px(25,s),top+px(21,s)-self.scroll,self.icon,px(56,s),px(56,s),0,null_mut(),DI_NORMAL);}
+        for (id,r) in main_edit_boxes(l){draw_edit_box(mem,scaled_rect(r,s,top-self.scroll),self.control(id),s);}
         let p=l.left+21;let q=l.right+21;
         for y in [527,625]{fill(mem,Rect::new(px(p-3,s),top+px(y,s)-self.scroll,px(l.lw-36,s),1),BORDER);}
         let status_color=if self.status=="● ĐÃ MỞ KHÓA"{GREEN}else if self.status=="● ĐÃ KHÓA"{ORANGE}else if self.status=="● CẦN KIỂM TRA"||self.status=="● KHÔNG KHẢ DỤNG"{RED}else{SOFT};
@@ -647,10 +648,11 @@ unsafe fn password_dialog_proc_inner(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->isize
         let change=matches!(st.mode,PasswordMode::Change);
         let entry_width=if change{width-52}else{width-124};
         for (idx,(_,y)) in st.mode.fields().iter().enumerate(){
-            let h=child(hwnd,"EDIT","",WS_TABSTOP|WS_BORDER|ES_PASSWORD as u32|ES_AUTOHSCROLL as u32,401+idx as i32);
+            let h=child(hwnd,"EDIT","",WS_TABSTOP|ES_PASSWORD as u32|ES_AUTOHSCROLL as u32,401+idx as i32);
             if h.is_null(){EndDialog(hwnd,0);return 1;}
-            SendMessageW(h,WM_SETFONT,st.font as usize,0);SendMessageW(h,EM_SETLIMITTEXT,1024,0);SendMessageW(h,EM_SETPASSWORDCHAR,0x2022,0);center_edit(h);
-            MoveWindow(h,px(if change{26}else{28},sc),px(*y,sc),px(entry_width,sc),px(if change{36}else{38},sc),1);st.entries.push(h);
+            SendMessageW(h,WM_SETFONT,st.font as usize,0);SendMessageW(h,EM_SETLIMITTEXT,1024,0);SendMessageW(h,EM_SETPASSWORDCHAR,0x2022,0);init_flat_edit(h);
+            let outer=scaled_rect(Rect::new(if change{26}else{28},*y,entry_width,if change{36}else{38}),sc,0);
+            let inner=centered_edit_rect(h,outer);MoveWindow(h,inner.x,inner.y,inner.w,inner.h,1);st.entries.push(h);
         }
         let (tx,ty,tw)=if change{(26,height-62,78)}else{(width-88,st.mode.fields()[0].1,52)};
         let buttons=[(404,"HIỆN",tx,ty,tw),(IDOK,if change{"ĐỔI MẬT KHẨU"}else{"OK"},if change{200}else{width-180},if change{height-62}else{height-56},if change{158}else{70}),(IDCANCEL,"HỦY",if change{368}else{width-98},if change{height-62}else{height-56},if change{86}else{70})];
@@ -674,6 +676,8 @@ unsafe fn password_dialog_proc_inner(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->isize
             let change=matches!(st.mode,PasswordMode::Change);let left=if change{26}else{28};draw_label(dc,Rect::new(px(left,sc),px(if change{24}else{22},sc),px(width-2*left,sc),px(30,sc)),st.mode.title(),title,WHITE);DeleteObject(title);
             draw_label(dc,Rect::new(px(left,sc),px(if change{58}else{50},sc),px(width-2*left,sc),px(48,sc)),st.mode.body(),st.font,MUTED);
             for &(label,y) in st.mode.fields(){let ly=if change{y-22}else if matches!(st.mode,PasswordMode::Unlock){82}else{y-16};draw_label(dc,Rect::new(px(left,sc),px(ly,sc),px(width-2*left,sc),px(20,sc)),label,st.font,SOFT);}
+            let entry_width=if change{width-52}else{width-124};
+            for (idx,&(_,y)) in st.mode.fields().iter().enumerate(){if let Some(&h)=st.entries.get(idx){draw_edit_box(dc,scaled_rect(Rect::new(left,y,entry_width,if change{36}else{38}),sc,0),h,sc);}}
             let ey=match st.mode{PasswordMode::Create=>202,PasswordMode::Unlock=>154,PasswordMode::Change=>296};
             draw_label(dc,Rect::new(px(28,sc),px(ey,sc),px(width-56,sc),px(40,sc)),&st.error,st.font,RED);
             EndPaint(hwnd,&ps);return 1;
@@ -687,8 +691,19 @@ unsafe fn password_dialog_proc_inner(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->isize
             crate::renderer::horizontal_gradient(d.hDC,Rect::new(r.left,r.top,r.right-r.left,r.bottom-r.top),blend(bg,WHITE,0.07),blend(bg,BG,0.15));
             let mut rr=r;let old=SelectObject(d.hDC,st.font);SetBkMode(d.hDC,TRANSPARENT as i32);SetTextColor(d.hDC,rgb(if base==ACCENT{BG}else{WHITE}));let t=get_text(d.hwndItem);DrawTextW(d.hDC,t.as_ptr() as *mut u16,t.len()as i32,&mut rr,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);SelectObject(d.hDC,old);if d.itemState&ODS_FOCUS!=0{DrawFocusRect(d.hDC,&rr);}return 1;
         },
+        WM_LBUTTONDOWN=>{
+            let sc=scale(hwnd);let (width,_)=st.mode.geometry();let change=matches!(st.mode,PasswordMode::Change);
+            let x=(l as i16)as i32;let y=((l>>16)as i16)as i32;
+            let entry_width=if change{width-52}else{width-124};
+            let target=st.mode.fields().iter().enumerate().find_map(|(i,&(_,ey))|{
+                let r=scaled_rect(Rect::new(if change{26}else{28},ey,entry_width,if change{36}else{38}),sc,0);
+                if rect_contains(r,x,y){st.entries.get(i).copied()}else{None}
+            });
+            if let Some(h)=target{focus_edit_padding(hwnd,h,l);return 1;}
+        },
         WM_COMMAND=>{
-            let id=(w&0xffff)as i32;
+            let id=(w&0xffff)as i32;let notification=(w>>16)&0xffff;
+            if (401..=403).contains(&id)&&(notification==EN_SETFOCUS as usize||notification==EN_KILLFOCUS as usize){InvalidateRect(hwnd,null(),0);return 1;}
             if id==404{st.visible=!st.visible;for &h in &st.entries{SendMessageW(h,EM_SETPASSWORDCHAR,if st.visible{0}else{0x2022},0);InvalidateRect(h,null(),1);}set_text(GetDlgItem(hwnd,404),if st.visible{"ẨN"}else{"HIỆN"});return 1;}
             if id==IDCANCEL{clear_password_entries(st);EndDialog(hwnd,0);return 1;}
             if id==IDOK{
@@ -876,7 +891,7 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
         WM_ENTERSIZEMOVE=>{app_mut(|a|a.moving=true);return 0;},
         WM_EXITSIZEMOVE=>{app_mut(|a|{a.moving=false;a.last_motion=Instant::now();a.layout();});return 0;},
         WM_SIZE=>{if w!=SIZE_MINIMIZED as usize{app_mut(|a|{a.last_motion=Instant::now();a.layout();});}return 0;},
-        WM_DPICHANGED=>{let r=&*(l as *const RECT);SetWindowPos(hwnd,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);app_mut(|a|{let f=font(14,false,scale(hwnd));for (_,h) in &a.controls{SendMessageW(*h,WM_SETFONT,f as usize,1);}let old=a.font;a.font=f;DeleteObject(old);let old_log=a.log_font;a.log_font=log_font(scale(hwnd));if !a.log_font.is_null(){SendMessageW(a.control(ID_LOG),WM_SETFONT,a.log_font as usize,1);}if !old_log.is_null(){DeleteObject(old_log);}for (_,font) in std::mem::take(&mut a.label_fonts){DeleteObject(font);}a.scene=None;a.frame=None;a.layout();});return 0;},
+        WM_DPICHANGED=>{let r=&*(l as *const RECT);SetWindowPos(hwnd,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);app_mut(|a|{let f=font(14,false,scale(hwnd));for (id,h) in &a.controls{SendMessageW(*h,WM_SETFONT,f as usize,1);if [ID_FOLDER,ID_PW,ID_PROFILE,ID_CHROME].contains(id){init_flat_edit(*h);}}let old=a.font;a.font=f;DeleteObject(old);let old_log=a.log_font;a.log_font=log_font(scale(hwnd));if !a.log_font.is_null(){SendMessageW(a.control(ID_LOG),WM_SETFONT,a.log_font as usize,1);}if !old_log.is_null(){DeleteObject(old_log);}for (_,font) in std::mem::take(&mut a.label_fonts){DeleteObject(font);}a.scene=None;a.frame=None;a.layout();});return 0;},
         WM_VSCROLL|WM_MOUSEWHEEL=>{app_mut(|a|{a.last_motion=Instant::now();let s=scale(hwnd);if msg==WM_MOUSEWHEEL{let delta=((w>>16)as i16 as i32)+a.wheel_remainder;let ticks=delta/120;a.wheel_remainder=delta%120;a.scroll=a.scroll.saturating_sub(ticks*px(60,s));}else{match w as u16 as i32{SB_LINEUP=>a.scroll-=px(40,s),SB_LINEDOWN=>a.scroll+=px(40,s),SB_PAGEUP=>a.scroll-=px(350,s),SB_PAGEDOWN=>a.scroll+=px(350,s),SB_TOP=>a.scroll=0,SB_BOTTOM=>a.scroll=i32::MAX,SB_THUMBTRACK|SB_THUMBPOSITION=>{let mut si:SCROLLINFO=std::mem::zeroed();si.cbSize=std::mem::size_of::<SCROLLINFO>() as u32;si.fMask=SIF_TRACKPOS;if GetScrollInfo(hwnd,SB_VERT,&mut si)!=0{a.scroll=si.nTrackPos;}},_=>{}}}a.layout();});return 0;},
         WM_ERASEBKGND=>return 1,
         WM_PAINT=>{let mut ps:PAINTSTRUCT=std::mem::zeroed();let dc=BeginPaint(hwnd,&mut ps);let _=app_mut(|a|a.paint(dc));EndPaint(hwnd,&ps);return 0;},
@@ -893,7 +908,16 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             }return 0;
         }},
         WM_DRAWITEM=>{if l!=0{let d=&*(l as *const DRAWITEMSTRUCT);if d.CtlType==ODT_BUTTON{draw_button(d);return 1;}}},
-        WM_COMMAND=>{let id=(w&0xffff)as i32;let notification=(w>>16)&0xffff;if id==ID_FOLDER&&notification==EN_CHANGE as usize{app_mut(|a|if !a.busy{set_text(a.control(ID_PW),"");SendMessageW(a.control(ID_PW),EM_EMPTYUNDOBUFFER,0,0);a.show_pw=false;SendMessageW(a.control(ID_PW),EM_SETPASSWORDCHAR,0x2022,0);set_text(a.control(SHOW),"HIỆN");a.saved_label="Đang kiểm tra…".into();a.saved_color=SOFT;a.path_dirty=Some(Instant::now());for id in [OPEN,LOCK,UNLOCK,VERIFY,CHANGE,FORGET]{EnableWindow(a.control(id),0);}InvalidateRect(hwnd,null(),0);});}else if notification==BN_CLICKED as usize{command(hwnd,id);}return 0;},
+        WM_LBUTTONDOWN=>{
+            let x=(l as i16)as i32;let y=((l>>16)as i16)as i32;
+            let target=app_mut(|a|{let s=scale(hwnd);let top=if custom(){px(34,s)}else{0};let mut r:RECT=std::mem::zeroed();GetClientRect(hwnd,&mut r);
+                let layout=Layout::new((r.right as f32/s).round()as i32);
+                if y<top{return None;}
+                main_edit_boxes(layout).into_iter().find_map(|(id,r)|if rect_contains(scaled_rect(r,s,top-a.scroll),x,y){Some(a.control(id))}else{None})
+            }).flatten();
+            if let Some(h)=target{focus_edit_padding(hwnd,h,l);return 0;}
+        },
+        WM_COMMAND=>{let id=(w&0xffff)as i32;let notification=(w>>16)&0xffff;if [ID_FOLDER,ID_PW,ID_PROFILE,ID_CHROME].contains(&id)&&(notification==EN_SETFOCUS as usize||notification==EN_KILLFOCUS as usize){InvalidateRect(hwnd,null(),0);return 0;}if id==ID_FOLDER&&notification==EN_CHANGE as usize{app_mut(|a|if !a.busy{set_text(a.control(ID_PW),"");SendMessageW(a.control(ID_PW),EM_EMPTYUNDOBUFFER,0,0);a.show_pw=false;SendMessageW(a.control(ID_PW),EM_SETPASSWORDCHAR,0x2022,0);set_text(a.control(SHOW),"HIỆN");a.saved_label="Đang kiểm tra…".into();a.saved_color=SOFT;a.path_dirty=Some(Instant::now());for id in [OPEN,LOCK,UNLOCK,VERIFY,CHANGE,FORGET]{EnableWindow(a.control(id),0);}InvalidateRect(hwnd,null(),0);});}else if notification==BN_CLICKED as usize{command(hwnd,id);}return 0;},
         WM_TIMER if w==TIMER=>{app_mut(|a|a.tick());return 0;},
         WM_CLOSE=>{if MODAL.with(|m|m.get()){return 0;}if app_mut(|a|a.busy).unwrap_or(true){themed_message(hwnd,wide("Đang xử lý dữ liệu, hãy chờ thao tác kết thúc.").as_ptr(),wide("FileLock").as_ptr(),MB_OK|MB_ICONINFORMATION);return 0;}if let Some(Err(e))=app_mut(|a|a.save_ui()){if themed_message(hwnd,wide(&format!("Không lưu được cấu hình: {e}\nVẫn thoát?")).as_ptr(),wide("FileLock").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES{return 0;}}DestroyWindow(hwnd);return 0;},
         WM_DESTROY=>{KillTimer(hwnd,TIMER);APP.with(|x|{if let Ok(mut b)=x.try_borrow_mut(){if let Some(mut a)=b.take(){DeleteObject(a.font);if !a.log_font.is_null(){DeleteObject(a.log_font);}for f in a.label_fonts.values(){DeleteObject(*f);}DeleteObject(a.field);}}});PostQuitMessage(0);return 0;},
