@@ -1,0 +1,88 @@
+//! Separate per-user password store. DPAPI binds each record to its path key.
+//! No import or mutation of legacy FileLock/settings.json. All file operations
+//! occur inside a checked private directory, serialized by an exclusive handle.
+use crate::{dpapi,win_fs};
+use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},os::windows::fs::OpenOptionsExt,path::{Path,PathBuf}};
+use zeroize::Zeroizing;
+const MAX_RECORD:u64=128*1024;
+const MAGIC:&[u8]=b"FileLock-Rust-password\0";
+fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
+fn key(path:&Path)->io::Result<String>{
+    use std::path::{Component,Prefix};
+    if !path.is_absolute()||!matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_)))||path.components().any(|c|matches!(c,Component::ParentDir)){return Err(invalid("Đường dẫn lưu mật khẩu không hợp lệ"));}
+    let mut p=path.to_path_buf();if p.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){p.set_extension("");}
+    if p.file_name().is_none(){return Err(invalid("Không lưu mật khẩu cho ổ đĩa gốc"));}
+    // Normalize only the drive letter. Preserve component case so a
+    // case-sensitive directory cannot accidentally share a saved password.
+    let s=p.to_str().ok_or_else(||invalid("Đường dẫn không phải Unicode"))?.replace('/',"\\");
+    let s=s.strip_prefix(r"\\?\").unwrap_or(&s);let mut s=s.to_owned();
+    if s.as_bytes().get(1)==Some(&b':'){s[..1].make_ascii_uppercase();}
+    if s.len()>65536{return Err(invalid("Đường dẫn quá dài"));}Ok(s)
+}
+fn record_name(k:&str)->String{let h=openssl::sha::sha256(k.as_bytes());format!("{}.dpapi",h.iter().map(|b|format!("{b:02x}")).collect::<String>())}
+fn pack(k:&str,password:&[u8])->io::Result<Zeroizing<Vec<u8>>>{
+    if password.is_empty()||password.len()>4096||std::str::from_utf8(password).is_err(){return Err(invalid("Mật khẩu không hợp lệ"));}
+    let mut b=Zeroizing::new(Vec::new());b.extend_from_slice(MAGIC);b.extend_from_slice(&(k.len() as u32).to_le_bytes());b.extend_from_slice(k.as_bytes());b.extend_from_slice(password);Ok(b)
+}
+fn unpack(k:&str,b:&[u8])->io::Result<Zeroizing<Vec<u8>>>{
+    let b=b.strip_prefix(MAGIC).ok_or_else(||invalid("Sai định dạng mật khẩu đã lưu"))?;
+    let len=b.get(..4).ok_or_else(||invalid("Mục mật khẩu bị cắt"))?;let n=u32::from_le_bytes(len.try_into().unwrap())as usize;
+    if n!=k.len()||b.get(4..4+n)!=Some(k.as_bytes()){return Err(invalid("Mật khẩu đã lưu không thuộc đường dẫn này"));}
+    let p=b.get(4+n..).ok_or_else(||invalid("Thiếu mật khẩu"))?;if p.is_empty()||p.len()>4096||std::str::from_utf8(p).is_err(){return Err(invalid("Mật khẩu đã lưu không hợp lệ"));}Ok(Zeroizing::new(p.to_vec()))
+}
+fn root()->io::Result<PathBuf>{let p=std::env::var_os("LOCALAPPDATA").ok_or_else(||invalid("Không tìm thấy LOCALAPPDATA"))?;Ok(PathBuf::from(p).join("FileLock-Rust-passwords"))}
+struct Store{root:PathBuf,_parents:Vec<File>,_dir:File,_lock:File}
+impl Store{
+    fn open(root:PathBuf)->io::Result<Self>{
+        let parent=root.parent().ok_or_else(||invalid("Thiếu thư mục cha settings"))?;
+        let parents=win_fs::pin_parents(parent)?;
+        let dir=match fs::symlink_metadata(&root){Ok(_)=>win_fs::open_private_dir(&root)?,Err(e) if e.kind()==io::ErrorKind::NotFound=>win_fs::private_dir(&root)?,Err(e)=>return Err(e)};
+        // Guard all cooperating processes. OPEN_REPARSE_POINT and inspect the
+        // actual opened file. No lock file is ever deleted or truncated.
+        let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).custom_flags(0x00200000).open(root.join("store.guard"))?;
+        win_fs::inspect_file(&lock)?;
+        Ok(Self{root,_parents:parents,_dir:dir,_lock:lock})
+    }
+    fn path(&self,k:&str)->PathBuf{self.root.join(record_name(k))}
+    fn read(&self,k:&str)->io::Result<Option<Zeroizing<Vec<u8>>>>{
+        let f=match win_fs::pin(&self.path(k),false){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e)};
+        if f.metadata()?.len()>MAX_RECORD{return Err(invalid("Mục mật khẩu quá lớn"));}
+        let mut b=Zeroizing::new(Vec::new());f.take(MAX_RECORD+1).read_to_end(&mut b)?;
+        if b.len()as u64>MAX_RECORD{return Err(invalid("Mục mật khẩu quá lớn"));}
+        let decoded=dpapi::unprotect(&b)?;Ok(Some(unpack(k,&decoded)?))
+    }
+    fn write(&self,k:&str,password:&[u8])->io::Result<()>{
+        let p=self.path(k);match fs::symlink_metadata(&p){Ok(_)=>{let _=win_fs::pin(&p,false)?;},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e)}
+        let blob=dpapi::protect(&pack(k,password)?)?;let mut r=[0u8;16];openssl::rand::rand_bytes(&mut r).map_err(io::Error::other)?;
+        let tmp=self.root.join(format!("pending-{}",r.iter().map(|b|format!("{b:02x}")).collect::<String>()));
+        let mut f=OpenOptions::new().write(true).create_new(true).share_mode(0).custom_flags(0x00200000).open(&tmp)?;
+        // Keep any interrupted temporary record encrypted with DPAPI; never
+        // truncate the active record before the new record is flushed.
+        f.write_all(&blob)?;f.sync_all()?;drop(f);fs::rename(&tmp,&p)?;
+        if self.read(k)?.as_ref().map(|x|x.as_slice())!=Some(password){return Err(invalid("Không xác minh được mật khẩu đã lưu"));}Ok(())
+    }
+    fn forget(&self,k:&str)->io::Result<()> {
+        let p=self.path(k);let f=match win_fs::pin(&p,false){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e)};drop(f);fs::remove_file(p)
+    }
+}
+fn open()->io::Result<Store>{Store::open(root()?)}
+pub fn load(path:&Path)->io::Result<Option<Zeroizing<Vec<u8>>>>{open()?.read(&key(path)?)}
+pub fn remember(path:&Path,password:&[u8])->io::Result<()>{open()?.write(&key(path)?,password)}
+pub fn forget(path:&Path)->io::Result<()>{open()?.forget(&key(path)?)}
+fn require_open(path:&Path)->io::Result<()> {
+    let p=PathBuf::from(key(path)?);let _parents=win_fs::pin_parents(p.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?)?;let _dir=win_fs::pin(&p,true)?;
+    for suffix in [".lock",".lock-recovery",".lock-journal"]{let mut name=p.as_os_str().to_os_string();name.push(suffix);match fs::symlink_metadata(PathBuf::from(name)){Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e),Ok(_)=>return Err(invalid("Phải mở khóa và xử lý bản phục hồi trước khi đổi mật khẩu"))}}
+    Ok(())
+}
+pub fn change(path:&Path,old:&[u8],new:&[u8])->io::Result<()> {
+    require_open(path)?;let k=key(path)?;let store=open()?;let saved=store.read(&k)?.ok_or_else(||invalid("Chưa có mật khẩu đã lưu"))?;
+    if saved.len()!=old.len()||!openssl::memcmp::eq(&saved,old){return Err(invalid("Mật khẩu hiện tại không đúng"));}
+    if new==old||std::str::from_utf8(new).map(|s|s.chars().count()).unwrap_or(0)<8{return Err(invalid("Mật khẩu mới phải khác mật khẩu cũ và dài ít nhất 8 ký tự"));}
+    require_open(path)?;store.write(&k,new)
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    #[test]fn key_suffix_and_case(){assert_eq!(key(Path::new(r"c:\Test\Folder.lock")).unwrap(),key(Path::new(r"C:\Test\Folder")).unwrap());assert_ne!(key(Path::new(r"C:\Test\Folder")).unwrap(),key(Path::new(r"C:\Test\folder")).unwrap());assert!(key(Path::new("relative")).is_err());}
+    #[test]fn bound_record(){let b=pack("path",b"some-password").unwrap();assert_eq!(unpack("path",&b).unwrap().as_slice(),b"some-password");assert!(unpack("other",&b).is_err());assert!(unpack("path",&b[..MAGIC.len()+2]).is_err());}
+    #[test]fn store_roundtrip(){let mut rnd=[0;16];openssl::rand::rand_bytes(&mut rnd).unwrap();let p=std::env::temp_dir().join(format!("filelock-pw-test-{}",rnd.iter().map(|x|format!("{x:02x}")).collect::<String>()));{let s=Store::open(p.clone()).unwrap();assert!(s.read("a").unwrap().is_none());s.write("a",b"test-password").unwrap();assert_eq!(s.read("a").unwrap().unwrap().as_slice(),b"test-password");assert!(Store::open(p.clone()).is_err());s.write("a",b"new-password").unwrap();assert_eq!(s.read("a").unwrap().unwrap().as_slice(),b"new-password");fs::copy(s.path("a"),s.path("b")).unwrap();assert!(s.read("b").is_err());s.forget("a").unwrap();assert!(s.read("a").unwrap().is_none());} {let s=Store::open(p.clone()).unwrap();assert!(s.read("a").unwrap().is_none());}fs::remove_dir_all(p).unwrap();}
+}

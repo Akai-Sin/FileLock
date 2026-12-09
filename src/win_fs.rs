@@ -25,19 +25,23 @@ pub fn rename_held(f:&File,dest:&Path)->io::Result<()> {
     #[cfg(windows)] {win::rename_held(f,dest)}
     #[cfg(not(windows))] {let _=(f,dest);Err(io::Error::new(io::ErrorKind::Unsupported,"Chỉ hỗ trợ publish trên Windows"))}
 }
+#[cfg(windows)]
 pub fn set_dir_time(path:&Path,time:std::time::SystemTime)->io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     let f=OpenOptions::new().access_mode(0x180).share_mode(3).custom_flags(0x02200000).open(path)?;
     check(&f.metadata()?,true)?; f.set_modified(time)
 }
 pub fn private_dir(path:&Path)->io::Result<File>{
-    #[cfg(windows)] {win::private_dir(path)}
+    #[cfg(windows)] {win::private_dir(path,true)}
     #[cfg(not(windows))] {let _=path;Err(io::Error::new(io::ErrorKind::Unsupported,"Cần NTFS DACL trên Windows"))}
 }
+#[cfg(windows)] pub(crate) fn open_private_dir(path:&Path)->io::Result<File>{win::private_dir(path,false)}
+#[cfg(windows)] pub(crate) fn delete_marker(f:&File)->io::Result<()> {win::delete_marker(f)}
+#[cfg(windows)] pub(crate) fn inspect_file(f:&File)->io::Result<()>{check(&f.metadata()?,false)?;win::inspect(f,false)}
 #[cfg(windows)] mod win {
     use super::*;
     use std::{ffi::c_void,os::windows::{ffi::{OsStrExt,OsStringExt},io::AsRawHandle},ptr::null_mut};
-    use windows_sys::Win32::{Foundation::{CloseHandle,LocalFree,HANDLE},Storage::FileSystem::{GetFileInformationByHandle,GetFileInformationByHandleEx,BY_HANDLE_FILE_INFORMATION,FileStreamInfo,CreateDirectoryW,SetFileInformationByHandle,FileRenameInfo,GetFinalPathNameByHandleW},Security::{GetTokenInformation,TokenUser,TOKEN_USER,TOKEN_QUERY,SECURITY_ATTRIBUTES,GetSecurityDescriptorDacl,GetSecurityDescriptorControl,EqualSid,ACL,Authorization::{ConvertSidToStringSidW,ConvertStringSecurityDescriptorToSecurityDescriptorW,GetSecurityInfo,SE_FILE_OBJECT}},System::Threading::{GetCurrentProcess,OpenProcessToken}};
+    use windows_sys::Win32::{Foundation::{CloseHandle,LocalFree,HANDLE},Storage::FileSystem::{GetFileInformationByHandle,GetFileInformationByHandleEx,BY_HANDLE_FILE_INFORMATION,FileStreamInfo,CreateDirectoryW,SetFileInformationByHandle,FileRenameInfo,FileDispositionInfo,FILE_DISPOSITION_INFO,GetFinalPathNameByHandleW},Security::{GetTokenInformation,TokenUser,TOKEN_USER,TOKEN_QUERY,SECURITY_ATTRIBUTES,GetSecurityDescriptorDacl,GetSecurityDescriptorControl,EqualSid,ACL,Authorization::{ConvertSidToStringSidW,ConvertStringSecurityDescriptorToSecurityDescriptorW,GetSecurityInfo,SE_FILE_OBJECT}},System::Threading::{GetCurrentProcess,OpenProcessToken}};
     struct Handle(HANDLE);impl Drop for Handle{fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
     struct Local(*mut c_void);impl Drop for Local{fn drop(&mut self){if !self.0.is_null(){unsafe{LocalFree(self.0);}}}}
     fn wide(p:&Path)->Vec<u16>{p.as_os_str().encode_wide().chain(Some(0)).collect()}
@@ -60,6 +64,12 @@ pub fn private_dir(path:&Path)->io::Result<File>{
             if next==0{break;} if next%8!=0||next<24+n||off+next+24>bytes.len(){return Err(invalid("Stream không hợp lệ"));}off+=next;
         }Ok(())
     }}
+    // Used only for our exclusive create-new diagnostic marker, never for
+    // user folders or archives. No recursive deletion.
+    pub fn delete_marker(f:&File)->io::Result<()>{unsafe{
+        let info=FILE_DISPOSITION_INFO{DeleteFile:1};
+        if SetFileInformationByHandle(f.as_raw_handle() as HANDLE,FileDispositionInfo,(&info as *const FILE_DISPOSITION_INFO).cast(),std::mem::size_of::<FILE_DISPOSITION_INFO>()as u32)==0{return Err(err());}Ok(())
+    }}
     pub fn rename_held(f:&File,dest:&Path)->io::Result<()>{unsafe{
         // FILE_RENAME_INFO layout: flags, pointer, DWORD byte length, WCHAR[].
         // Use an aligned allocation and explicit UTF-16 NUL terminator.
@@ -80,7 +90,7 @@ pub fn private_dir(path:&Path)->io::Result<File>{
         for _ in 0..(*a).AceCount {if at+4>size{return Err(invalid("ACE không hợp lệ"));}let n=u16::from_le_bytes([bytes[at+2],bytes[at+3]])as usize;if n<4||at+n>size{return Err(invalid("ACE không hợp lệ"));}aces.push(bytes[at..at+n].to_vec());at+=n;}
         Ok(aces)
     }
-    pub fn private_dir(path:&Path)->io::Result<File>{unsafe{
+    pub fn private_dir(path:&Path,create:bool)->io::Result<File>{unsafe{
         let mut token=null_mut();if OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&mut token)==0{return Err(err());}let token=Handle(token);
         let mut need=0;GetTokenInformation(token.0,TokenUser,null_mut(),0,&mut need);if need==0{return Err(err());}
         let mut buf=vec![0usize;(need as usize+std::mem::size_of::<usize>()-1)/std::mem::size_of::<usize>()];
@@ -91,7 +101,8 @@ pub fn private_dir(path:&Path)->io::Result<File>{
         let sddl:Vec<u16>=format!("O:{text}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{text})").encode_utf16().chain(Some(0)).collect();
         let mut sd=null_mut();if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(),1,&mut sd,null_mut())==0{return Err(err());}let sd=Local(sd);
         let sa=SECURITY_ATTRIBUTES{nLength:std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd.0,bInheritHandle:0};
-        if CreateDirectoryW(wide(path).as_ptr(),&sa)==0{return Err(err());}
+        if create&&CreateDirectoryW(wide(path).as_ptr(),&sa)==0{return Err(err());}
+        check(&std::fs::symlink_metadata(path)?,true)?;
         // Keep a handle that denies delete/rename while plaintext is written.
         use std::os::windows::fs::OpenOptionsExt;
         let f=OpenOptions::new().read(true).access_mode(0x30180).share_mode(3).custom_flags(0x02200000).open(path)?;check(&f.metadata()?,true)?;

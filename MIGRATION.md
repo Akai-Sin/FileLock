@@ -44,3 +44,13 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 - `tests/folder_copy.rs` và DPAPI unit tests: Windows CI phải chạy. Không có Rust compiler/Windows SDK tại môi trường sửa mã.
 - Bộ kiểm thử legacy trên Linux chạy 66 test, 65 đạt và 1 NTFS bỏ qua. Đây không phải kết quả kiểm thử Rust.
 - Các gate chính thức giữ nguyên: chưa xóa dữ liệu nguồn, chưa có journal/Anti-Delete, chưa có quản lý Chrome và settings đầy đủ; chưa có bản chính thức.
+
+## Tiến độ quản lý mật khẩu, Chrome và journal (mã chưa nghiệm thu)
+
+- CI run 48187821935 (commit 10f2f4f) đã build thành công và qua kiểm thử chéo Python/Rust. CI run 48190677965 (commit 879094f) biên dịch thành công: 22 ca đạt, 1 ca ADS thất bại lúc chuẩn bị fixture do `Path::join("a:extra")` được hiểu là đường dẫn ổ A. Đã đổi fixture sang nối chuỗi `:extra` vào đường dẫn đầy đủ; không bỏ test.
+- `password_store.rs`: lưu DPAPI theo khóa đường dẫn và xác minh binding khi đọc, thư mục DACL riêng trong LOCALAPPDATA/FileLock-Rust-passwords, không nhập hoặc ghi đè settings Python; guard chống nhiều writer, ghi tệp tạm và flush trước rename. UI nối tự lưu sau thành công, dùng lại mật khẩu khi tạo bản mã hóa, đổi mật khẩu lưu khi thư mục mở và không còn archive/journal, xóa mục lưu có xác nhận. Chưa kiểm thử cài đặt, mất điện, ACL tài khoản khác và các alias đường dẫn; không bảo vệ trước mã chạy cùng tài khoản.
+- `chrome.rs`: mở profile hiện hữu, tự tìm Chrome, giữ handle executable/cha, WinVerifyTrust với kiểm tra thu hồi chứng chỉ và signer Google LLC; từ chối profile có archive/recovery/journal. Chưa nghiệm thu Chrome thật, không tự đóng tiến trình, không dọn cache, chưa bật auto-launch.
+- `archive_guard.rs`: giữ handle không chia sẻ write/delete sau thao tác thành công, chỉ khi app đang chạy. Không đặt ACL bền vững hoặc khôi phục bảo vệ khi mở lại.
+- `journal.rs`: marker `folder.lock-journal` tạo mới và flush trước khi tạo bản mã hóa hoặc stage khôi phục; chỉ xóa đúng handle marker sau thành công. Nếu lỗi thì giữ marker cùng mọi bản dữ liệu và chặn thao tác kế tiếp. Marker chỉ để chẩn đoán, không chứa mật khẩu, không thực thi hoặc tin cậy đường dẫn trong marker. Cần kiểm tra thủ công; chưa có tự phục hồi và chưa có xóa nguồn.
+- Thêm 8 ca Rust: 3 store, 3 Chrome, 1 archive handle, 1 journal; sửa fixture ADS và bổ sung assert journal vào test folder. Chưa chạy bản mới trên Windows, không đánh dấu là chính thức.
+- Các việc còn thiếu: xóa nguồn đã xác minh, xóa archive sau restore, ACL bền vững, phục hồi giao dịch tự động, đồng bộ tiến trình Chrome và cache allowlist, auto-launch, lưu đường dẫn UI, nhập settings cũ, đa luồng adaptive, Windows Composition, nghiệm thu giao diện và release.

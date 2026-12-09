@@ -1,7 +1,7 @@
 //! Non-destructive migration step. The original folder and the original .lock
 //! are NEVER deleted. All published plaintext is extracted into a newly created
 //! user+SYSTEM DACL-protected directory, after a full authentication pass.
-use crate::{archive_path::safe_member,crypto::{self,MAX_STREAM},win_fs};
+use crate::{archive_path::safe_member,crypto::{self,MAX_STREAM},journal::{self,Journal},win_fs};
 use openssl::hash::{Hasher,MessageDigest};
 use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf},sync::mpsc,time::{SystemTime,UNIX_EPOCH}};
 use zeroize::Zeroizing;
@@ -54,8 +54,8 @@ fn write_tar<W:Write>(root:&Path,entries:&BTreeMap<String,Entry>,out:W)->io::Res
 /// Creates sibling `folder.lock`, keeping the complete source untouched.
 pub fn backup(folder:&Path,password:&[u8])->io::Result<PathBuf>{
     check_absolute(folder)?;let parent=folder.parent().ok_or_else(||invalid("Không hỗ trợ thư mục gốc"))?;let _parents=win_fs::pin_parents(parent)?;let _root=win_fs::pin(folder,true)?;
-    let mut name=folder.file_name().ok_or_else(||invalid("Thiếu tên thư mục"))?.to_os_string();name.push(".lock");let dest=parent.join(name);available(&dest)?;
-    let before=scan(folder)?;let tmp=random_name(parent,".lock-backup-")?;
+    let mut name=folder.file_name().ok_or_else(||invalid("Thiếu tên thư mục"))?.to_os_string();name.push(".lock");let dest=parent.join(name);available(&dest)?;journal::check(folder)?;
+    let before=scan(folder)?;let tmp=random_name(parent,".lock-backup-")?;let marker=Journal::begin(folder,&dest,&tmp,"backup-copy")?;
     let result=(||{
         let mut opt=OpenOptions::new();opt.create_new(true).read(true).write(true);
         #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;opt.access_mode(0xc0010000).share_mode(1).custom_flags(0x00200000);}
@@ -64,7 +64,7 @@ pub fn backup(folder:&Path,password:&[u8])->io::Result<PathBuf>{
         if scan(folder)?!=before{return Err(invalid("Thư mục thay đổi; giữ nguyên dữ liệu gốc"));}
         if crypto::authenticate(&mut output,password)?!=expected{return Err(invalid("Bản mã hóa không khớp"));}
         win_fs::rename_held(&output,&dest)?;
-        Ok(dest.clone())
+        marker.complete()?;Ok(dest.clone())
     })();result.map_err(|e:io::Error|io::Error::new(e.kind(),format!("{e}; nếu tồn tại, bản mã tạm: {}. Dữ liệu nguồn không bị xóa.",tmp.display())))
 }
 // Bounded in-memory pipe. No plaintext TAR file is written. Errors on the
@@ -128,8 +128,8 @@ fn extract<R:Read>(input:&mut R,stage:&Path)->io::Result<Extracted>{
 /// Restore a new sibling directory; retain the original ciphertext permanently.
 pub fn restore_copy(archive:&Path,password:&[u8])->io::Result<PathBuf>{
     check_absolute(archive)?;if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}let parent=archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?;let _parents=win_fs::pin_parents(parent)?;let mut input=win_fs::pin(archive,false)?;
-    let dest=archive.with_extension("");check_absolute(&dest)?;available(&dest)?;let expected=crypto::authenticate(&mut input,password)?;
-    let stage=random_name(parent,".lock-restore-")?;
+    let dest=archive.with_extension("");check_absolute(&dest)?;available(&dest)?;journal::check(&dest)?;let expected=crypto::authenticate(&mut input,password)?;
+    let stage=random_name(parent,".lock-restore-")?;let marker=Journal::begin(&dest,archive,&stage,"restore-copy")?;
     let result=(||{
         let held=win_fs::private_dir(&stage)?;
         let (tx,rx)=mpsc::sync_channel(2);
@@ -142,6 +142,6 @@ pub fn restore_copy(archive:&Path,password:&[u8])->io::Result<PathBuf>{
         })?;
         let actual=scan_root(&stage,Some(&held))?;let files:BTreeMap<_,_>=actual.iter().filter_map(|(n,e)|e.digest.map(|d|(n.clone(),d))).collect();let dirs:std::collections::BTreeSet<_>=actual.iter().filter(|(n,e)|!n.is_empty()&&e.dir).map(|(n,_)|n.clone()).collect();
         if files!=extracted.files||dirs!=extracted.dirs.into_values().collect::<std::collections::BTreeSet<_>>(){return Err(invalid("Thư mục khôi phục không khớp"));}
-        if let Some(t)=extracted.root_time{held.set_modified(t)?;}win_fs::rename_held(&held,&dest)?;Ok(dest.clone())
+        if let Some(t)=extracted.root_time{held.set_modified(t)?;}win_fs::rename_held(&held,&dest)?;marker.complete()?;Ok(dest.clone())
     })();result.map_err(|e:io::Error|io::Error::new(e.kind(),format!("{e}; nếu tồn tại, vùng khôi phục riêng: {}. Giữ nguyên tệp .lock.",stage.display())))
 }

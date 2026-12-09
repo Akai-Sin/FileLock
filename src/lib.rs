@@ -7,3 +7,11 @@ pub mod archive_path;
 #[cfg(windows)] mod win_fs;
 #[cfg(windows)] pub mod folder;
 #[cfg(windows)] pub mod dpapi;
+
+#[cfg(windows)] pub mod password_store;
+
+#[cfg(windows)] pub mod chrome;
+
+#[cfg(windows)] pub mod archive_guard;
+
+#[cfg(windows)] mod journal;

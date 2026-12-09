@@ -4,7 +4,7 @@ FILELOCK — BẢN THỬ NGHIỆM NATIVE RUST
 ĐÂY LÀ BẢN CHUYỂN ĐỔI MỘT PHẦN, CHƯA PHẢI FILELOCK HOÀN CHỈNH.
 Chỉ thử bằng dữ liệu mẫu. Tạo bản mã hóa và khôi phục bản sao KHÔNG xóa nguồn.
 Chưa thay thế được quy trình khóa/mở khóa đầy đủ của bản Python.
-Chưa biên dịch Rust hoặc kiểm thử Windows. Không có EXE dựng sẵn.
+Bản mã mới chưa nghiệm thu Windows. Không có EXE dựng sẵn.
 Bản gốc được giữ nguyên trong legacy\FileLock-legacy.zip, bao gồm Tkinter và
 WinUI thử nghiệm. Giải nén bản cũ vào thư mục riêng nếu cần tiếp tục sử dụng.
 
@@ -25,12 +25,16 @@ WinUI thử nghiệm. Giải nén bản cũ vào thư mục riêng nếu cần t
   ghi plaintext trong chức năng xác thực. Chưa xác nhận bằng Rust compiler.
   src/folder.rs tạo TAR streaming từ thư mục, xác thực archive trước khi
   publish; khôi phục bản sao hai lượt GCM vào thư mục DACL riêng. Không xóa
-  nguồn hoặc archive; giữ bản tạm nếu có lỗi. Chưa có journal/anti-delete.
+  nguồn hoặc archive; giữ bản tạm và journal nếu có lỗi. Anti-delete chỉ trong phiên.
   src/win_fs.rs kiểm tra reparse/EFS/offline, hardlink, ADS, giữ handle cha,
   tạo vùng khôi phục với DACL user+SYSTEM và rename theo handle.
-  src/dpapi.rs gọi DPAPI gốc Windows, chưa nối cơ sở lưu mật khẩu.
-- Không ghi settings cũ, chưa lưu/đổi mật khẩu, chưa mở hoặc đóng Chrome,
-  không chỉnh ACL nguồn, không xóa/đổi tên tệp nguồn, không dọn cache. Nút
+  src/dpapi.rs và password_store.rs quản lý mật khẩu mã hóa DPAPI, lưu riêng
+  trong %LOCALAPPDATA%\FileLock-Rust-passwords. Không ghi settings Python.
+  src/chrome.rs mở Chrome Profile hiện hữu sau xác minh WinVerifyTrust.
+  src/archive_guard.rs giữ handle chống ghi/xóa trong phiên ứng dụng.
+  src/journal.rs ghi marker thao tác trước khi tạo bản tạm.
+- Không tự đóng Chrome, không chỉnh ACL nguồn, không xóa nguồn hoặc archive,
+  không dọn cache, không auto-launch, chưa phục hồi giao dịch tự động. Nút
   chưa hoàn thiện bị vô hiệu hóa. Bản Rust không gọi Python/C# lúc chạy.
 
 2. BUILD TRÊN WINDOWS 10/11 x64
@@ -79,7 +83,27 @@ Thử mật khẩu sai. Các tệp mẫu không chứa dữ liệu riêng.
   Vùng khôi phục DACL riêng; nếu lỗi giữa chừng có thể còn .lock-restore-*
   chứa plaintext, cần kiểm tra thủ công. Không tự xóa thư mục tạm.
 - Không dùng hai nút mới cho dữ liệu quan trọng khi chưa nghiệm thu Windows.
-- Các nút đổi/xóa mật khẩu lưu và Chrome vẫn chưa hoạt động.
+- Mật khẩu lưu: sau khi tạo hoặc khôi phục bản mã thành công, app thử lưu DPAPI.
+  Nếu lưu thất bại, nhật ký phân biệt với kết quả mã hóa/khôi phục. Với thư mục
+  đã có mật khẩu lưu, để trống ô mật khẩu khi tạo bản mã hóa; vẫn phải nhập
+  mật khẩu khi xác thực hoặc khôi phục. Đổi mật khẩu lưu: chọn thư mục đã mở
+  và không có .lock/.lock-recovery/.lock-journal, nhập lần lượt mật khẩu cũ,
+  mới và xác nhận, nhấn ĐỔI MẬT KHẨU mỗi bước. Xóa mục lưu không đổi mật khẩu
+  của archive; xác nhận trước khi xóa. DPAPI không chống chương trình chạy
+  bằng cùng tài khoản. Đường dẫn alias/khác chữ hoa thường có thể là mục riêng.
+- Mở Chrome: chọn root có Local State hoặc profile có Preferences thuộc root
+  có Local State. Nhập chrome.exe tuyệt đối hoặc để trống để tự tìm. Từ chối
+  signer không phải Google LLC, link/junction, profile có archive hoặc journal.
+  Vì bản hiện tại giữ .lock sau khôi phục, cần xử lý xung đột thủ công trước
+  khi mở Chrome. Chưa hỗ trợ dọn cache, tự đóng tiến trình hay auto-launch.
+- Tệp .lock được giữ handle sau thao tác thành công. Chỉ bảo vệ chống ghi/xóa
+  thông thường đến khi thoát FileLock; không bảo đảm chống admin, không đặt ACL
+  bền vững. Không xóa bất kỳ bản dữ liệu nào trong khi còn chưa kiểm tra được.
+- Journal folder.lock-journal ghi trước khi tạo bản tạm. Nếu lỗi hay mất điện,
+  đọc marker bằng trình soạn thảo văn bản để tìm stage/archive. Không tự xóa
+  hoặc làm theo đường dẫn nếu marker không đáng tin. Giữ nguyên mọi dữ liệu,
+  xác thực bản mã, so sánh nội dung và sao lưu độc lập trước khi xử lý marker.
+  Bản hiện tại không tự phục hồi; journal còn tồn tại sẽ chặn thao tác mới.
 
 5. TÌNH TRẠNG KIỂM THỬ
 - Đã tạo fixture bằng EncryptedWriter của bản FileLock.py không sửa và đọc
@@ -89,8 +113,11 @@ Thử mật khẩu sai. Các tệp mẫu không chứa dữ liệu riêng.
   đích trùng, mật khẩu sai, fixture Python, hardlink, ADS, traversal, PAX
   quá lớn) và 3 test DPAPI. Chưa chạy các test Rust mới.
 - Bộ test Python legacy chạy trên Linux: 65 đạt, 1 NTFS bỏ qua.
-- Không có kiểm thử compile/link Win32, giao diện thực tế, NTFS, animation,
-  hiệu năng hoặc tương thích writer Rust -> reader Python.
+- CI 48187821935 (10f2f4f) thành công. CI 48190677965 (879094f): compile
+  Windows thành công, 22 ca đạt, 1 ca ADS lỗi tạo fixture (chưa thử từ chối ADS).
+  Đã sửa fixture và thêm 8 ca Rust cho store, Chrome, handle và journal; mã mới
+  chưa có kết quả CI. Chưa kiểm thử giao diện thực tế/animation, benchmark,
+  chống mất điện, ACL tài khoản khác, xác minh Chrome thật. Không bỏ test.
 - Xem MIGRATION.md để biết phần cần triển khai tiếp. Xem GitHub Actions để xác nhận kết quả build mới nhất. Không thay đổi
   Google Drive hay settings hệ thống.
 
