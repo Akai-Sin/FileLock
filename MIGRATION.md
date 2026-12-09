@@ -153,3 +153,5 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 ## Chính sách mật khẩu mới nhất
 
 - Theo yêu cầu, quay lại trải nghiệm bản cũ: thiết lập và xác nhận mật khẩu lần đầu, lưu DPAPI theo đường dẫn, tự lấy mật khẩu khi khóa tiếp theo; bắt buộc nhập mật khẩu khi mở khóa/kiểm tra. Bỏ checkbox opt-in. Lưu mật khẩu sau khôi phục đã xác thực cho đúng thư mục thực tế, không ghi đè hồ sơ đường dẫn gốc khi phục hồi riêng. Lỗi lưu trước finalization giữ nguyên các bản dữ liệu. Giữ nguyên crypto revision 03, Argon2id 2 GiB, DEK/HKDF và ACL. Lưu DPAPI tăng rủi ro trước mã độc cùng user. Chưa chạy nghiệm thu Windows cho thay đổi này.
+
+- Transaction-scoped ArchiveSession: derive/unwrap DEK once per backup, restore, reconcile or finalizer, reuse only after comparing exact header and reauthenticating every frame; no global cache. Reopened archive after ACL removal still checks identity, exact header, full authentication and digest. Secret ownership may move between scoped threads (unique locked allocation, no Sync). Format 03 and KDF unchanged. Added regression test for same session and header substitution. No measured speedup yet.

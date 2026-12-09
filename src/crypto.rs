@@ -30,6 +30,9 @@ fn auth_error()->io::Error{invalid("Mật khẩu sai hoặc khối dữ liệu b
 // Failure to lock is an error on Windows; no silent security downgrade.
 #[cfg(windows)]
 struct Secret{bytes:std::ptr::NonNull<[u8;32]>}
+// SAFETY: unique, owned VirtualAlloc region; moving ownership between threads
+// does not move bytes or invalidate the process-wide VirtualLock. No Sync.
+#[cfg(windows)]unsafe impl Send for Secret{}
 #[cfg(not(windows))]
 struct Secret{bytes:Box<[u8;32]>}
 impl Secret{
@@ -131,6 +134,12 @@ pub fn authenticate<R:Read+Seek>(input:&mut R,password:&[u8])->io::Result<Verifi
 // Each frame is authenticated before output. The final frame and EOF are
 // still required before the caller may publish any private staging data.
 pub(crate) fn decrypt_into<R:Read+Seek,W:Write>(input:&mut R,password:&[u8],output:&mut W)->io::Result<Verified>{
+    ArchiveSession::open(input,password)?.decrypt(input,output)
+}
+// Private transaction-scoped DEK. No global cache, no password persistence,
+// no public API accepting a pre-derived key in place of a password.
+pub(crate) struct ArchiveSession{header:[u8;HEADER],cipher:EpochCipher}
+fn read_header<R:Read+Seek>(input:&mut R)->io::Result<([u8;HEADER],u64)>{
     let total=input.seek(SeekFrom::End(0))?;
     input.seek(SeekFrom::Start(0))?;
     let mut magic=[0;10];input.read_exact(&mut magic)?;
@@ -138,7 +147,21 @@ pub(crate) fn decrypt_into<R:Read+Seek,W:Write>(input:&mut R,password:&[u8],outp
     if &magic!=MAGIC{return Err(invalid("Định dạng FileLock không hợp lệ hoặc chưa hỗ trợ"));}
     if total<MIN_ARCHIVE as u64||total>HEADER as u64+MAX_STREAM+(MAX_FRAMES as u64+1)*FRAME_OVERHEAD as u64{return Err(invalid("Kích thước archive không hợp lệ"));}
     let mut header=[0;HEADER];header[..10].copy_from_slice(&magic);input.read_exact(&mut header[10..])?;
-    let mut cipher=EpochCipher::new(unwrap_header(password,&header)?);
+    Ok((header,total))
+}
+impl ArchiveSession{
+    pub(crate) fn open<R:Read+Seek>(input:&mut R,password:&[u8])->io::Result<Self>{
+        let (header,_)=read_header(input)?;
+        let cipher=EpochCipher::new(unwrap_header(password,&header)?);
+        Ok(Self{header,cipher})
+    }
+    pub(crate) fn verify<R:Read+Seek>(&mut self,input:&mut R)->io::Result<Verified>{
+        self.decrypt(input,&mut io::sink())
+    }
+    pub(crate) fn decrypt<R:Read+Seek,W:Write>(&mut self,input:&mut R,output:&mut W)->io::Result<Verified>{
+    let (header,total)=read_header(input)?;
+    if header!=self.header{return Err(invalid("Header archive đã thay đổi trong giao dịch"));}
+    let cipher=&mut self.cipher;
     let mut buffer=Zeroizing::new(vec![0u8;BLOCK]);
     let mut hash=Hasher::new(MessageDigest::sha256()).map_err(crypto)?;
     let(mut size,mut index,mut pos)=(0u64,0u32,HEADER as u64);
@@ -157,6 +180,7 @@ pub(crate) fn decrypt_into<R:Read+Seek,W:Write>(input:&mut R,password:&[u8],outp
         }
         hash.update(&buffer[..n]).map_err(crypto)?;output.write_all(&buffer[..n])?;
         buffer[..n].zeroize();index+=1;
+    }
     }
 }
 
@@ -184,6 +208,9 @@ pub fn encode_tar<R:Read,W:Write>(input:&mut R,output:&mut W,password:&[u8])->io
     encode_with(output,password,|w|{io::copy(input,w)?;Ok(())})
 }
 pub(crate) fn encode_with<W:Write>(output:&mut W,password:&[u8],produce:impl FnOnce(&mut EncryptSink<'_,W>)->io::Result<()>)->io::Result<Verified>{
+    encode_with_session(output,password,produce).map(|(v,_)|v)
+}
+pub(crate) fn encode_with_session<W:Write>(output:&mut W,password:&[u8],produce:impl FnOnce(&mut EncryptSink<'_,W>)->io::Result<()>)->io::Result<(Verified,ArchiveSession)>{
     if std::str::from_utf8(password).map(|s|s.chars().count()).unwrap_or(0)<8||password.len()>4096{return Err(invalid("Mật khẩu mới tối thiểu 8 ký tự, tối đa 4096 byte"));}
     let (header,dek)=make_header(password)?;let cipher=EpochCipher::new(dek);output.write_all(&header)?;
     let mut sink=EncryptSink{output,cipher,header,buffer:Zeroizing::new(vec![0;BLOCK]),used:0,index:0,size:0,hash:Hasher::new(MessageDigest::sha256()).map_err(crypto)?,failed:false};
@@ -225,8 +252,10 @@ impl<W:Write> EncryptSink<'_,W>{
         self.hash.update(&self.buffer[..self.used]).map_err(crypto)?;
         self.frame(self.used)?;self.used=0;Ok(())
     }
-    fn finish(mut self)->io::Result<Verified>{
-        self.flush()?;self.frame(0)?;self.output.flush()?;digest(self.hash,self.size)
+    fn finish(mut self)->io::Result<(Verified,ArchiveSession)>{
+        self.flush()?;self.frame(0)?;self.output.flush()?;
+        let verified=digest(self.hash,self.size)?;
+        Ok((verified,ArchiveSession{header:self.header,cipher:self.cipher}))
     }
 }
 #[cfg(test)]
@@ -248,6 +277,13 @@ mod batch_tests{
         let mut out=Vec::new();
         let b=decrypt_into(&mut std::io::Cursor::new(encrypted),pw,&mut out).unwrap();
         assert_eq!(a,b);assert_eq!(out,data);
+    }
+    #[test]fn session_verifies_same_header_and_rejects_substitution(){
+        let pw=b"FileLock-test-password";let mut bytes=Vec::new();
+        let (expected,mut session)=encode_with_session(&mut bytes,pw,|w|w.write_all(b"sample")).unwrap();
+        assert_eq!(session.verify(&mut std::io::Cursor::new(&bytes)).unwrap(),expected);
+        let mut out=Vec::new();session.decrypt(&mut std::io::Cursor::new(&bytes),&mut out).unwrap();assert_eq!(out,b"sample");
+        bytes[10]^=1;let mut out=Vec::new();assert!(session.decrypt(&mut std::io::Cursor::new(&bytes),&mut out).is_err());assert!(out.is_empty());
     }
     #[test]fn bad_first_frame_never_outputs_plaintext(){
         let pw=b"FileLock-test-password";let mut b=Vec::new();

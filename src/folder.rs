@@ -84,9 +84,9 @@ fn backup_inner(folder:&Path,password:&[u8],finalize:bool)->io::Result<PathBuf>{
         let mut opt=OpenOptions::new();opt.create_new(true).read(true).write(true);
         #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;opt.access_mode(0xc0010000).share_mode(1).custom_flags(0x00200000);}
         let mut output=opt.open(&tmp)?;
-        let expected=crypto::encode_with(&mut output,password,|sink|write_tar(folder,&before,sink))?;output.sync_all()?;
+        let (expected,mut session)=crypto::encode_with_session(&mut output,password,|sink|write_tar(folder,&before,sink))?;output.sync_all()?;
         if scan(folder)?!=before{return Err(invalid("Thư mục thay đổi; giữ nguyên dữ liệu gốc"));}
-        if crypto::authenticate(&mut output,password)?!=expected{return Err(invalid("Bản mã hóa không khớp"));}
+        if session.verify(&mut output)?!=expected{return Err(invalid("Bản mã hóa không khớp"));}
         win_fs::rename_held(&output,&dest)?;
         marker.complete()?;Ok(dest.clone())
     })();result.map_err(|e:io::Error|io::Error::new(e.kind(),format!("{e}; nếu tồn tại, bản mã tạm: {}. Dữ liệu nguồn không bị xóa.",tmp.display())))
@@ -177,7 +177,7 @@ pub fn restore_recovery_copy(archive:&Path,password:&[u8])->io::Result<PathBuf>{
 fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool)->io::Result<PathBuf>{
     check_absolute(archive)?;if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}let parent=archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?;let _parents=win_fs::pin_parents(parent)?;let mut input=win_fs::pin(archive,false)?;
     check_absolute(&dest)?;if dest.parent()!=Some(parent){return Err(invalid("Đích phục hồi phải cùng thư mục cha"));}
-    available(&dest)?;win_fs::guard_user_data(&dest)?;win_fs::guard_user_data(archive)?;let expected=crypto::authenticate(&mut input,password)?;
+    available(&dest)?;win_fs::guard_user_data(&dest)?;win_fs::guard_user_data(archive)?;let mut session=crypto::ArchiveSession::open(&mut input,password)?;let expected=session.verify(&mut input)?;
     // An interrupted restore can be retried only from authenticated ciphertext
     // and with the final destination still absent. Preserve the old marker and
     // all previous staging data; never reuse untrusted journal paths.
@@ -194,7 +194,8 @@ fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool)->io::Result<
         let (tx,rx)=mpsc::sync_channel(2);
         let extracted=std::thread::scope(|scope|->io::Result<Extracted>{
             let input_ref=&mut input;
-            let producer=scope.spawn(move ||crypto::decrypt_into(input_ref,password,&mut Sender(tx)));
+            let session_ref=&mut session;
+            let producer=scope.spawn(move ||session_ref.decrypt(input_ref,&mut Sender(tx)));
             let mut reader=Receiver{rx,b:Zeroizing::new(Vec::new()),pos:0};
             let parsed=extract(&mut reader,&stage,true);drop(reader);
             let decrypted=producer.join().map_err(|_|invalid("Tiến trình giải mã bị gián đoạn"))?;let parsed=parsed?;
@@ -219,12 +220,13 @@ pub fn reconcile_completed(archive:&Path,password:&[u8])->io::Result<bool>{
     if !matches!(marker.action(),"backup-copy"|"restore-copy"){return Err(invalid("Journal finalizer: dùng nút khóa/mở khóa để tiếp tục; không xóa journal bằng đối chiếu thông thường"));}
     let _root=win_fs::pin(&dest,true)?;
     let mut input=win_fs::pin(archive,false)?;
-    let expected=crypto::authenticate(&mut input,password)?;
+    let mut session=crypto::ArchiveSession::open(&mut input,password)?;let expected=session.verify(&mut input)?;
     let before=scan(&dest)?;
     let (tx,rx)=mpsc::sync_channel(2);
     let manifest=std::thread::scope(|scope|->io::Result<Extracted>{
         let input_ref=&mut input;
-        let producer=scope.spawn(move||crypto::decrypt_into(input_ref,password,&mut Sender(tx)));
+        let session_ref=&mut session;
+        let producer=scope.spawn(move||session_ref.decrypt(input_ref,&mut Sender(tx)));
         let mut reader=Receiver{rx,b:Zeroizing::new(Vec::new()),pos:0};
         let parsed=extract(&mut reader,&dest,false);drop(reader);
         let decoded=producer.join().map_err(|_|invalid("Tiến trình giải mã bị gián đoạn"))?;
@@ -251,11 +253,12 @@ pub fn finalize_lock_verified(archive:&Path,password:&[u8])->io::Result<()>{
     if existing.as_ref().is_some_and(|j|!matches!(j.action(),"finalize-lock"|"backup-copy"|"restore-copy")){return Err(invalid("Journal không phải giao dịch có thể hoàn tất khóa"));}
     let resume=existing.as_ref().is_some_and(|j|j.action()=="finalize-lock");
     let mut input=win_fs::pin(archive,false)?;
-    let expected=crypto::authenticate(&mut input,password)?;
+    let mut session=crypto::ArchiveSession::open(&mut input,password)?;let expected=session.verify(&mut input)?;
     let (tx,rx)=mpsc::sync_channel(2);
     let manifest=std::thread::scope(|scope|->io::Result<Extracted>{
         let input_ref=&mut input;
-        let producer=scope.spawn(move||crypto::decrypt_into(input_ref,password,&mut Sender(tx)));
+        let session_ref=&mut session;
+        let producer=scope.spawn(move||session_ref.decrypt(input_ref,&mut Sender(tx)));
         let mut reader=Receiver{rx,b:Zeroizing::new(Vec::new()),pos:0};
         let parsed=extract(&mut reader,&source,false);drop(reader);
         let decoded=producer.join().map_err(|_|invalid("Tiến trình giải mã bị gián đoạn"))?;
@@ -357,11 +360,12 @@ pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{
     let existing=Journal::open_completed_candidate(&source,archive)?;
     if existing.as_ref().is_some_and(|j|!matches!(j.action(),"finalize-unlock"|"backup-copy"|"restore-copy"|"finalize-lock")){return Err(invalid("Journal không phù hợp để hoàn tất mở khóa"));}
     let mut input=win_fs::pin_exclusive_read(archive)?;
-    let expected=crypto::authenticate(&mut input,password)?;
+    let mut session=crypto::ArchiveSession::open(&mut input,password)?;let expected=session.verify(&mut input)?;
     let (tx,rx)=mpsc::sync_channel(2);
     let manifest=std::thread::scope(|scope|->io::Result<Extracted>{
         let input_ref=&mut input;
-        let producer=scope.spawn(move||crypto::decrypt_into(input_ref,password,&mut Sender(tx)));
+        let session_ref=&mut session;
+        let producer=scope.spawn(move||session_ref.decrypt(input_ref,&mut Sender(tx)));
         let mut reader=Receiver{rx,b:Zeroizing::new(Vec::new()),pos:0};
         let parsed=extract(&mut reader,&source,false);drop(reader);
         let decoded=producer.join().map_err(|_|invalid("Tiến trình giải mã bị gián đoạn"))?;
@@ -380,7 +384,7 @@ pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{
     // Reopen for exact-handle deletion and verify identity AND authenticated
     // content again. Never delete a replacement encountered in the gap.
     let mut input=win_fs::pin_for_verified_removal(archive,false)?;
-    if crate::archive_acl::identity(&input)?!=id||crypto::authenticate(&mut input,password)?!=expected{
+    if crate::archive_acl::identity(&input)?!=id||session.verify(&mut input)?!=expected{
         return Err(invalid("Archive đã thay đổi sau khi bỏ bảo vệ; giữ journal"));
     }
     win_fs::remove_verified_entry(&input,false)?;
