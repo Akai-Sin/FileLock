@@ -1,6 +1,6 @@
 # FileLock
 
-Native Rust Windows preview. This is an experimental migration: folder locking, recovery, NTFS protections and Chrome management are not yet implemented. Do not use this preview to protect important data.
+Native Rust Windows preview. Supports non-destructive encrypted backup, restore-copy, password storage with DPAPI, archive verification, and scoped Chrome launch/cache cleanup. The Rust migration remains incomplete; do not use it as the sole protection for important data.
 
 - [Build and usage instructions](README.txt)
 - [Migration and security gates](MIGRATION.md)

@@ -54,3 +54,10 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 - `journal.rs`: marker `folder.lock-journal` tạo mới và flush trước khi tạo bản mã hóa hoặc stage khôi phục; chỉ xóa đúng handle marker sau thành công. Nếu lỗi thì giữ marker cùng mọi bản dữ liệu và chặn thao tác kế tiếp. Marker chỉ để chẩn đoán, không chứa mật khẩu, không thực thi hoặc tin cậy đường dẫn trong marker. Cần kiểm tra thủ công; chưa có tự phục hồi và chưa có xóa nguồn.
 - Thêm 8 ca Rust: 3 store, 3 Chrome, 1 archive handle, 1 journal; sửa fixture ADS và bổ sung assert journal vào test folder. Chưa chạy bản mới trên Windows, không đánh dấu là chính thức.
 - Các việc còn thiếu: xóa nguồn đã xác minh, xóa archive sau restore, ACL bền vững, phục hồi giao dịch tự động, đồng bộ tiến trình Chrome và cache allowlist, auto-launch, lưu đường dẫn UI, nhập settings cũ, đa luồng adaptive, Windows Composition, nghiệm thu giao diện và release.
+
+## Dọn cache Chrome chọn lọc (chưa nghiệm thu Windows)
+
+- Port allowlist cache từ Python, hỗ trợ hồ sơ riêng và user-data root; không xóa thư mục, cookie, session, Service Worker hoặc dữ liệu extension.
+- Chặn khi còn chrome.exe trong snapshot hệ thống, không kill tiến trình; xác minh lại phạm vi giữa các target. Mỗi target được kiểm tra trước bằng handle độc quyền, từ chối ADS/hardlink/reparse, giới hạn số handle, xóa từng tệp qua handle. Snapshot không đảm bảo Chrome không khởi động lại; cần đóng Chrome hoàn toàn và không mở lại trong lúc dọn.
+- Thêm nút DỌN CACHE có xác nhận và worker, báo kết quả từng phần. Thêm test phạm vi, bảo toàn dữ liệu ngoài allowlist, handle độc quyền và hardlink. Chưa chạy trên Windows tại môi trường sửa mã.
+- Chưa bật xóa nguồn hoặc archive, ACL bền vững, tự khôi phục journal, tự mở Chrome sau unlock. Không phải bản chính thức.

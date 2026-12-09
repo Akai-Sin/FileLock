@@ -37,6 +37,11 @@ pub fn private_dir(path:&Path)->io::Result<File>{
 }
 #[cfg(windows)] pub(crate) fn open_private_dir(path:&Path)->io::Result<File>{win::private_dir(path,false)}
 #[cfg(windows)] pub(crate) fn delete_marker(f:&File)->io::Result<()> {win::delete_marker(f)}
+// Cache deletion is restricted to a pre-opened exclusive regular-file handle.
+#[cfg(windows)] pub(crate) fn delete_cache_file(f:&File)->io::Result<()>{
+    inspect_file(f)?;
+    win::delete_marker(f)
+}
 #[cfg(windows)] pub(crate) fn inspect_file(f:&File)->io::Result<()>{check(&f.metadata()?,false)?;win::inspect(f,false)}
 #[cfg(windows)] mod win {
     use super::*;
@@ -64,8 +69,8 @@ pub fn private_dir(path:&Path)->io::Result<File>{
             if next==0{break;} if next%8!=0||next<24+n||off+next+24>bytes.len(){return Err(invalid("Stream không hợp lệ"));}off+=next;
         }Ok(())
     }}
-    // Used only for our exclusive create-new diagnostic marker, never for
-    // user folders or archives. No recursive deletion.
+    // Used for exclusive diagnostic-marker handles and individually validated
+    // cache-file handles. Never called on source folders or .lock archives.
     pub fn delete_marker(f:&File)->io::Result<()>{unsafe{
         let info=FILE_DISPOSITION_INFO{DeleteFile:1};
         if SetFileInformationByHandle(f.as_raw_handle() as HANDLE,FileDispositionInfo,(&info as *const FILE_DISPOSITION_INFO).cast(),std::mem::size_of::<FILE_DISPOSITION_INFO>()as u32)==0{return Err(err());}Ok(())

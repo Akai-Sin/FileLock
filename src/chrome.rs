@@ -1,5 +1,5 @@
 //! Native Authenticode verification and explicit profile launch. No shell
-//! interpolation, no terminating processes, no cache removal in this module.
+//! interpolation or process termination. Cache cleanup is explicitly scoped.
 use crate::win_fs;
 use std::{ffi::OsString,fs::{self,File},io,os::windows::{ffi::OsStrExt,io::AsRawHandle},path::{Path,PathBuf},process::Command,ptr::{null_mut}};
 use windows_sys::Win32::Security::{WinTrust::*,Cryptography::{CertGetNameStringW,CERT_NAME_SIMPLE_DISPLAY_TYPE}};
@@ -53,7 +53,135 @@ pub fn launch(profile:&Path,exe:&Path)->io::Result<()> {
     // No shell, no user-supplied flags, no elevation, no termination.
     Command::new(&exe).args(args).spawn()?;Ok(())
 }
+
+// Deliberately conservative: all Chrome processes must be closed. Never kill
+// a process or attempt to infer ownership from an inaccessible command line.
+fn chrome_closed()->io::Result<()> {
+    use windows_sys::Win32::{Foundation::{CloseHandle,INVALID_HANDLE_VALUE,GetLastError},System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot,Process32FirstW,Process32NextW,PROCESSENTRY32W,TH32CS_SNAPPROCESS}};
+    unsafe{
+        let h=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+        if h==INVALID_HANDLE_VALUE{return Err(io::Error::last_os_error());}
+        struct Snapshot(windows_sys::Win32::Foundation::HANDLE);
+        impl Drop for Snapshot{fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
+        let _snapshot=Snapshot(h);
+        let mut e:PROCESSENTRY32W=std::mem::zeroed();e.dwSize=std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(h,&mut e)==0{return Err(io::Error::last_os_error());}
+        loop{
+            let n=e.szExeFile.iter().position(|c|*c==0).unwrap_or(e.szExeFile.len());
+            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("chrome.exe"){return Err(invalid("Hãy đóng toàn bộ Chrome (kể cả chạy nền) trước khi dọn cache"));}
+            if Process32NextW(h,&mut e)==0{let code=GetLastError();if code==18{break;}return Err(io::Error::from_raw_os_error(code as i32));}
+        }
+    }Ok(())
+}
+const PROFILE_CACHES:&[&str]=&["Cache","Code Cache","GPUCache","Media Cache","DawnGraphiteCache","DawnWebGPUCache"];
+const ROOT_CACHES:&[&str]=&["ShaderCache","GrShaderCache","GraphiteDawnCache","GPUPersistentCache/GPUCache","GPUPersistentCache/DawnGraphiteCache","GPUPersistentCache/DawnWebGPUCache"];
+fn profile_name(n:&str)->bool{
+    matches!(n,"Default"|"Guest Profile"|"System Profile")||n.strip_prefix("Profile ").is_some_and(|s|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_digit()))
+}
+fn cache_scope(profile:&Path)->io::Result<(Vec<PathBuf>,Vec<File>)>{
+    let (args,mut pins)=profile_args(profile)?;
+    let mut targets=Vec::new();
+    if args.len()==2{
+        for n in PROFILE_CACHES{targets.push(profile.join(n));}
+    }else{
+        let mut profiles=0;
+        for child in fs::read_dir(profile)?{
+            let child=child?;let name=child.file_name();
+            if !name.to_str().is_some_and(profile_name){continue;}
+            let p=child.path();pins.push(win_fs::pin(&p,true)?);sibling_absent(&p)?;
+            match fs::symlink_metadata(p.join("Preferences")){
+                Ok(_)=>{let _marker=win_fs::pin(&p.join("Preferences"),false)?;},
+                Err(e)if e.kind()==io::ErrorKind::NotFound=>continue,
+                Err(e)=>return Err(e)
+            }
+            profiles+=1;
+            for n in PROFILE_CACHES{targets.push(p.join(n));}
+            if profiles>128{return Err(invalid("Quá nhiều Chrome Profile"));}
+        }
+        if profiles==0{return Err(invalid("Không tìm thấy hồ sơ Chrome hợp lệ"));}
+        for n in ROOT_CACHES{targets.push(profile.join(n));}
+    }
+    Ok((targets,pins))
+}
+#[derive(Default,Debug)]
+pub struct CacheReport{pub files:u64,pub bytes:u64,pub skipped:Vec<String>}
+struct CachePlan{dirs:Vec<File>,files:Vec<(File,u64)>}
+const MAX_CACHE_HANDLES:usize=8192;
+fn plan_cache(target:&Path)->io::Result<CachePlan>{
+    use std::os::windows::fs::OpenOptionsExt;
+    fn walk(p:&Path,depth:usize,plan:&mut CachePlan)->io::Result<()>{
+        if depth>32||plan.dirs.len()+plan.files.len()>=MAX_CACHE_HANDLES{return Err(invalid("Cache vượt giới hạn kiểm tra"));}
+        plan.dirs.push(win_fs::pin(p,true)?);
+        for entry in fs::read_dir(p)?{
+            let entry=entry?;let name=entry.file_name();let n=name.to_str().ok_or_else(||invalid("Tên cache không phải Unicode"))?;
+            if crate::archive_path::safe_member(n)?.len()!=1{return Err(invalid("Tên cache không an toàn"));}
+            let path=entry.path();let m=fs::symlink_metadata(&path)?;
+            if plan.dirs.len()+plan.files.len()>=MAX_CACHE_HANDLES{return Err(invalid("Cache vượt giới hạn kiểm tra"));}
+            if m.is_dir(){walk(&path,depth+1,plan)?;}else{
+                win_fs::check(&m,false)?;
+                // DELETE + FILE_READ_ATTRIBUTES. Exclusive handle blocks new
+                // readers/writers/deleters until the plan is dropped.
+                let f=fs::OpenOptions::new().access_mode(0x10080).share_mode(0).custom_flags(0x00200000).open(&path)?;
+                win_fs::inspect_file(&f)?;
+                let len=f.metadata()?.len();plan.files.push((f,len));
+            }
+        }Ok(())
+    }
+    let mut plan=CachePlan{dirs:win_fs::pin_parents(target.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?)?,files:Vec::new()};
+    walk(target,0,&mut plan)?;Ok(plan)
+}
+fn delete_plan(plan:CachePlan,report:&mut CacheReport,mut recheck:impl FnMut()->io::Result<()>)->io::Result<()>{
+    // No directory removal, no path-based unlink, no access-rights changes.
+    // All handles for this target are validated before removing the first file.
+    let CachePlan{dirs:_dirs,files}=plan;
+    recheck()?;
+    for (i,(f,len)) in files.into_iter().enumerate(){
+        if i%128==0{recheck()?;}
+        win_fs::delete_cache_file(&f)?;
+        drop(f);
+        report.files+=1;report.bytes=report.bytes.saturating_add(len);
+    }Ok(())
+}
+pub fn clean_cache(profile:&Path)->io::Result<CacheReport>{
+    chrome_closed()?;
+    let (targets,_pins)=cache_scope(profile)?;
+    let mut report=CacheReport::default();
+    for target in &targets{
+        // Recheck scope and running Chrome before every target. A newly
+        // started Chrome can still race a snapshot; exclusive file handles
+        // protect the exact files and prevent deleting replacement paths.
+        let check=||->io::Result<()>{chrome_closed()?;let (now,_)=cache_scope(profile)?;if now!=targets{return Err(invalid("Phạm vi Chrome Profile đã thay đổi"));}Ok(())};
+        if let Err(e)=check(){report.skipped.push(format!("Dừng: {e}"));break;}
+        match fs::symlink_metadata(target){
+            Err(e)if e.kind()==io::ErrorKind::NotFound=>continue,
+            Err(e)=>{report.skipped.push(format!("{}: {e}",target.display()));continue;},
+            Ok(_)=>{}
+        }
+        match plan_cache(target){
+            Ok(plan)=>if let Err(e)=delete_plan(plan,&mut report,check){report.skipped.push(format!("{}: {e}",target.display()));break;},
+            Err(e)=>report.skipped.push(format!("{}: {e}",target.display()))
+        }
+    }Ok(report)
+}
+
 #[cfg(test)]mod tests{use super::*;
+    #[test]fn cache_allowlist_and_exclusive_handles(){
+        let mut b=[0;16];openssl::rand::rand_bytes(&mut b).unwrap();
+        let root=std::env::temp_dir().join(format!("filelock-cache-{}",b.iter().map(|x|format!("{x:02x}")).collect::<String>()));
+        fs::create_dir(&root).unwrap();fs::write(root.join("Local State"),b"{}").unwrap();
+        let p=root.join("Default");fs::create_dir(&p).unwrap();fs::write(p.join("Preferences"),b"{}").unwrap();
+        fs::write(p.join("Cookies"),b"keep").unwrap();
+        let service=p.join("Service Worker");fs::create_dir(&service).unwrap();fs::write(service.join("CacheStorage"),b"keep").unwrap();
+        let cache=p.join("Cache");fs::create_dir(&cache).unwrap();fs::write(cache.join("a"),b"abc").unwrap();
+        {let (targets,_pins)=cache_scope(&p).unwrap();assert!(targets.contains(&cache));assert!(!targets.contains(&service));assert!(!targets.contains(&root.join("ShaderCache")));}
+        {let (targets,_pins)=cache_scope(&root).unwrap();assert!(targets.contains(&cache));assert!(targets.contains(&root.join("ShaderCache")));}
+        let plan=plan_cache(&cache).unwrap();assert!(fs::remove_file(cache.join("a")).is_err());let mut report=CacheReport::default();
+        delete_plan(plan,&mut report,||Ok(())).unwrap();
+        assert_eq!(report.files,1);assert_eq!(report.bytes,3);assert!(cache.is_dir());assert!(!cache.join("a").exists());assert!(p.join("Cookies").exists());assert!(service.join("CacheStorage").exists());
+        fs::write(cache.join("b"),b"keep").unwrap();fs::hard_link(cache.join("b"),p.join("linked")).unwrap();
+        assert!(plan_cache(&cache).is_err());assert!(cache.join("b").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]fn refuses_wrong_executable(){assert!(find_chrome(Path::new(r"C:\Windows\notepad.exe")).is_err());assert!(find_chrome(Path::new("chrome.exe")).is_err());}
     #[test]fn scopes_profile_and_blocks_archive(){let mut b=[0;16];openssl::rand::rand_bytes(&mut b).unwrap();let root=std::env::temp_dir().join(format!("filelock-chrome-{}",b.iter().map(|x|format!("{x:02x}")).collect::<String>()));fs::create_dir(&root).unwrap();fs::write(root.join("Local State"),b"{}").unwrap();let p=root.join("Profile 1");fs::create_dir(&p).unwrap();fs::write(p.join("Preferences"),b"{}").unwrap();{let (args,_pins)=profile_args(&p).unwrap();assert_eq!(args.len(),2);assert_eq!(args[1],OsString::from("--profile-directory=Profile 1"));}let lock=root.join("Profile 1.lock");fs::write(&lock,b"sample").unwrap();assert!(profile_args(&p).is_err());fs::remove_dir_all(root).unwrap();}
     #[test]fn refuses_unsigned_chrome(){let p=std::env::temp_dir().join(format!("filelock-unsigned-{}",std::process::id()));fs::create_dir(&p).unwrap();let e=p.join("chrome.exe");fs::write(&e,b"not an executable").unwrap();{let f=win_fs::pin(&e,false).unwrap();assert!(verify_google(&e,&f).is_err());}fs::remove_dir_all(p).unwrap();}
