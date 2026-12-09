@@ -9,6 +9,7 @@ use zeroize::{Zeroize, Zeroizing};
 pub const MAGIC: &[u8; 10] = b"FILELOCK\0\x01";
 pub const HEADER: usize = MAGIC.len() + 16 + 12;
 pub const BLOCK: usize = 4 * 1024 * 1024;
+const BATCH: usize = 1024 * 1024;
 pub const MAX_STREAM: u64 = 60 * 1024 * 1024 * 1024;
 const TAG: usize = 16;
 fn invalid(msg: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, msg) }
@@ -91,27 +92,99 @@ pub(crate) fn encode_with<W: Write>(output: &mut W, password: &[u8], produce: im
     let mut c = Crypter::new(Cipher::aes_256_gcm(), Mode::Encrypt, &key[..], Some(&header[26..])).map_err(crypto)?;
     c.pad(false); c.aad_update(&header).map_err(crypto)?;
     output.write_all(&header)?;
-    let mut sink = EncryptSink { output, c, buffer: vec![0;BLOCK+16], hash: Hasher::new(MessageDigest::sha256()).map_err(crypto)?, size:0 };
+    let mut sink = EncryptSink { output, c, buffer: vec![0;BLOCK+16], pending:Zeroizing::new(vec![0;BATCH]), used:0, hash: Hasher::new(MessageDigest::sha256()).map_err(crypto)?, size:0, failed:false };
     produce(&mut sink)?;
     sink.finish()
 }
 
-pub(crate) struct EncryptSink<'a,W:Write> { output: &'a mut W, c:Crypter, buffer:Vec<u8>, hash:Hasher, size:u64 }
+pub(crate) struct EncryptSink<'a,W:Write> {
+    output: &'a mut W, c:Crypter, buffer:Vec<u8>,
+    pending:Zeroizing<Vec<u8>>, used:usize, hash:Hasher, size:u64, failed:bool
+}
 impl<W:Write> Write for EncryptSink<'_,W> {
     fn write(&mut self, data:&[u8]) -> io::Result<usize> {
+        if self.failed{return Err(invalid("Luồng mã hóa đã bị lỗi"));}
         let n=data.len().min(BLOCK); if n==0 { return Ok(0); }
-        self.size=self.size.checked_add(n as u64).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Vượt giới hạn 60 GiB"))?;
-        self.hash.update(&data[..n]).map_err(crypto)?;
-        let m=self.c.update(&data[..n], &mut self.buffer).map_err(crypto)?;
-        self.output.write_all(&self.buffer[..m])?; Ok(n)
+        let result=(||->io::Result<()>{
+            self.size=self.size.checked_add(n as u64).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Vượt giới hạn 60 GiB"))?;
+            let mut data=&data[..n];
+            // Coalesce the small TAR header and file-copy writes. Large
+            // writes bypass the plaintext staging buffer when it is empty.
+            while !data.is_empty(){
+                if self.used==0&&data.len()>=BATCH{
+                    self.hash.update(data).map_err(crypto)?;
+                    let m=self.c.update(data,&mut self.buffer).map_err(crypto)?;
+                    self.output.write_all(&self.buffer[..m])?;
+                    break;
+                }
+                let take=(BATCH-self.used).min(data.len());
+                self.pending[self.used..self.used+take].copy_from_slice(&data[..take]);
+                self.used+=take;data=&data[take..];
+                if self.used==BATCH{self.emit_pending()?;}
+            }
+            Ok(())
+        })();
+        if result.is_err(){self.failed=true;}
+        result.map(|_|n)
     }
-    fn flush(&mut self)->io::Result<()> { self.output.flush() }
+    fn flush(&mut self)->io::Result<()> {
+        if self.failed{return Err(invalid("Luồng mã hóa đã bị lỗi"));}
+        let r=self.emit_pending().and_then(|_|self.output.flush());
+        if r.is_err(){self.failed=true;}r
+    }
 }
 impl<W:Write> EncryptSink<'_,W> {
+    fn emit_pending(&mut self)->io::Result<()>{
+        if self.used==0{return Ok(());}
+        self.hash.update(&self.pending[..self.used]).map_err(crypto)?;
+        let m=self.c.update(&self.pending[..self.used],&mut self.buffer).map_err(crypto)?;
+        self.pending[..self.used].zeroize();self.used=0;
+        self.output.write_all(&self.buffer[..m])
+    }
     fn finish(mut self)->io::Result<Verified> {
+        self.flush()?;
         let n=self.c.finalize(&mut self.buffer).map_err(crypto)?; self.output.write_all(&self.buffer[..n])?;
         let mut tag=[0;TAG]; self.c.get_tag(&mut tag).map_err(crypto)?; self.output.write_all(&tag)?; self.output.flush()?;
         let digest=self.hash.finish().map_err(crypto)?; let mut result=[0;32]; result.copy_from_slice(digest.as_ref());
         Ok(Verified{plaintext_bytes:self.size,tar_sha256:result})
+    }
+}
+
+
+#[cfg(test)]
+mod batch_tests{
+    use super::*;
+    #[test]fn mixed_write_sizes_and_flush_roundtrip(){
+        let data=vec![0x5au8;BLOCK+BATCH+12345];
+        let mut encrypted=Vec::new();
+        let pw=b"FileLock-test-password";
+        let a=encode_with(&mut encrypted,pw,|w|{
+            w.write_all(&data[..17])?;w.flush()?;
+            w.write_all(&data[17..12345])?;
+            w.write_all(&data[12345..BLOCK+17])?;
+            for c in data[BLOCK+17..].chunks(512){w.write_all(c)?;}
+            Ok(())
+        }).unwrap();
+        assert_eq!(a.plaintext_bytes,data.len()as u64);
+        assert_eq!(a.tar_sha256,openssl::sha::sha256(&data));
+        let mut out=Vec::new();
+        let b=decrypt_into(&mut std::io::Cursor::new(encrypted),pw,&mut out).unwrap();
+        assert_eq!(a,b);assert_eq!(out,data);
+    }
+    #[test]fn failed_output_cannot_finalize(){
+        struct Fail{written:usize}
+        impl Write for Fail{
+            fn write(&mut self,b:&[u8])->io::Result<usize>{
+                if self.written>=HEADER{return Err(io::Error::other("injected write failure"));}
+                self.written+=b.len();Ok(b.len())
+            }
+            fn flush(&mut self)->io::Result<()>{Ok(())}
+        }
+        let r=encode_with(&mut Fail{written:0},b"FileLock-test-password",|w|{
+            w.write_all(b"small buffered data")?;
+            assert!(w.flush().is_err());
+            Ok(())
+        });
+        assert!(r.is_err());
     }
 }
