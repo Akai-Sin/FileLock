@@ -67,6 +67,28 @@ pub fn launch(profile:&Path,exe:&Path)->io::Result<()> {
 
 // Deliberately conservative: all Chrome processes must be closed. Never kill
 // a process or attempt to infer ownership from an inaccessible command line.
+/// Determine whether a selected lock target overlaps the configured Chrome
+/// profile. Use real canonical paths when available, with conservative
+/// component-wise Windows case folding. No process termination.
+pub fn lock_profile_overlap(folder:&Path,profile:&Path)->io::Result<bool>{
+    if profile.as_os_str().is_empty(){return Ok(false);}
+    check_path(folder)?;check_path(profile)?;
+    fn norm(p:&Path)->io::Result<PathBuf>{
+        let actual=match fs::canonicalize(p){
+            Ok(p)=>p,
+            Err(e)if e.kind()==io::ErrorKind::NotFound=>p.to_path_buf(),
+            Err(e)=>return Err(e)
+        };
+        let text=actual.to_str().ok_or_else(||invalid("Đường dẫn không phải Unicode"))?;
+        Ok(PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text).to_lowercase()))
+    }
+    let folder=norm(folder)?;let profile=norm(profile)?;
+    Ok(folder.starts_with(&profile)||profile.starts_with(&folder))
+}
+pub fn ensure_profile_closed_for_lock(folder:&Path,profile:&Path)->io::Result<()>{
+    if lock_profile_overlap(folder,profile)?{chrome_closed()?;}
+    Ok(())
+}
 fn chrome_closed()->io::Result<()> {
     use windows_sys::Win32::{Foundation::{CloseHandle,INVALID_HANDLE_VALUE,GetLastError},System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot,Process32FirstW,Process32NextW,PROCESSENTRY32W,TH32CS_SNAPPROCESS}};
     unsafe{

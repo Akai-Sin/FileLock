@@ -148,9 +148,15 @@ impl App{
         let finalize=FINALIZE&&!recovery&&(id==LOCK||id==UNLOCK);
         let auto=finalize&&id==UNLOCK&&SendMessageW(self.control(AUTO),BM_GETCHECK,0,0)==BST_CHECKED as isize;
         let profile=self.path(ID_PROFILE);let exe=self.path(ID_CHROME);
+        let chrome_lock=if finalize&&id==LOCK{
+            match chrome::lock_profile_overlap(&p,&profile){Ok(v)=>v,Err(e)=>{self.log(&format!("Không xác định được phạm vi Chrome Profile: {e}"));return;}}
+        }else{false};
         if finalize{
             let prompt=if id==LOCK&&existing_archive{"Archive đã tồn tại. Tiếp tục khóa bằng cách xác thực archive và đối chiếu các mục nguồn còn lại. Chỉ xóa mục đã xác minh; nếu không có journal khóa, phải khớp toàn bộ. Tiếp tục?"}else if id==LOCK{"Tạo archive, đối chiếu nội dung rồi xóa các mục nguồn đã xác minh. Có thể cần phục hồi riêng nếu gián đoạn. Tiếp tục?"}else{"Khôi phục và đối chiếu rồi xóa archive đã xác thực. Có bản sao độc lập trước khi tiếp tục?"};
-            if MessageBoxW(self.hwnd,wide(prompt).as_ptr(),wide("FileLock — xác nhận thao tác").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
+            let prompt=if id==LOCK&&!chrome_lock{
+                format!("{prompt}\n\nBản khôi phục dùng quyền riêng của tài khoản hiện tại và SYSTEM; không giữ ACL tùy chỉnh, quyền chia sẻ hoặc toàn bộ metadata NTFS.")
+            }else{prompt.to_owned()};
+            if MessageBoxW(self.hwnd,wide(&prompt).as_ptr(),wide("FileLock — xác nhận thao tác").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
             if id==UNLOCK{
                 // Drop only handles for this archive, including paths selected
                 // earlier through a different spelling of the same file.
@@ -174,14 +180,15 @@ impl App{
                 }
                 let (archive,mut message)=match id{
                     LOCK=>{
+                        if chrome_lock{chrome::ensure_profile_closed_for_lock(&p,&profile)?;}
                         let v=if finalize&&existing_archive{let a=archive_path(&p);filelock::crypto::authenticate_file(&a,&pwd)?;a}else{folder::backup(&p,&pwd)?};
                         let saved=match password_store::remember(&p,&pwd){
                             Ok(())=>"Đã lưu mật khẩu DPAPI.".into(),
                             Err(e) if finalize=>return Err(std::io::Error::other(format!("Đã tạo archive {}, nhưng không lưu được mật khẩu: {e}. Không xóa nguồn.",v.display()))),
                             Err(e)=>format!("Không lưu được mật khẩu: {e}")
                         };
-                        if finalize{folder::finalize_lock_verified(&v,&pwd)?;}
-                        let msg=format!("{}: {}. {saved}",if finalize{"Đã khóa thư mục"}else{"Đã tạo bản mã hóa; thư mục nguồn vẫn còn"},v.display());
+                        if finalize{if chrome_lock{chrome::ensure_profile_closed_for_lock(&p,&profile)?;}folder::finalize_lock_verified(&v,&pwd)?;}
+                        let msg=format!("{}: {}. {saved}{}",if finalize{"Đã khóa thư mục"}else{"Đã tạo bản mã hóa; thư mục nguồn vẫn còn"},v.display(),if chrome_lock{" Chrome Profile: tự chấp thuận ACL riêng; không giữ ACL tùy chỉnh."}else{""});
                         (v,msg)
                     },
                     UNLOCK=>{

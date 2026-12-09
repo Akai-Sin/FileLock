@@ -43,7 +43,7 @@ fn same(a:&State,b:&State)->io::Result<bool>{
 }
 fn with_deny(old:&State)->io::Result<State>{
     let entries=aces(&old.acl)?;
-    if entries.iter().any(|a|*a==DENY){return Err(bad("ACL đã có ACE bảo vệ nhưng không có hồ sơ tương ứng"));}
+    if entries.iter().any(|a|*a==DENY.as_slice()){return Err(bad("ACL đã có ACE bảo vệ nhưng không có hồ sơ tương ứng"));}
     let size=8+DENY.len()+entries.iter().map(|e|e.len()).sum::<usize>();
     if size>u16::MAX as usize||entries.len()>=u16::MAX as usize{return Err(bad("ACL quá lớn"));}
     let mut acl=vec![old.acl[0],0,0,0,0,0,0,0];
