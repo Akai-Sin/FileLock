@@ -366,14 +366,18 @@ impl App{
                 }
                 let (archive,mut message)=match id{
                     LOCK=>{
-                        let v=if finalize&&existing_archive{let a=archive_path(&p);filelock::crypto::authenticate_file(&a,&pwd)?;a}else{folder::backup_interactive(&p,&pwd,finalize,&mut ask,&mut report)?};
+                        let mut prepared=None;
+                        let v=if finalize&&existing_archive{let a=archive_path(&p);filelock::crypto::authenticate_file(&a,&pwd)?;a}
+                            else if finalize{let tx=folder::prepare_lock_interactive(&p,&pwd,&mut ask,&mut report)?;let path=tx.path().to_path_buf();prepared=Some(tx);path}
+                            else{folder::backup_interactive(&p,&pwd,false,&mut ask,&mut report)?};
                         let saved=match password_store::remember(&p,&pwd){
                             Ok(())=>"Đã lưu mật khẩu khi khóa.".into(),
                             Err(e) if finalize=>return Err(std::io::Error::other(format!("Đã tạo archive {}, nhưng không lưu được mật khẩu: {e}. Không xóa nguồn.",v.display()))),
                             Err(e)=>format!("Không lưu được mật khẩu: {e}")
                         };
                         if finalize{
-                            let guard=folder::finalize_lock_guarded(&v,&pwd)?;
+                            report("Đang đối chiếu archive và hoàn tất khóa…");
+                            let guard=match prepared{Some(tx)=>tx.finish()?,None=>folder::finalize_lock_guarded(&v,&pwd)?};
                             let message=format!("Đã khóa thư mục: {}. {saved} ACL: tự động xử lý. Đang giữ handle chống ghi/xóa tới khi thoát FileLock.",v.display());
                             return Ok(WorkerResult{message,guard:Some((v.clone(),guard)),selection:Some(v)});
                         }
@@ -381,7 +385,11 @@ impl App{
                         (v,msg)
                     },
                     UNLOCK=>{
-                        let v=if recovery{folder::restore_recovery_copy(&p,&pwd)?}else if finalize&&existing_source{filelock::crypto::authenticate_file(&p,&pwd)?;p.with_extension("")}else{folder::restore_copy(&p,&pwd)?};
+                        let mut prepared=None;
+                        let v=if recovery{folder::restore_recovery_copy(&p,&pwd)?}
+                            else if finalize&&existing_source{filelock::crypto::authenticate_file(&p,&pwd)?;p.with_extension("")}
+                            else if finalize{let tx=folder::prepare_restore(&p,&pwd)?;let path=tx.path().to_path_buf();prepared=Some(tx);path}
+                            else{folder::restore_copy(&p,&pwd)?};
                         // A recovered copy uses its own folder password record. Never
                         // overwrite the original path's record during a separate recovery.
                         let saved=match password_store::remember(&v,&pwd){
@@ -390,7 +398,8 @@ impl App{
                             Err(e)=>format!("Không lưu được mật khẩu: {e}")
                         };
                         if finalize{
-                            folder::finalize_unlock_verified(&p,&pwd)?;
+                            report("Đang đối chiếu dữ liệu khôi phục và hoàn tất mở khóa…");
+                            match prepared{Some(tx)=>tx.finish()?,None=>folder::finalize_unlock_verified(&p,&pwd)?};
                             let mut message=format!("Đã mở khóa: {}. {saved}",v.display());
                             if auto{
                                 match chrome::launch_restored(&v,&profile,&exe){
