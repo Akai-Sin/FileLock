@@ -1,5 +1,5 @@
-//! Non-destructive migration step. The original folder and the original .lock
-//! are retained by default. Experimental finalization is separate and not wired to the UI.
+//! Streaming encrypted backup, verified restoration and explicit finalization.
+//! Backup and restore-copy themselves retain every original data copy.
 //! All published plaintext is extracted into a newly created
 //! user+SYSTEM DACL-protected directory, after a full authentication pass.
 use crate::{archive_path::safe_member,crypto::{self,MAX_STREAM},journal::{self,Journal},win_fs};
@@ -214,7 +214,7 @@ pub fn reconcile_completed(archive:&Path,password:&[u8])->io::Result<bool>{
 }
 
 
-/// Experimental finalization after a verified backup. Not connected to the UI.
+/// Finalization after a verified backup.
 /// Never deletes the archive. A partial removal retains a diagnostic journal
 /// and the authenticated archive. Does not claim secure erasure.
 pub fn finalize_lock_verified(archive:&Path,password:&[u8])->io::Result<()>{
@@ -266,7 +266,7 @@ fn verified_tree(source:&Path,manifest:&Extracted,remove:bool)->io::Result<Vec<(
     fn visit(path:&Path,name:String,held:&mut Vec<(String,bool,File)>,seen:&mut std::collections::BTreeSet<String>,dirs:&std::collections::BTreeSet<String>,files:&BTreeMap<String,[u8;32]>,remove:bool)->io::Result<()>{
         if held.len()>=MAX_HELD||name.matches('/').count()>128||!seen.insert(name.clone()){return Err(invalid("Cây nguồn vượt giới hạn hoặc bị trùng"));}
         let dir=fs::symlink_metadata(path)?.is_dir();
-        let mut f=if remove{win_fs::pin_for_verified_removal(path,dir)?}else{win_fs::pin(path,dir)?};
+        let f=if remove{win_fs::pin_for_verified_removal(path,dir)?}else{win_fs::pin(path,dir)?};
         if dir{
             if !name.is_empty()&&!dirs.contains(&name){return Err(invalid("Có thư mục không nằm trong archive"));}
             held.push((name.clone(),true,f));
@@ -277,12 +277,7 @@ fn verified_tree(source:&Path,manifest:&Extracted,remove:bool)->io::Result<Vec<(
                 visit(&c.path(),child_name,held,seen,dirs,files,remove)?;
             }
         }else{
-            let before=f.metadata()?;
-            let hash=hash_reader(&mut f)?;
-            let after=f.metadata()?;
-            if before.len()!=after.len()||before.modified()?!=after.modified()?||files.get(&name)!=Some(&hash){
-                return Err(invalid("Nội dung nguồn không khớp archive"));
-            }
+            if !files.contains_key(&name){return Err(invalid("Có tệp không nằm trong archive"));}
             held.push((name,false,f));
         }Ok(())
     }
@@ -290,11 +285,35 @@ fn verified_tree(source:&Path,manifest:&Extracted,remove:bool)->io::Result<Vec<(
     if held.len()!=manifest.files.len()+expected_dirs.len()+1||!held.first().is_some_and(|(_,dir,_)|*dir){
         return Err(invalid("Thiếu mục nguồn so với archive"));
     }
+    // Hash in bounded parallel waves with all original handles held; no
+    // additional file openings or deletion occurs in these workers.
+    let workers=std::thread::available_parallelism().map(|n|n.get()).unwrap_or(1).clamp(1,8);
+    let chunk=held.len().div_ceil(workers).max(1);
+    let files=&manifest.files;
+    std::thread::scope(|scope|->io::Result<()>{
+        let mut tasks=Vec::new();
+        for entries in held.chunks_mut(chunk){
+            tasks.push(scope.spawn(move||->io::Result<()>{
+                for (name,dir,f) in entries{
+                    if *dir{continue;}
+                    let before=f.metadata()?;let hash=hash_reader(f)?;let after=f.metadata()?;
+                    if before.len()!=after.len()||before.modified()?!=after.modified()?||files.get(name.as_str())!=Some(&hash){
+                        return Err(invalid("Nội dung nguồn không khớp archive"));
+                    }
+                }Ok(())
+            }));
+        }
+        let mut result=Ok(());
+        for task in tasks{
+            let r=task.join().map_err(|_|invalid("Worker SHA-256 bị gián đoạn")).and_then(|x|x);
+            if result.is_ok(){result=r;}
+        }result
+    })?;
     Ok(held)
 }
 
 
-/// Experimental unlock finalization after a verified restore. Never deletes
+/// Unlock finalization after a verified restore. Never deletes
 /// source files. The selected archive is held exclusively until removed;
 /// every restored entry is pinned and hashed before the deletion.
 pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{

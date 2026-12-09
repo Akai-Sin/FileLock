@@ -150,3 +150,13 @@ pub(crate) fn save_acl(id:&str,data:&[u8])->io::Result<()>{
     if store.read_blob(&path,512*1024)?.as_deref().map(|x|x.as_slice())!=Some(data){return Err(invalid("Không xác minh được hồ sơ ACL"));}
     Ok(())
 }
+
+
+const AUTO_MAGIC:&[u8]=b"FileLock-Rust-auto\0";
+pub fn load_auto_launch()->io::Result<bool>{
+    let s=open()?;let Some(b)=s.read_blob(&s.root.join("auto-launch.dpapi"),4096)? else{return Ok(false);};
+    match b.strip_prefix(AUTO_MAGIC){Some([0])=>Ok(false),Some([1])=>Ok(true),_=>Err(invalid("Tùy chọn Chrome không hợp lệ"))}
+}
+pub fn save_auto_launch(value:bool)->io::Result<()>{
+    let s=open()?;let mut b=AUTO_MAGIC.to_vec();b.push(u8::from(value));s.write_blob(&s.root.join("auto-launch.dpapi"),&b)
+}
