@@ -15,3 +15,5 @@ ACL consent is automatic for all data selected for FileLock lock/unlock, includi
 Full lock/unlock transactions are bounded to 65,536 filesystem entries (including the root), and final verification uses up to 16 workers. Actual capacity depends on available Windows kernel handles and memory. Backup-only mode retains its separate archive limits.
 
 The Windows CI artifact includes `FileLock.zip`, containing the executable, both installers, checksums and instructions. Use the offline setup before a matching GitHub release exists.
+
+The `.lock` suffix is reserved for encrypted archives. Rename a directory ending in `.lock` before starting a new lock transaction.

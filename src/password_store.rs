@@ -10,7 +10,12 @@ fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
 fn key(path:&Path)->io::Result<String>{
     use std::path::{Component,Prefix};
     if !path.is_absolute()||!matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_)))||path.components().any(|c|matches!(c,Component::ParentDir)){return Err(invalid("Đường dẫn lưu mật khẩu không hợp lệ"));}
-    let mut p=path.to_path_buf();if p.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){p.set_extension("");}
+    let mut p=path.to_path_buf();
+    if p.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){
+        if p.is_dir(){return Err(invalid("Tên thư mục kết thúc .lock không được hỗ trợ"));}
+        p.set_extension("");
+        if p.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Tên archive có hậu tố .lock lặp; không dùng chung mật khẩu"));}
+    }
     if p.file_name().is_none(){return Err(invalid("Không lưu mật khẩu cho ổ đĩa gốc"));}
     // Normalize only the drive letter. Preserve component case so a
     // case-sensitive directory cannot accidentally share a saved password.

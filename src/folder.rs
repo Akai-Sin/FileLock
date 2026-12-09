@@ -69,7 +69,8 @@ pub fn backup_for_lock(folder:&Path,password:&[u8])->io::Result<PathBuf>{
     backup_inner(folder,password,true)
 }
 fn backup_inner(folder:&Path,password:&[u8],finalize:bool)->io::Result<PathBuf>{
-    check_absolute(folder)?;let parent=folder.parent().ok_or_else(||invalid("Không hỗ trợ thư mục gốc"))?;let _parents=win_fs::pin_parents(parent)?;let _root=win_fs::pin(folder,true)?;win_fs::guard_user_data(folder)?;
+    check_absolute(folder)?;
+    if folder.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Đổi tên thư mục để không kết thúc bằng .lock; hậu tố này dành cho archive."));}let parent=folder.parent().ok_or_else(||invalid("Không hỗ trợ thư mục gốc"))?;let _parents=win_fs::pin_parents(parent)?;let _root=win_fs::pin(folder,true)?;win_fs::guard_user_data(folder)?;
     let mut name=folder.file_name().ok_or_else(||invalid("Thiếu tên thư mục"))?.to_os_string();name.push(".lock");let dest=parent.join(name);available(&dest)?;
     let before=scan(folder)?;
     if finalize{check_finalize_count(before.len())?;}

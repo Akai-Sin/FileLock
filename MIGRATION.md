@@ -137,3 +137,5 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 - Tối ưu EncryptSink: gom TAR writes nhỏ vào buffer 1 MiB zeroizing, bypass khi write lớn, giảm số lệnh EVP/GCM và ghi ổ đĩa; giữ nguyên scrypt, AES-GCM, SHA-256, định dạng Python và giới hạn 60 GiB. Lỗi ghi làm stream poisoned, không tạo tag thành công. Test write kích thước hỗn hợp, flush, lỗi I/O. Chưa benchmark/CI.
 
 - Giao diện hiển thị trạng thái đang xử lý, màu trạng thái khóa/mở khóa/phục hồi và lưu ý ACL thay cho popup riêng. CI đóng gói FileLock.zip đúng tên gồm app, hai setup, SHA256SUMS, README; tải lên artifact trước acceptance. Chưa xác nhận artifact của commit mới; online setup cần release khớp, offline setup dùng độc lập.
+
+- Reserve .lock suffix for encrypted archive: reject source folders named *.lock before new backup and reject ambiguous repeated suffix in password_store. Prevent DPAPI key collision between directory foo.lock and archive foo.lock. Keep existing archive intact if rejected; explicit recovery copy remains available for legacy archives. Added integration test; not yet run.

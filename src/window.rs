@@ -119,6 +119,9 @@ impl App{
         if self.busy{return;}let selected=self.path(ID_FOLDER);if !selected.is_absolute(){self.log("Hãy chọn đường dẫn tuyệt đối.");return;}
         let p=if id!=LOCK&&(selected.is_dir()||!selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))){archive_path(&selected)}else if id==LOCK&&selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!selected.is_dir(){selected.with_extension("")}else{selected};
         if (id==LOCK&&!p.is_dir()&&!(FINALIZE&&archive_path(&p).is_file()))||(id!=LOCK&&!p.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))){self.log("Chọn thư mục để tạo bản mã hóa, hoặc tệp .lock để kiểm tra/khôi phục.");return;}
+        if id==LOCK&&p.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){
+            self.log("Tên thư mục không được kết thúc bằng .lock; hãy đổi tên trước khi khóa.");return;
+        }
         let existing_source=id==UNLOCK&&p.with_extension("").exists();
         let existing_archive=id==LOCK&&archive_path(&p).is_file();
         let recovery=if existing_source{

@@ -147,3 +147,13 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     assert!(!marker.exists());
     assert!(fs::read_dir(t.path()).unwrap().filter_map(Result::ok).any(|e|e.file_name().to_string_lossy().starts_with(".lock-journal-history-")));
 }
+
+
+#[test]fn reserved_lock_suffix_folder_is_refused_before_writing(){
+    let t=Fixture::new();let src=t.path().join("reserved.LOCK");fs::create_dir(&src).unwrap();fs::write(src.join("data"),b"keep").unwrap();
+    assert!(backup(&src,PW).is_err());
+    assert!(filelock::folder::backup_for_lock(&src,PW).is_err());
+    assert_eq!(fs::read(src.join("data")).unwrap(),b"keep");
+    assert!(!t.path().join("reserved.LOCK.lock").exists());
+    assert!(!t.path().join("reserved.LOCK.lock-journal").exists());
+}
