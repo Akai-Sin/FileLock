@@ -9,12 +9,16 @@ on:
         description: 'Publish a GitHub prerelease after tests (experimental, not production)'
         type: boolean
         default: false
+      benchmark:
+        description: 'Measure production-format encryption and verification on synthetic data'
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -60,6 +64,16 @@ jobs:
           # Offline setup is self-contained; the online installer needs a matching release.
           Compress-Archive -LiteralPath @('dist/FileLock.exe','dist/FileLock-Offline-Setup.exe','dist/FileLock-Setup.exe','dist/SHA256SUMS.txt','README.txt','FORMAT.md') -DestinationPath dist/FileLock.zip
           Get-FileHash dist/FileLock.zip -Algorithm SHA256
+          $checkDir = Join-Path $env:RUNNER_TEMP "filelock-package-check-$env:GITHUB_RUN_ID"
+          Expand-Archive -LiteralPath dist/FileLock.zip -DestinationPath $checkDir
+          $expected = @('FileLock.exe','FileLock-Offline-Setup.exe','FileLock-Setup.exe','SHA256SUMS.txt','README.txt','FORMAT.md')
+          $actual = @(Get-ChildItem -LiteralPath $checkDir -File | Select-Object -ExpandProperty Name)
+          if (Compare-Object ($expected | Sort-Object) ($actual | Sort-Object)) { throw 'ZIP contents do not match expected package' }
+          foreach ($name in $expected) {
+            $source = if ($name -in @('README.txt','FORMAT.md')) { $name } else { Join-Path 'dist' $name }
+            if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath (Join-Path $checkDir $name) -Algorithm SHA256).Hash) { throw "ZIP checksum mismatch: $name" }
+          }
+          Remove-Item -LiteralPath $checkDir -Recurse -Force
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: FileLock-Windows-preview
@@ -75,9 +89,19 @@ jobs:
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
           if exist "%ProgramFiles%\NASM\nasm.exe" set "PATH=%ProgramFiles%\NASM;%PATH%"
           set "RUSTFLAGS=-C target-feature=+crt-static"
-          cargo +stable test --locked --target x86_64-pc-windows-msvc -- --test-threads=1 || exit /b 1
+          rem Use the same optimized profile as the shipped application.
+          rem Run every test binary even when one group fails.
+          cargo +stable test --release --locked --no-fail-fast --target x86_64-pc-windows-msvc -- --test-threads=1 || exit /b 1
           rem Also compile the non-destructive fallback.
           cargo +stable check --locked --target x86_64-pc-windows-msvc --no-default-features || exit /b 1
+      - name: Benchmark production crypto
+        if: inputs.benchmark
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          if exist "%ProgramFiles%\NASM\nasm.exe" set "PATH=%ProgramFiles%\NASM;%PATH%"
+          set "RUSTFLAGS=-C target-feature=+crt-static"
+          cargo +stable test --release --locked --target x86_64-pc-windows-msvc --test crypto_benchmark -- --ignored --nocapture --test-threads=1 || exit /b 1
   publish:
     if: inputs.publish && github.ref == 'refs/heads/main'
     needs: build
