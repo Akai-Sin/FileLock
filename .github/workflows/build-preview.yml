@@ -28,6 +28,34 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Test-Path Cargo.lock -PathType Leaf)) { throw 'Run without publish first, review and commit Cargo.lock from the artifact, then publish.' }
+      - name: Install pinned NASM toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '3.02'
+          $sha256 = '161d0bfaff53c2f9e9f3e69fd0672323ebabafd1268976a5cec11be92a19aee7'
+          $zip = Join-Path $env:RUNNER_TEMP "nasm-$version-win64.zip"
+          $root = Join-Path $env:RUNNER_TEMP 'filelock-nasm'
+          $url = "https://www.nasm.us/pub/nasm/releasebuilds/$version/win64/nasm-$version-win64.zip"
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Invoke-WebRequest -Uri $url -OutFile $zip -TimeoutSec 60
+              break
+            } catch {
+              if ($attempt -eq 3) { throw }
+              Start-Sleep -Seconds (5 * $attempt)
+            }
+          }
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $sha256) {
+            throw 'NASM archive SHA256 mismatch'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $root -Force
+          $bin = Join-Path $root "nasm-$version"
+          $exe = Join-Path $bin 'nasm.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'NASM executable missing' }
+          & $exe -v
+          if ($LASTEXITCODE -ne 0) { throw 'NASM executable check failed' }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Build development binaries on Windows
         shell: cmd
         run: |
@@ -35,8 +63,6 @@ jobs:
           rustup toolchain install stable --profile minimal || exit /b 1
           rustup target add --toolchain stable x86_64-pc-windows-msvc || exit /b 1
           where perl.exe || exit /b 1
-          where nasm.exe || (choco install nasm --yes --no-progress || exit /b 1)
-          if exist "%ProgramFiles%\NASM\nasm.exe" set "PATH=%ProgramFiles%\NASM;%PATH%"
           where nasm.exe || exit /b 1
           set "RUSTFLAGS=-C target-feature=+crt-static"
           if not exist Cargo.lock (
@@ -87,7 +113,6 @@ jobs:
         shell: cmd
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
-          if exist "%ProgramFiles%\NASM\nasm.exe" set "PATH=%ProgramFiles%\NASM;%PATH%"
           set "RUSTFLAGS=-C target-feature=+crt-static"
           rem Use the same optimized profile as the shipped application.
           rem Run every test binary even when one group fails.
@@ -99,7 +124,6 @@ jobs:
         shell: cmd
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
-          if exist "%ProgramFiles%\NASM\nasm.exe" set "PATH=%ProgramFiles%\NASM;%PATH%"
           set "RUSTFLAGS=-C target-feature=+crt-static"
           cargo +stable test --release --locked --target x86_64-pc-windows-msvc --test crypto_benchmark -- --ignored --nocapture --test-threads=1 || exit /b 1
   publish:
