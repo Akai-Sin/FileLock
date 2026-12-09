@@ -244,6 +244,11 @@ pub fn reconcile_completed(archive:&Path,password:&[u8])->io::Result<bool>{
 /// Never deletes the archive. A partial removal retains a diagnostic journal
 /// and the authenticated archive. Does not claim secure erasure.
 pub fn finalize_lock_verified(archive:&Path,password:&[u8])->io::Result<()>{
+    finalize_lock_guarded(archive,password).map(drop)
+}
+/// Complete a lock and retain the exact already-authenticated archive handle.
+/// No reopen, additional Argon2id call or interval without a session guard.
+pub fn finalize_lock_guarded(archive:&Path,password:&[u8])->io::Result<crate::archive_guard::ArchiveGuard>{
     check_absolute(archive)?;
     if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}
     let source=archive.with_extension("");check_absolute(&source)?;
@@ -289,7 +294,8 @@ pub fn finalize_lock_verified(archive:&Path,password:&[u8])->io::Result<()>{
         Err(e)=>return Err(e),
         Ok(_)=>return Err(invalid("Thư mục nguồn vẫn tồn tại; giữ archive và journal"))
     }
-    marker.complete()
+    marker.complete()?;
+    Ok(crate::archive_guard::ArchiveGuard::from_finalized(input,_parents))
 }
 
 fn verified_tree(source:&Path,manifest:&Extracted,remove:bool,allow_subset:bool)->io::Result<Vec<(String,bool,File)>>{

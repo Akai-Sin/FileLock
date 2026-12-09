@@ -169,3 +169,20 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     assert_eq!(fs::read(&p).unwrap(),bytes.as_slice());
     assert!(!p.with_extension("").exists());assert!(!t.path().join("old.lock-journal").exists());
 }
+
+
+#[test]fn completed_lock_transfers_verified_guard_until_dropped(){
+    use filelock::folder::{finalize_lock_guarded,finalize_unlock_verified};
+    let t=Fixture::new();let src=t.path().join("guarded-finalize");
+    fs::create_dir(&src).unwrap();fs::write(src.join("a"),b"safe").unwrap();
+    let archive=backup(&src,PW).unwrap();
+    let guard=finalize_lock_guarded(&archive,PW).unwrap();
+    assert!(!src.exists());assert!(archive.exists());
+    assert!(fs::remove_file(&archive).is_err());
+    assert!(fs::OpenOptions::new().write(true).open(&archive).is_err());
+    restore_copy(&archive,PW).unwrap();
+    assert!(finalize_unlock_verified(&archive,PW).is_err());
+    drop(guard);
+    finalize_unlock_verified(&archive,PW).unwrap();
+    assert!(!archive.exists());assert_eq!(fs::read(src.join("a")).unwrap(),b"safe");
+}

@@ -202,8 +202,13 @@ impl App{
                             Err(e) if finalize=>return Err(std::io::Error::other(format!("Đã tạo archive {}, nhưng không lưu được mật khẩu: {e}. Không xóa nguồn.",v.display()))),
                             Err(e)=>format!("Không lưu được mật khẩu: {e}")
                         };
-                        if finalize{if chrome_lock{chrome::ensure_profile_closed_for_lock(&p,&profile)?;}folder::finalize_lock_verified(&v,&pwd)?;}
-                        let msg=format!("{}: {}. {saved}{}",if finalize{"Đã khóa thư mục"}else{"Đã tạo bản mã hóa; thư mục nguồn vẫn còn"},v.display(),if finalize{" ACL: tự động xử lý."}else{""});
+                        if finalize{
+                            if chrome_lock{chrome::ensure_profile_closed_for_lock(&p,&profile)?;}
+                            let guard=folder::finalize_lock_guarded(&v,&pwd)?;
+                            let message=format!("Đã khóa thư mục: {}. {saved} ACL: tự động xử lý. Đang giữ handle chống ghi/xóa tới khi thoát FileLock.",v.display());
+                            return Ok(WorkerResult{message,guard:Some((v,guard)),selection:Some(p.clone())});
+                        }
+                        let msg=format!("Đã tạo bản mã hóa; thư mục nguồn vẫn còn: {}. {saved}",v.display());
                         (v,msg)
                     },
                     UNLOCK=>{
@@ -235,7 +240,7 @@ impl App{
             })().map_err(|e|e.to_string());let _=tx.send(result);
         });
     }
-    unsafe fn tick(&mut self){let result=self.rx.as_ref().map(|r|r.try_recv());match result{Some(Ok(v))=>{self.rx=None;self.busy=false;for id in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(id),1);}EnableWindow(self.control(AUTO),if FINALIZE{1}else{0});match v{Ok(v)=>{if let Some((p,g))=v.guard{self.guards.insert(p,g);}if let Some(p)=v.selection{let text:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain(Some(0)).collect();SetWindowTextW(self.control(ID_FOLDER),text.as_ptr());}self.log(&v.message);},Err(e)=>self.log(&format!("Không hoàn tất: {e}"))}self.refresh();},Some(Err(mpsc::TryRecvError::Disconnected))=>{self.rx=None;self.busy=false;for id in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(id),1);}EnableWindow(self.control(AUTO),if FINALIZE{1}else{0});self.log("Tiến trình bị gián đoạn. Kiểm tra bản tạm nếu có; không xóa bản gốc.");},_=>{}}if !self.moving&&IsIconic(self.hwnd)==0&&IsWindowVisible(self.hwnd)!=0{InvalidateRect(self.hwnd,null(),0);}}
+    unsafe fn tick(&mut self){let result=self.rx.as_ref().map(|r|r.try_recv());match result{Some(Ok(v))=>{self.rx=None;self.busy=false;for id in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(id),1);}EnableWindow(self.control(AUTO),if FINALIZE{1}else{0});match v{Ok(v)=>{if let Some((p,g))=v.guard{self.guards.insert(p,g);}if let Some(p)=v.selection{let text:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain(Some(0)).collect();SetWindowTextW(self.control(ID_FOLDER),text.as_ptr());}self.log(&v.message);},Err(e)=>self.log(&format!("Không hoàn tất: {e}"))}self.refresh();self.reattach_protection();},Some(Err(mpsc::TryRecvError::Disconnected))=>{self.rx=None;self.busy=false;for id in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(id),1);}EnableWindow(self.control(AUTO),if FINALIZE{1}else{0});self.log("Tiến trình bị gián đoạn. Kiểm tra bản tạm nếu có; không xóa bản gốc.");self.refresh();self.reattach_protection();},_=>{}}if !self.moving&&IsIconic(self.hwnd)==0&&IsWindowVisible(self.hwnd)!=0{InvalidateRect(self.hwnd,null(),0);}}
     unsafe fn paint(&mut self,dc:HDC){let mut r:RECT=std::mem::zeroed();GetClientRect(self.hwnd,&mut r);let(w,h)=(r.right,r.bottom);if w<1||h<1{return;}let mem=CreateCompatibleDC(dc);if mem.is_null(){return;}let bmp=CreateCompatibleBitmap(dc,w,h);if bmp.is_null(){DeleteDC(mem);return;}let old=SelectObject(mem,bmp);let s=scale(self.hwnd);let top=if custom(){px(34,s)}else{0};let l=Layout::new((w as f32/s).round() as i32);let key=(w,h,top,self.scroll,(s*96.) as i32);
         if self.scene.as_ref().map(|c|c.key)!=Some(key){self.scene=None;let bgdc=CreateCompatibleDC(dc);if !bgdc.is_null(){let b=CreateCompatibleBitmap(dc,w,h);if !b.is_null(){let o=SelectObject(bgdc,b);self.renderer.background(bgdc,w,h,l,s,top,self.scroll,self.force_gdi);self.scene=Some(SceneCache{dc:bgdc,bmp:b,old:o,key});}else{DeleteDC(bgdc);}}}
         if let Some(c)=&self.scene{BitBlt(mem,0,0,w,h,c.dc,0,0,SRCCOPY);}else{self.renderer.background(mem,w,h,l,s,top,self.scroll,self.force_gdi);}

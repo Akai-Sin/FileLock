@@ -5,6 +5,8 @@ use crate::{crypto,win_fs};
 use std::{fs::File,io::{self,Read},path::Path};
 pub struct ArchiveGuard{_file:File,_parents:Vec<File>}
 impl ArchiveGuard{
+    // Only the finalizer may transfer its already authenticated pinned file.
+    pub(crate) fn from_finalized(file:File,parents:Vec<File>)->Self{Self{_file:file,_parents:parents}}
     pub fn hold_verified(path:&Path,password:&[u8])->io::Result<(Self,crypto::Verified)>{
         if !path.is_absolute()||!path.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(io::Error::new(io::ErrorKind::InvalidInput,"Yêu cầu tệp .lock tuyệt đối"));}
         let _parents=win_fs::pin_parents(path.parent().ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"Thiếu thư mục cha"))?)?;
