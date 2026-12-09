@@ -120,3 +120,19 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     {let _open=fs::File::open(&archive).unwrap();assert!(finalize_unlock_verified(&archive,PW).is_err());assert!(archive.exists());}
     finalize_unlock_verified(&archive,PW).unwrap();assert!(!archive.exists());assert_eq!(fs::read(src.join("file")).unwrap(),b"content");assert!(!t.path().join("unlock.lock-journal").exists());
 }
+
+
+#[test]fn resume_partial_lock_only_removes_matching_remaining_files(){
+    use filelock::folder::finalize_lock_verified;
+    let t=Fixture::new();let src=t.path().join("resume-lock");fs::create_dir(&src).unwrap();
+    fs::write(src.join("a"),b"first").unwrap();fs::write(src.join("b"),b"second").unwrap();
+    let archive=backup(&src,PW).unwrap();let marker=t.path().join("resume-lock.lock-journal");
+    let body=format!("FileLock-Rust journal\naction=finalize-lock\nfolder={:?}\narchive={:?}\nstage={:?}\n",src.as_os_str(),archive.as_os_str(),archive.as_os_str());
+    fs::write(&marker,&body).unwrap();fs::remove_file(src.join("a")).unwrap();fs::write(src.join("new"),b"unarchived").unwrap();
+    assert!(finalize_lock_verified(&archive,PW).is_err());assert!(src.join("b").exists());assert!(src.join("new").exists());assert!(marker.exists());
+    fs::remove_file(src.join("new")).unwrap();
+    assert!(finalize_lock_verified(&archive,b"wrong password").is_err());assert!(src.join("b").exists());
+    finalize_lock_verified(&archive,PW).unwrap();assert!(!src.exists());assert!(!marker.exists());assert!(archive.exists());
+    restore_copy(&archive,PW).unwrap();filelock::folder::finalize_unlock_verified(&archive,PW).unwrap();
+    assert_eq!(fs::read(src.join("a")).unwrap(),b"first");assert_eq!(fs::read(src.join("b")).unwrap(),b"second");
+}

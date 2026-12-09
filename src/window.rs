@@ -118,11 +118,16 @@ impl App{
     unsafe fn operation(&mut self,id:i32){
         if self.busy{return;}let selected=self.path(ID_FOLDER);if !selected.is_absolute(){self.log("Hãy chọn đường dẫn tuyệt đối.");return;}
         let p=if id!=LOCK&&(selected.is_dir()||!selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))){archive_path(&selected)}else if id==LOCK&&selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!selected.is_dir(){selected.with_extension("")}else{selected};
-        if (id==LOCK&&!p.is_dir())||(id!=LOCK&&!p.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))){self.log("Chọn thư mục để tạo bản mã hóa, hoặc tệp .lock để kiểm tra/khôi phục.");return;}
-        let recovery=if id==UNLOCK&&p.with_extension("").exists(){
-            let prompt="Thư mục đích đã tồn tại. Khôi phục sang một thư mục FileLock-recovered mới, giữ nguyên cả thư mục cũ và tệp .lock?";
-            if MessageBoxW(self.hwnd,wide(prompt).as_ptr(),wide("Khôi phục riêng").as_ptr(),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES{return;}
-            true
+        if (id==LOCK&&!p.is_dir()&&!(FINALIZE&&archive_path(&p).is_file()))||(id!=LOCK&&!p.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))){self.log("Chọn thư mục để tạo bản mã hóa, hoặc tệp .lock để kiểm tra/khôi phục.");return;}
+        let existing_source=id==UNLOCK&&p.with_extension("").exists();
+        let existing_archive=id==LOCK&&archive_path(&p).is_file();
+        let recovery=if existing_source{
+            let prompt=if FINALIZE{"Thư mục đích đã tồn tại.\nCó: đối chiếu toàn bộ với archive và hoàn tất mở khóa nếu khớp.\nKhông: khôi phục sang thư mục riêng, giữ mọi bản dữ liệu.\nHủy: không thao tác."}else{"Thư mục đích đã tồn tại. Khôi phục sang thư mục riêng?"};
+            if FINALIZE{
+                match MessageBoxW(self.hwnd,wide(prompt).as_ptr(),wide("Tiếp tục hoặc phục hồi riêng").as_ptr(),MB_YESNOCANCEL|MB_ICONQUESTION|MB_DEFBUTTON3){IDYES=>false,IDNO=>true,_=>return}
+            }else{
+                if MessageBoxW(self.hwnd,wide(prompt).as_ptr(),wide("Khôi phục riêng").as_ptr(),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES{return;}true
+            }
         }else if id==UNLOCK{
             let mut marker=p.as_os_str().to_os_string();marker.push("-journal");
             if std::fs::symlink_metadata(PathBuf::from(marker)).is_ok(){
@@ -144,7 +149,7 @@ impl App{
         let auto=finalize&&id==UNLOCK&&SendMessageW(self.control(AUTO),BM_GETCHECK,0,0)==BST_CHECKED as isize;
         let profile=self.path(ID_PROFILE);let exe=self.path(ID_CHROME);
         if finalize{
-            let prompt=if id==LOCK{"Tạo archive, đối chiếu nội dung rồi xóa các mục nguồn đã xác minh. Có thể cần phục hồi riêng nếu gián đoạn. Tiếp tục?"}else{"Khôi phục và đối chiếu rồi xóa archive đã xác thực. Có bản sao độc lập trước khi tiếp tục?"};
+            let prompt=if id==LOCK&&existing_archive{"Archive đã tồn tại. Tiếp tục khóa bằng cách xác thực archive và đối chiếu các mục nguồn còn lại. Chỉ xóa mục đã xác minh; nếu không có journal khóa, phải khớp toàn bộ. Tiếp tục?"}else if id==LOCK{"Tạo archive, đối chiếu nội dung rồi xóa các mục nguồn đã xác minh. Có thể cần phục hồi riêng nếu gián đoạn. Tiếp tục?"}else{"Khôi phục và đối chiếu rồi xóa archive đã xác thực. Có bản sao độc lập trước khi tiếp tục?"};
             if MessageBoxW(self.hwnd,wide(prompt).as_ptr(),wide("FileLock — xác nhận thao tác").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
             if id==UNLOCK{self.guards.remove(&p);}
         }
@@ -164,7 +169,7 @@ impl App{
                 }
                 let (archive,mut message)=match id{
                     LOCK=>{
-                        let v=folder::backup(&p,&pwd)?;
+                        let v=if finalize&&existing_archive{let a=archive_path(&p);filelock::crypto::authenticate_file(&a,&pwd)?;a}else{folder::backup(&p,&pwd)?};
                         let saved=match password_store::remember(&p,&pwd){
                             Ok(())=>"Đã lưu mật khẩu DPAPI.".into(),
                             Err(e) if finalize=>return Err(std::io::Error::other(format!("Đã tạo archive {}, nhưng không lưu được mật khẩu: {e}. Không xóa nguồn.",v.display()))),
@@ -175,7 +180,7 @@ impl App{
                         (v,msg)
                     },
                     UNLOCK=>{
-                        let v=if recovery{folder::restore_recovery_copy(&p,&pwd)?}else{folder::restore_copy(&p,&pwd)?};
+                        let v=if recovery{folder::restore_recovery_copy(&p,&pwd)?}else if finalize&&existing_source{filelock::crypto::authenticate_file(&p,&pwd)?;p.with_extension("")}else{folder::restore_copy(&p,&pwd)?};
                         let saved=match password_store::remember(&p,&pwd){
                             Ok(())=>"Đã lưu mật khẩu DPAPI.".into(),
                             Err(e) if finalize=>return Err(std::io::Error::other(format!("Đã khôi phục {}, nhưng không lưu được mật khẩu: {e}. Giữ archive.",v.display()))),

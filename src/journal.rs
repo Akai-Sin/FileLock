@@ -38,7 +38,7 @@ impl Journal{
         let expected_folder=format!("folder={:?}",folder.as_os_str());
         let expected_archive=format!("archive={:?}",archive.as_os_str());
         let header=lines.next();
-        let action=match lines.next(){Some("action=backup-copy")=>"backup-copy",Some("action=restore-copy")=>"restore-copy",_=>""};
+        let action=match lines.next(){Some("action=backup-copy")=>"backup-copy",Some("action=restore-copy")=>"restore-copy",Some("action=finalize-lock")=>"finalize-lock",Some("action=finalize-unlock")=>"finalize-unlock",_=>""};
         if header!=Some("FileLock-Rust journal")||action.is_empty()||
             lines.next()!=Some(expected_folder.as_str())||lines.next()!=Some(expected_archive.as_str())||
             !lines.next().is_some_and(|x|x.starts_with("stage="))||lines.next().is_some(){
@@ -46,8 +46,9 @@ impl Journal{
         }
         Ok(Some(Self{file,path,action:action.to_owned()}))
     }
+    pub(crate) fn action(&self)->&str{&self.action}
     pub(crate) fn archive_interrupted_restore(self,history:&Path)->io::Result<()> {
-        if self.action!="restore-copy"{return Err(io::Error::new(io::ErrorKind::InvalidData,"Journal không phải thao tác khôi phục"));}
+        if !matches!(self.action.as_str(),"restore-copy"|"finalize-lock"){return Err(io::Error::new(io::ErrorKind::InvalidData,"Journal không phù hợp để thử lại khôi phục"));}
         // Rename only this exclusive marker, preserving its diagnostic contents.
         // No stage path from the marker is interpreted.
         win_fs::rename_held(&self.file,history)

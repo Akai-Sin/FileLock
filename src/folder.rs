@@ -193,6 +193,7 @@ pub fn reconcile_completed(archive:&Path,password:&[u8])->io::Result<bool>{
     let dest=archive.with_extension("");check_absolute(&dest)?;
     let _parents=win_fs::pin_parents(archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?)?;
     let Some(marker)=Journal::open_completed_candidate(&dest,archive)? else{return Ok(false);};
+    if !matches!(marker.action(),"backup-copy"|"restore-copy"){return Err(invalid("Journal finalizer: dùng nút khóa/mở khóa để tiếp tục; không xóa journal bằng đối chiếu thông thường"));}
     let _root=win_fs::pin(&dest,true)?;
     let mut input=win_fs::pin(archive,false)?;
     let expected=crypto::authenticate(&mut input,password)?;
@@ -223,7 +224,9 @@ pub fn finalize_lock_verified(archive:&Path,password:&[u8])->io::Result<()>{
     let source=archive.with_extension("");check_absolute(&source)?;
     let parent=archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?;
     let _parents=win_fs::pin_parents(parent)?;
-    journal::check(&source)?;
+    let existing=Journal::open_completed_candidate(&source,archive)?;
+    if existing.as_ref().is_some_and(|j|j.action()!="finalize-lock"){return Err(invalid("Journal không phải giao dịch khóa đang dở"));}
+    let resume=existing.is_some();
     let mut input=win_fs::pin(archive,false)?;
     let expected=crypto::authenticate(&mut input,password)?;
     let (tx,rx)=mpsc::sync_channel(2);
@@ -236,11 +239,15 @@ pub fn finalize_lock_verified(archive:&Path,password:&[u8])->io::Result<()>{
         let parsed=parsed?;if decoded?!=expected{return Err(invalid("Bản mã đã thay đổi"));}Ok(parsed)
     })?;
     win_fs::guard_user_data(&source)?;win_fs::guard_user_data(archive)?;
-    let mut held=verified_tree(&source,&manifest,true)?;
+    let mut held=match fs::symlink_metadata(&source){
+        Err(e)if e.kind()==io::ErrorKind::NotFound&&resume=>Vec::new(),
+        Err(e)=>return Err(e),
+        Ok(_)=>verified_tree(&source,&manifest,true,resume)?
+    };
     // Ensure archive remains authenticated and held, and create a durable
     // marker before the first irreversible removal. No path-based recursive
     // deletion: delete only previously authenticated entries by exact handles.
-    let marker=Journal::begin(&source,archive,archive,"finalize-lock")?;
+    let marker=match existing{Some(j)=>j,None=>Journal::begin(&source,archive,archive,"finalize-lock")?};
     crate::archive_acl::protect(archive,&input)?;
     held.sort_by(|a,b| b.0.split('/').count().cmp(&a.0.split('/').count()).then_with(||a.1.cmp(&b.1)).then_with(||b.0.len().cmp(&a.0.len())));
     for (name,dir,f) in held{
@@ -255,7 +262,7 @@ pub fn finalize_lock_verified(archive:&Path,password:&[u8])->io::Result<()>{
     marker.complete()
 }
 
-fn verified_tree(source:&Path,manifest:&Extracted,remove:bool)->io::Result<Vec<(String,bool,File)>>{
+fn verified_tree(source:&Path,manifest:&Extracted,remove:bool,allow_subset:bool)->io::Result<Vec<(String,bool,File)>>{
     // Bound OS handles; fail closed for trees larger than this initial engine.
     // All files must remain exclusively open between hashing and deletion.
     const MAX_HELD:usize=8192;
@@ -282,7 +289,7 @@ fn verified_tree(source:&Path,manifest:&Extracted,remove:bool)->io::Result<Vec<(
         }Ok(())
     }
     visit(source,String::new(),&mut held,&mut seen,&expected_dirs,&manifest.files,remove)?;
-    if held.len()!=manifest.files.len()+expected_dirs.len()+1||!held.first().is_some_and(|(_,dir,_)|*dir){
+    if (!allow_subset&&held.len()!=manifest.files.len()+expected_dirs.len()+1)||!held.first().is_some_and(|(_,dir,_)|*dir){
         return Err(invalid("Thiếu mục nguồn so với archive"));
     }
     // Hash in bounded parallel waves with all original handles held; no
@@ -321,7 +328,8 @@ pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{
     if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}
     let source=archive.with_extension("");check_absolute(&source)?;
     let _parents=win_fs::pin_parents(archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?)?;
-    journal::check(&source)?;
+    let existing=Journal::open_completed_candidate(&source,archive)?;
+    if existing.as_ref().is_some_and(|j|j.action()!="finalize-unlock"){return Err(invalid("Journal không phải giao dịch mở khóa đang dở"));}
     let mut input=win_fs::pin_exclusive_read(archive)?;
     let expected=crypto::authenticate(&mut input,password)?;
     let (tx,rx)=mpsc::sync_channel(2);
@@ -334,8 +342,8 @@ pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{
         let parsed=parsed?;if decoded?!=expected{return Err(invalid("Bản mã đã thay đổi"));}Ok(parsed)
     })?;
     win_fs::guard_user_data(&source)?;win_fs::guard_user_data(archive)?;
-    let _held=verified_tree(&source,&manifest,false)?;
-    let marker=Journal::begin(&source,archive,archive,"finalize-unlock")?;
+    let _held=verified_tree(&source,&manifest,false,false)?;
+    let marker=match existing{Some(j)=>j,None=>Journal::begin(&source,archive,archive,"finalize-unlock")?};
     let id=crate::archive_acl::identity(&input)?;
     crate::archive_acl::unprotect(archive,&input)?;
     drop(input);

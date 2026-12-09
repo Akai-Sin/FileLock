@@ -117,3 +117,7 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 - UI nhận đường dẫn thư mục hoặc archive tương ứng, nhận biết locked/unlocked/journal/có cả hai bản; cập nhật lựa chọn sau khi thao tác. Lưu checkbox Chrome bằng DPAPI riêng; không tự mở lúc khởi động. Giữ cả handle cha của archive trong phiên. Đối chiếu SHA-256 ở finalizer bằng tối đa 8 worker, tất cả file được giữ handle xuyên suốt; không xóa trong worker. Không có benchmark thực tế; scan/restore vẫn chưa tối ưu ngang Python.
 
 - Khóa/mở khóa đã bật mặc định theo yêu cầu; không chờ nghiệm thu để tiếp tục. Mở khóa finalizer yêu cầu handle đọc độc quyền trước khi sửa ACL/journal, giảm xung đột; cleanup hồ sơ ACL sau khi xóa thành công (best effort). Thêm test ACL tồn tại khi đóng handle. Workflow build và upload artifact trước acceptance tests, vẫn báo thất bại nếu test lỗi; publish chính thức không bị bỏ qua gate. Không có EXE mới xác nhận ở thời điểm commit.
+
+## Tiếp tục giao dịch khóa/mở khóa
+
+- Journal nhận dạng finalize-lock/finalize-unlock, giữ handle độc quyền marker khi tiếp tục. Resume lock chỉ chấp nhận các mục nguồn còn lại thuộc manifest đã xác thực và khớp SHA-256, từ chối mục mới hoặc bị sửa. Resume unlock luôn yêu cầu toàn bộ bản plaintext khớp archive. Không dùng đường dẫn stage từ journal. Khi source đã biến mất và có finalize-lock journal hợp lệ, xác thực archive rồi hoàn tất bảo vệ và marker. UI hỏi rõ giữa tiếp tục finalizer hoặc khôi phục riêng, không ghi đè. Thêm ca kiểm thử partial lock và dữ liệu ngoài archive. Chưa nghiệm thu Windows.
