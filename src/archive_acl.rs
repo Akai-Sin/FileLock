@@ -38,8 +38,21 @@ fn aces(bytes:&[u8])->io::Result<Vec<&[u8]>>{
         out.push(&bytes[pos..pos+n]);pos+=n;
     }Ok(out)
 }
-fn same(a:&State,b:&State)->io::Result<bool>{
-    Ok(a.protected==b.protected&&a.readonly==b.readonly&&aces(&a.acl)?==aces(&b.acl)?)
+fn same_acl(a:&State,b:&State)->io::Result<bool>{
+    if a.protected!=b.protected{return Ok(false);}
+    let aa=aces(&a.acl)?;let bb=aces(&b.acl)?;
+    if aa.len()!=bb.len(){return Ok(false);}
+    // Windows may convert inherited ACEs into explicit ACEs when disabling
+    // inheritance. On a protected file DACL this marker does not change
+    // effective access. Compare every other byte, including order and mask.
+    Ok(aa.iter().zip(bb.iter()).all(|(x,y)|{
+        x.len()==y.len()&&x[0]==y[0]&&
+        (if a.protected{x[1]&!0x10==y[1]&!0x10}else{x[1]==y[1]})&&x[2..]==y[2..]
+    }))
+}
+fn same(a:&State,b:&State)->io::Result<bool>{Ok(a.readonly==b.readonly&&same_acl(a,b)?)}
+fn difference(actual:&State,expected:&State)->String{
+    format!("protected={}/{}, readonly={}/{}, ACE count={}/{}",actual.protected,expected.protected,actual.readonly,expected.readonly,aces(&actual.acl).map(|a|a.len()).unwrap_or(0),aces(&expected.acl).map(|a|a.len()).unwrap_or(0))
 }
 fn with_deny(old:&State)->io::Result<State>{
     let entries=aces(&old.acl)?;
@@ -49,7 +62,11 @@ fn with_deny(old:&State)->io::Result<State>{
     let mut acl=vec![old.acl[0],0,0,0,0,0,0,0];
     acl[2..4].copy_from_slice(&(size as u16).to_le_bytes());acl[4..6].copy_from_slice(&((entries.len()+1)as u16).to_le_bytes());
     acl.extend_from_slice(&DENY);
-    for ace in entries{acl.extend_from_slice(ace);}
+    for ace in entries{
+        let start=acl.len();acl.extend_from_slice(ace);
+        // Preserve the existing permission as explicit on the protected file.
+        acl[start+1]&=!0x10;
+    }
     Ok(State{acl,protected:true,readonly:true})
 }
 fn read_state(f:&File)->io::Result<State>{unsafe{
@@ -99,7 +116,7 @@ pub(crate) fn protect(path:&Path,held:&File)->io::Result<()>{
     if !ntfs(held)?{return Ok(());} // non-NTFS: session-only protection
     let m=metadata(path,held)?;let id=identity(held)?;let current=read_state(&m)?;
     let (old,new)=match password_store::load_acl(&id)?{
-        Some(b)=>{let (old,new)=decode(&id,&b)?;if same(&current,&new)?{return Ok(());}if !same(&current,&old)?{return Err(bad("ACL đã thay đổi; giữ nguyên nguồn"));}(old,new)},
+        Some(b)=>{let (old,new)=decode(&id,&b)?;if same(&current,&new)?{return Ok(());}if !same_acl(&current,&old)?&&!same_acl(&current,&new)?{return Err(bad("ACL đã thay đổi; giữ nguyên nguồn"));}(old,new)},
         None=>{let new=with_deny(&current)?;password_store::save_acl(&id,&record(&id,&current,&new))?;(current,new)}
     };
     let result=(||{
@@ -107,7 +124,7 @@ pub(crate) fn protect(path:&Path,held:&File)->io::Result<()>{
         let actual=read_state(&m)?;
         // Refuse unexpected Windows normalization rather than overwrite an
         // unrelated ACL; compare ACE contents rather than padding bytes.
-        if !same(&actual,&new)?{return Err(bad("Windows không xác nhận ACL bảo vệ"));}
+        if !same(&actual,&new)?{return Err(io::Error::new(io::ErrorKind::InvalidData,format!("Windows không xác nhận ACL bảo vệ: {}",difference(&actual,&new))));}
         let check=metadata(path,held)?;if identity(&check)?!=id{return Err(bad("Không mở lại được metadata archive"));}
         Ok(())
     })();
@@ -122,9 +139,10 @@ pub(crate) fn unprotect(path:&Path,held:&File)->io::Result<()>{
     let Some(b)=password_store::load_acl(&id)? else{return Ok(());};
     let (old,new)=decode(&id,&b)?;let m=metadata(path,held)?;let current=read_state(&m)?;
     if same(&current,&old)?{return Ok(());}
-    if !same(&current,&new)?{return Err(bad("ACL không khớp hồ sơ FileLock; không tự thay đổi"));}
+    if !same_acl(&current,&new)?&&!same_acl(&current,&old)?{return Err(bad("ACL không khớp hồ sơ FileLock; không tự thay đổi"));}
     if let Err(e)=set_state(&m,&old){let _=set_state(&m,&new);return Err(e);}
-    if !same(&read_state(&m)?,&old)?{let _=set_state(&m,&new);return Err(bad("Không xác nhận được ACL gốc"));}
+    let actual=read_state(&m)?;
+    if !same(&actual,&old)?{let _=set_state(&m,&new);return Err(io::Error::new(io::ErrorKind::InvalidData,format!("Không xác nhận được ACL gốc: {}",difference(&actual,&old))));}
     Ok(())
 }
 #[cfg(test)]mod tests{
@@ -142,6 +160,16 @@ pub(crate) fn unprotect(path:&Path,held:&File)->io::Result<()>{
         assert!(std::fs::remove_file(&p).is_err());
         let f=win_fs::pin_exclusive_read(&p).unwrap();unprotect(&p,&f).unwrap();assert!(same(&old,&read_state(&f).unwrap()).unwrap());drop(f);
         std::fs::remove_file(&p).unwrap();password_store::forget_acl(&id).unwrap();
+    }
+    #[test]fn protected_acl_normalizes_inherited_marker_only(){
+        let old=State{acl:vec![2,0,28,0,1,0,0,0,0,0x10,20,0,1,0,0,0,1,1,0,0,0,0,0,1,0,0,0,0],protected:false,readonly:false};
+        let new=with_deny(&old).unwrap();let mut normalized=new.clone();
+        normalized.acl[8+DENY.len()+1]|=0x10;
+        assert!(same(&new,&normalized).unwrap());
+        normalized.acl[8+DENY.len()+4]^=1;
+        assert!(!same(&new,&normalized).unwrap());
+        let mut other=old.clone();other.acl[9]&=!0x10;
+        assert!(!same(&old,&other).unwrap());
     }
     #[test]fn reversible_record(){
         let old=State{acl:vec![2,0,8,0,0,0,0,0],protected:false,readonly:false};
