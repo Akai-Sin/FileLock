@@ -2,14 +2,21 @@
 //! The container is versioned internally; no Python wire-format dependency.
 //! An authenticated final empty frame is mandatory, and trailing bytes fail.
 use aes_gcm::{aead::{AeadInPlace,KeyInit},Aes256Gcm,Nonce,Tag};
-use argon2::{Argon2,Algorithm,Version,Params};
+use argon2::{Argon2,Algorithm,Version,Params,Block};
+use hkdf::Hkdf;
+use sha2::Sha256;
 use openssl::{hash::{Hasher,MessageDigest},rand::rand_bytes};
 use std::{io::{self,Read,Seek,SeekFrom,Write},path::Path,fs::OpenOptions};
 use zeroize::{Zeroize,Zeroizing};
 
-pub const MAGIC:&[u8;10]=b"FILELOCK\0\x02";
+pub const MAGIC:&[u8;10]=b"FILELOCK\0\x03";
 const OLD_MAGIC:&[u8;10]=b"FILELOCK\0\x01";
-pub const HEADER:usize=50; // magic, 32-byte salt, 8-byte nonce prefix
+const OLD_RUST_MAGIC:&[u8;10]=b"FILELOCK\0\x02";
+const PREFIX:usize=62; // magic, salt32, frame nonce prefix8, wrapping nonce12
+pub const HEADER:usize=110; // prefix + wrapped DEK32 + GCM tag16
+const EPOCH_FRAMES:u32=256; // at most 1 GiB of plaintext per epoch key
+const KDF_KIB:u32=2*1024*1024;
+const KDF_LANES:u32=4;
 pub const BLOCK:usize=4*1024*1024;
 pub const MAX_STREAM:u64=1024*1024*1024*1024;
 const MAX_FRAMES:u32=1_048_576;
@@ -19,12 +26,72 @@ pub const MIN_ARCHIVE:usize=HEADER+FRAME_OVERHEAD;
 fn invalid(msg:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,msg)}
 fn crypto(e:openssl::error::ErrorStack)->io::Error{io::Error::other(e)}
 fn auth_error()->io::Error{invalid("Mật khẩu sai hoặc khối dữ liệu bị thay đổi")}
-fn derive(password:&[u8],salt:&[u8])->io::Result<Aes256Gcm>{
+// Dedicated heap allocation, never move the key bytes after locking.
+// Failure to lock is an error on Windows; no silent security downgrade.
+struct Secret{bytes:Box<[u8;32]>}
+impl Secret{
+    fn new()->io::Result<Self>{
+        let mut bytes=Box::new([0u8;32]);
+        #[cfg(windows)]{
+            use windows_sys::Win32::System::Memory::VirtualLock;
+            if unsafe{VirtualLock(bytes.as_mut_ptr().cast(),32)}==0{return Err(io::Error::last_os_error());}
+        }
+        Ok(Self{bytes})
+    }
+}
+impl Drop for Secret{
+    fn drop(&mut self){
+        self.bytes.as_mut().zeroize();
+        #[cfg(windows)]unsafe{windows_sys::Win32::System::Memory::VirtualUnlock(self.bytes.as_mut_ptr().cast(),32);}
+    }
+}
+fn derive(password:&[u8],salt:&[u8])->io::Result<Secret>{
     if password.is_empty()||password.len()>4096{return Err(invalid("Mật khẩu không hợp lệ"));}
-    let params=Params::new(64*1024,3,4,Some(32)).map_err(|_|invalid("Cấu hình Argon2id lỗi"))?;
-    let mut key=Zeroizing::new([0u8;32]);
-    Argon2::new(Algorithm::Argon2id,Version::V0x13,params).hash_password_into(password,salt,&mut key[..]).map_err(|_|invalid("Không dẫn xuất được khóa Argon2id"))?;
-    Aes256Gcm::new_from_slice(&key[..]).map_err(|_|invalid("Không tạo được khóa AES"))
+    // Serialize expensive KDFs inside this process. Never downgrade silently.
+    static KDF:std::sync::Mutex<()>=std::sync::Mutex::new(());
+    let _guard=KDF.lock().map_err(|_|invalid("Argon2id worker bị gián đoạn"))?;
+    let params=Params::new(KDF_KIB,1,KDF_LANES,Some(32)).map_err(|_|invalid("Cấu hình Argon2id lỗi"))?;
+    let mut key=Secret::new()?;
+    let mut memory=Vec::<Block>::new();
+    memory.try_reserve_exact(KDF_KIB as usize).map_err(|_|io::Error::other("Không đủ RAM cho Argon2id 2 GiB"))?;
+    memory.resize(KDF_KIB as usize,Block::default());
+    let mut memory=Zeroizing::new(memory);
+    Argon2::new(Algorithm::Argon2id,Version::V0x13,params).hash_password_into_with_memory(password,salt,&mut key.bytes[..],&mut memory[..]).map_err(|_|invalid("Không dẫn xuất được khóa Argon2id"))?;
+    Ok(key)
+}
+fn wrap_cipher(kek:&Secret)->io::Result<Aes256Gcm>{
+    Aes256Gcm::new_from_slice(&kek.bytes[..]).map_err(|_|invalid("Không tạo được khóa bọc"))
+}
+fn make_header(password:&[u8])->io::Result<([u8;HEADER],Secret)>{
+    let mut header=[0;HEADER];header[..10].copy_from_slice(MAGIC);rand_bytes(&mut header[10..PREFIX]).map_err(crypto)?;
+    let mut dek=Secret::new()?;rand_bytes(&mut dek.bytes[..]).map_err(crypto)?;
+    let kek=derive(password,&header[10..42])?;
+    let cipher=wrap_cipher(&kek)?;
+    let mut wrapped=Zeroizing::new([0u8;32]);wrapped.copy_from_slice(&dek.bytes[..]);
+    let tag=cipher.encrypt_in_place_detached(Nonce::from_slice(&header[50..62]),&header[..PREFIX],&mut wrapped[..]).map_err(|_|invalid("Không bọc được khóa dữ liệu"))?;
+    header[PREFIX..PREFIX+32].copy_from_slice(&wrapped[..]);header[PREFIX+32..].copy_from_slice(&tag);
+    Ok((header,dek))
+}
+fn unwrap_header(password:&[u8],header:&[u8;HEADER])->io::Result<Secret>{
+    let kek=derive(password,&header[10..42])?;
+    let cipher=wrap_cipher(&kek)?;
+    let mut dek=Secret::new()?;dek.bytes.copy_from_slice(&header[PREFIX..PREFIX+32]);
+    cipher.decrypt_in_place_detached(Nonce::from_slice(&header[50..62]),&header[..PREFIX],&mut dek.bytes[..],Tag::from_slice(&header[PREFIX+32..])).map_err(|_|auth_error())?;
+    Ok(dek)
+}
+struct EpochCipher{dek:Secret,current:Option<(u32,Aes256Gcm)>}
+impl EpochCipher{
+    fn new(dek:Secret)->Self{Self{dek,current:None}}
+    fn get(&mut self,index:u32)->io::Result<&Aes256Gcm>{
+        let epoch=index/EPOCH_FRAMES;
+        if self.current.as_ref().map(|x|x.0)!=Some(epoch){
+            let mut info=b"FileLock-v3-data-epoch!".to_vec();info.extend_from_slice(&epoch.to_be_bytes());
+            let hk=Hkdf::<Sha256>::new(Some(b"FileLock-v3-data"),&self.dek.bytes[..]);
+            let mut key=Secret::new()?;hk.expand(&info,&mut key.bytes[..]).map_err(|_|invalid("Không dẫn xuất được khóa phân đoạn"))?;
+            self.current=Some((epoch,Aes256Gcm::new_from_slice(&key.bytes[..]).map_err(|_|invalid("Không tạo được khóa phân đoạn"))?));
+        }
+        Ok(&self.current.as_ref().unwrap().1)
+    }
 }
 fn nonce(header:&[u8;HEADER],index:u32)->[u8;12]{
     let mut b=[0;12];b[..8].copy_from_slice(&header[42..50]);b[8..].copy_from_slice(&index.to_be_bytes());b
@@ -50,11 +117,11 @@ pub(crate) fn decrypt_into<R:Read+Seek,W:Write>(input:&mut R,password:&[u8],outp
     let total=input.seek(SeekFrom::End(0))?;
     input.seek(SeekFrom::Start(0))?;
     let mut magic=[0;10];input.read_exact(&mut magic)?;
-    if &magic==OLD_MAGIC{return Err(invalid("Định dạng .lock cũ; dùng FileLock cũ để mở khóa rồi khóa lại bằng bản Rust."));}
+    if &magic==OLD_MAGIC||&magic==OLD_RUST_MAGIC{return Err(invalid("Định dạng .lock cũ; dùng FileLock cũ để mở khóa rồi khóa lại bằng bản Rust."));}
     if &magic!=MAGIC{return Err(invalid("Định dạng FileLock không hợp lệ hoặc chưa hỗ trợ"));}
     if total<MIN_ARCHIVE as u64||total>HEADER as u64+MAX_STREAM+(MAX_FRAMES as u64+1)*FRAME_OVERHEAD as u64{return Err(invalid("Kích thước archive không hợp lệ"));}
     let mut header=[0;HEADER];header[..10].copy_from_slice(&magic);input.read_exact(&mut header[10..])?;
-    let cipher=derive(password,&header[10..42])?;
+    let mut cipher=EpochCipher::new(unwrap_header(password,&header)?);
     let mut buffer=Zeroizing::new(vec![0u8;BLOCK]);
     let mut hash=Hasher::new(MessageDigest::sha256()).map_err(crypto)?;
     let(mut size,mut index,mut pos)=(0u64,0u32,HEADER as u64);
@@ -66,7 +133,7 @@ pub(crate) fn decrypt_into<R:Read+Seek,W:Write>(input:&mut R,password:&[u8],outp
         size=size.checked_add(n as u64).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Archive vượt 1 TiB"))?;
         input.read_exact(&mut buffer[..n])?;let mut tag=[0;TAG];input.read_exact(&mut tag)?;
         let nonce=nonce(&header,index);let aad=aad(&header,index,len);
-        cipher.decrypt_in_place_detached(Nonce::from_slice(&nonce),&aad,&mut buffer[..n],Tag::from_slice(&tag)).map_err(|_|auth_error())?;
+        cipher.get(index)?.decrypt_in_place_detached(Nonce::from_slice(&nonce),&aad,&mut buffer[..n],Tag::from_slice(&tag)).map_err(|_|auth_error())?;
         if n==0{
             if pos!=total{return Err(invalid("Có dữ liệu thừa sau khối kết thúc"));}
             return digest(hash,size);
@@ -101,13 +168,12 @@ pub fn encode_tar<R:Read,W:Write>(input:&mut R,output:&mut W,password:&[u8])->io
 }
 pub(crate) fn encode_with<W:Write>(output:&mut W,password:&[u8],produce:impl FnOnce(&mut EncryptSink<'_,W>)->io::Result<()>)->io::Result<Verified>{
     if std::str::from_utf8(password).map(|s|s.chars().count()).unwrap_or(0)<8||password.len()>4096{return Err(invalid("Mật khẩu mới tối thiểu 8 ký tự, tối đa 4096 byte"));}
-    let mut header=[0;HEADER];header[..10].copy_from_slice(MAGIC);rand_bytes(&mut header[10..]).map_err(crypto)?;
-    let cipher=derive(password,&header[10..42])?;output.write_all(&header)?;
+    let (header,dek)=make_header(password)?;let cipher=EpochCipher::new(dek);output.write_all(&header)?;
     let mut sink=EncryptSink{output,cipher,header,buffer:Zeroizing::new(vec![0;BLOCK]),used:0,index:0,size:0,hash:Hasher::new(MessageDigest::sha256()).map_err(crypto)?,failed:false};
     produce(&mut sink)?;sink.finish()
 }
 pub(crate) struct EncryptSink<'a,W:Write>{
-    output:&'a mut W,cipher:Aes256Gcm,header:[u8;HEADER],buffer:Zeroizing<Vec<u8>>,
+    output:&'a mut W,cipher:EpochCipher,header:[u8;HEADER],buffer:Zeroizing<Vec<u8>>,
     used:usize,index:u32,size:u64,hash:Hasher,failed:bool
 }
 impl<W:Write> Write for EncryptSink<'_,W>{
@@ -133,7 +199,7 @@ impl<W:Write> EncryptSink<'_,W>{
     fn frame(&mut self,n:usize)->io::Result<()>{
         if self.index>MAX_FRAMES||(n!=0&&self.index==MAX_FRAMES){return Err(invalid("Quá nhiều khối dữ liệu"));}
         let len=n as u32;let nonce=nonce(&self.header,self.index);let aad=aad(&self.header,self.index,len);
-        let tag=self.cipher.encrypt_in_place_detached(Nonce::from_slice(&nonce),&aad,&mut self.buffer[..n]).map_err(|_|invalid("Không mã hóa được khối"))?;
+        let tag=self.cipher.get(self.index)?.encrypt_in_place_detached(Nonce::from_slice(&nonce),&aad,&mut self.buffer[..n]).map_err(|_|invalid("Không mã hóa được khối"))?;
         self.output.write_all(&len.to_le_bytes())?;self.output.write_all(&self.buffer[..n])?;self.output.write_all(&tag)?;
         self.buffer[..n].zeroize();self.index+=1;Ok(())
     }

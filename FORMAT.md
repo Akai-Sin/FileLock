@@ -1,18 +1,9 @@
-# FileLock native archive format
+# FileLock native high-security archive format
 
-This is a new internal wire-format revision, not an application version displayed to the user. Filename suffix remains .lock. All lengths below are exact; no unspecified flags, padding, or algorithm negotiation.
+Internal revision 03. The extension is still .lock. Old revisions 01 and 02 are rejected without mutation; restore using their original app first.
 
-## Header (50 bytes)
-- 10 bytes: ASCII FILELOCK, NUL, byte 0x02.
-- 32 bytes: random salt from OS-backed OpenSSL CSPRNG.
-- 8 bytes: random nonce prefix from same CSPRNG.
-- Argon2id v0x13, m=65536 KiB, t=3, p=4, output 32 bytes. Fixed parameters; no untrusted resource request.
-- AES-256-GCM with 128-bit authentication tags, via RustCrypto. No compression; TAR/PAX plaintext payload (existing validated extractor retained).
+Header (110 bytes): 10-byte FILELOCK NUL 0x03 magic; 32-byte random salt; 8-byte random frame nonce prefix; 12-byte random wrapping nonce; 32-byte encrypted random DEK; 16-byte wrap tag. Argon2id v0x13 m=2097152 KiB, t=1, p=4, output 32 bytes (RFC 9106 first recommendation, with 256-bit salt). No cost negotiation or automatic fallback. KEK wraps random 256-bit DEK via AES-256-GCM, AAD first 62 header bytes, wrapping nonce from header. Failed unwrap produces no plaintext.
 
-## Frame encoding
-Each frame: uint32 little-endian length, ciphertext of exactly that length, 16-byte tag. Nonempty frames contain 1..4,194,304 plaintext bytes. Implicit zero-based uint32 frame index. 12-byte nonce = header nonce prefix || index big-endian. Associated data = entire 50-byte header || index big-endian || length little-endian. Each frame is verified before output; never use a frame twice with the same key/nonce. New archive has fresh random salt and prefix.
+Data frames: uint32 LE length, ciphertext, 16-byte GCM tag. Length 1..4 MiB for data; zero for mandatory final frame. Implicit global uint32 index i, epoch = floor(i/256). HKDF-SHA256 extract salt ASCII FileLock-v3-data, IKM DEK, expand info ASCII FileLock-v3-data-epoch! followed by epoch uint32 BE, output 32 bytes. Epoch key changes after 256 frames (at most 1 GiB). Nonce = frame prefix || i BE. AAD = full immutable 110-byte header || i BE || length LE. No trailing bytes after final tag. Limits 1 TiB payload and 1048576 nonempty frames. Payload standard TAR/PAX, SHA-256 whole plaintext verification. No compression.
 
-A final zero-length frame is required, with its own nonce and tag. No bytes may follow it. A reader rejects truncated, reordered, duplicated, oversized, cross-archive or modified frames. No data is published until complete validation including final frame/EOF and TAR manifest checks. Limit: 1 TiB plaintext payload, at most 1,048,576 nonempty frames, plus one final frame. Full folder locking also has separate filesystem/handle limits. SHA-256 is calculated on complete plaintext for internal verification. This is a custom container using standard primitives, not a third-party audited file format.
-
-## Migration
-Old FILELOCK NUL 0x01 archives are rejected without modifying them. Keep the old application and original encrypted archives until data is successfully recovered and independently backed up. New Rust archives cannot be opened by the original Python reader.
+Key buffers are separately heap allocated, zeroized and VirtualLock'ed on Windows; failure aborts. KDF memory is fallibly reserved and zeroized, but not page locked; crypto internal copies and expanded keys are not guaranteed page locked. No guarantee against live malware, admin, dumps or paging. No password rewrap operation yet: frame AAD binds the complete header, so changing the header requires frame reauthentication. Custom protocol not independently audited.

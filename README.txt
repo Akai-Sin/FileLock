@@ -4,6 +4,6 @@ Cài đặt: dùng FileLock-Offline-Setup.exe để cài không cần Rust/Pytho
 
 Sử dụng: chọn thư mục, nhập mật khẩu tối thiểu 8 ký tự và xác nhận khóa. Mở khóa bằng cách chọn thư mục hoặc .lock, nhập mật khẩu rồi chọn MỞ KHÓA. Kiểm tra .lock để xác thực hoặc chọn phục hồi riêng khi có xung đột. ACL được xử lý tự động; ACL tùy chỉnh ban đầu không được lưu. Giữ bản sao độc lập. Anti-Delete không chống được mọi quản trị viên.
 
-Định dạng .lock mới: Argon2id 64 MiB / 3 lượt / 4 lanes, AES-256-GCM theo khối tối đa 4 MiB, final frame xác thực, tối đa 1 TiB payload. Không tương thích với định dạng Python cũ. Mở khóa archive cũ bằng app cũ trước khi chuyển sang Rust. Không đổi đuôi hoặc ghi đè archive cũ. Xem FORMAT.md.
+Định dạng .lock mới: Argon2id 2 GiB / 1 lượt / 4 lanes; DEK ngẫu nhiên 256 bit; HKDF-SHA256 đổi khóa mỗi 256 khối, AES-256-GCM theo khối tối đa 4 MiB, final frame xác thực, tối đa 1 TiB payload. Không tương thích với định dạng Python hoặc Rust 02 cũ. Mở khóa archive cũ bằng app cũ trước khi chuyển sang Rust. Không đổi đuôi hoặc ghi đè archive cũ. Xem FORMAT.md.
 
 Build: cargo build --release --target x86_64-pc-windows-msvc. CI đóng gói FileLock.zip. Bản mặc định bật khóa/mở khóa thật; --no-default-features chỉ sao lưu/khôi phục bản sao. Chưa nghiệm thu đầy đủ Windows.
