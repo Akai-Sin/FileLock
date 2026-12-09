@@ -19,6 +19,87 @@ unsafe fn get_text(h:HWND)->Vec<u16>{let n=GetWindowTextLengthW(h).max(0) as usi
 unsafe fn set_text(h:HWND,s:&str){SetWindowTextW(h,wide(s).as_ptr());}
 unsafe fn child(h:HWND,class:&str,text:&str,style:u32,id:i32)->HWND{CreateWindowExW(0,wide(class).as_ptr(),wide(text).as_ptr(),WS_CHILD|WS_VISIBLE|style,0,0,1,1,h,id as usize as HMENU,GetModuleHandleW(null()),null())}
 unsafe fn scale(h:HWND)->f32{let dpi=GetDpiForWindow(h);if dpi==0{1.0}else{dpi as f32/96.}}
+// Single-line EDIT aligns horizontally, but Windows positions its text at
+// the top of a tall client area. Keep the original outer box and center
+// a native one-line client area inside it. Native text/IME/caret/password
+// behavior is retained; the added vertical padding is nonclient area.
+fn centered_insets(height:i32,line:i32)->(i32,i32){
+    let spare=height.saturating_sub(line.max(1)).max(0);
+    (spare/2,spare-spare/2)
+}
+unsafe fn edit_line_height(hwnd:HWND)->i32{
+    let dc=GetDC(hwnd);if dc.is_null(){return px(20,scale(hwnd)).max(1);}
+    let f=SendMessageW(hwnd,WM_GETFONT,0,0)as HFONT;
+    let old=if f.is_null(){null_mut()}else{SelectObject(dc,f)};
+    let mut tm:TEXTMETRICW=std::mem::zeroed();
+    let ok=GetTextMetricsW(dc,&mut tm)!=0;
+    if !old.is_null(){SelectObject(dc,old);}ReleaseDC(hwnd,dc);
+    // Preserve the EDIT control's own small internal text/caret padding.
+    if ok{tm.tmHeight+px(4,scale(hwnd)).max(2)}else{px(20,scale(hwnd)).max(1)}
+}
+unsafe fn paint_edit_padding(hwnd:HWND){
+    let mut outer:RECT=std::mem::zeroed();let mut client:RECT=std::mem::zeroed();
+    if GetWindowRect(hwnd,&mut outer)==0||GetClientRect(hwnd,&mut client)==0{return;}
+    let mut origin=POINT{x:0,y:0};if ClientToScreen(hwnd,&mut origin)==0{return;}
+    let x=origin.x-outer.left;let y=origin.y-outer.top;
+    let width=outer.right-outer.left;let height=outer.bottom-outer.top;
+    let dpi=GetDpiForWindow(hwnd).max(96);
+    let bx=GetSystemMetricsForDpi(SM_CXBORDER,dpi).max(1);
+    let by=GetSystemMetricsForDpi(SM_CYBORDER,dpi).max(1);
+    let dc=GetWindowDC(hwnd);if dc.is_null(){return;}
+    // Do not repaint native text/caret, selection, or the original border.
+    ExcludeClipRect(dc,x,y,x+client.right,y+client.bottom);
+    if width>2*bx&&height>2*by{fill(dc,Rect::new(bx,by,width-2*bx,height-2*by),FIELD);}
+    ReleaseDC(hwnd,dc);
+}
+unsafe extern "system" fn centered_edit_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,id:usize,_data:usize)->LRESULT{
+    match msg{
+        WM_NCCALCSIZE if l!=0=>{
+            let result=DefSubclassProc(hwnd,msg,w,l);
+            let r=if w!=0{&mut (*(l as *mut NCCALCSIZE_PARAMS)).rgrc[0]}else{&mut *(l as *mut RECT)};
+            let (top,bottom)=centered_insets(r.bottom-r.top,edit_line_height(hwnd));
+            r.top+=top;r.bottom-=bottom;
+            if top!=0||bottom!=0{return 0;}return result;
+        },
+        WM_NCPAINT=>{let result=DefSubclassProc(hwnd,msg,w,l);paint_edit_padding(hwnd);return result;},
+        WM_SETFONT=>{
+            let result=DefSubclassProc(hwnd,msg,w,l);
+            SetWindowPos(hwnd,null_mut(),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+            return result;
+        },
+        WM_NCLBUTTONDOWN if w==HTBORDER as usize=>{
+            // Clicking the vertical padding still focuses the actual EDIT
+            // and places the native caret at the clicked horizontal position.
+            if IsWindowEnabled(hwnd)!=0{
+                let mut pt=POINT{x:(l as i16)as i32,y:((l>>16)as i16)as i32};
+                let mut r:RECT=std::mem::zeroed();GetClientRect(hwnd,&mut r);
+                if ScreenToClient(hwnd,&mut pt)!=0&&pt.x>=0&&pt.x<r.right&&r.bottom>0{
+                    let y=pt.y.clamp(0,r.bottom-1);
+                    SetFocus(hwnd);let mouse=(pt.x as u16 as u32)|((y as u16 as u32)<<16);
+                    SendMessageW(hwnd,WM_LBUTTONDOWN,1,mouse as isize);return 0;
+                }
+            }
+        },
+        WM_NCDESTROY=>{RemoveWindowSubclass(hwnd,Some(centered_edit_proc),id);},
+        _=>{}
+    }
+    DefSubclassProc(hwnd,msg,w,l)
+}
+unsafe fn center_edit(hwnd:HWND){
+    if SetWindowSubclass(hwnd,Some(centered_edit_proc),1,0)!=0{
+        SetWindowPos(hwnd,null_mut(),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+    }
+}
+#[cfg(test)]
+mod center_edit_tests{
+    use super::centered_insets;
+    #[test]fn vertical_padding_is_balanced(){
+        assert_eq!(centered_insets(37,20),(8,9));
+        assert_eq!(centered_insets(36,20),(8,8));
+        assert_eq!(centered_insets(18,20),(0,0));
+        assert_eq!(centered_insets(54,30),(12,12));
+    }
+}
 fn custom()->bool{CUSTOM.with(|c|c.get())}
 struct SceneCache{dc:HDC,bmp:HBITMAP,old:HGDIOBJ,key:(i32,i32,i32,i32,i32),pixels:*mut u32}
 impl Drop for SceneCache{fn drop(&mut self){unsafe{SelectObject(self.dc,self.old);DeleteObject(self.bmp);DeleteDC(self.dc);}}}
@@ -28,7 +109,7 @@ impl App{
     unsafe fn new(hwnd:HWND,icon:HICON)->Self{
         let font=font(14,false,scale(hwnd));
         let mut a=Self{hwnd,controls:vec![],font,log_font:null_mut(),log_scroll:(-1,-1,-1),label_fonts:BTreeMap::new(),scene:None,frame:None,particles:crate::renderer::Particles::new(),header:crate::renderer::header_rgba(),last_motion:Instant::now(),hover:null_mut(),wheel_remainder:0,field:CreateSolidBrush(rgb(FIELD)),renderer:Renderer::new(),icon,scroll:0,moving:false,show_pw:false,busy:false,active_action:0,rx:None,guards:BTreeMap::new(),status:"● CHƯA CHỌN THƯ MỤC".into(),detail:"Chọn đường dẫn thư mục hoặc tệp .lock để kiểm tra.".into(),current:"Chưa chọn đường dẫn".into(),saved_label:"Chưa lưu mật khẩu".into(),saved_color:SOFT,path_dirty:None,footer:"Sẵn sàng".into(),logs:vec![],start:Instant::now(),force_gdi:std::env::args().any(|x|x=="--gdi")};
-        for (id,secret) in [(ID_FOLDER,false),(ID_PW,true),(ID_PROFILE,false),(ID_CHROME,false)]{let h=child(hwnd,"EDIT","",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL as u32|if secret{ES_PASSWORD as u32}else{0},id);SendMessageW(h,EM_SETLIMITTEXT,if secret{1024}else{32767},0);a.add(id,h);}
+        for (id,secret) in [(ID_FOLDER,false),(ID_PW,true),(ID_PROFILE,false),(ID_CHROME,false)]{let h=child(hwnd,"EDIT","",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL as u32|if secret{ES_PASSWORD as u32}else{0},id);SendMessageW(h,EM_SETLIMITTEXT,if secret{1024}else{32767},0);a.add(id,h);center_edit(h);}
         let h=child(hwnd,"EDIT","",WS_BORDER|ES_MULTILINE as u32|ES_AUTOVSCROLL as u32|ES_READONLY as u32,ID_LOG);a.add(ID_LOG,h);
         SendMessageW(h,EM_SETMARGINS,3,((px(9,scale(hwnd))as isize)<<16)|px(9,scale(hwnd))as isize);
         a.log_font=log_font(scale(hwnd));if !a.log_font.is_null(){SendMessageW(h,WM_SETFONT,a.log_font as usize,0);}
@@ -568,7 +649,7 @@ unsafe fn password_dialog_proc_inner(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->isize
         for (idx,(_,y)) in st.mode.fields().iter().enumerate(){
             let h=child(hwnd,"EDIT","",WS_TABSTOP|WS_BORDER|ES_PASSWORD as u32|ES_AUTOHSCROLL as u32,401+idx as i32);
             if h.is_null(){EndDialog(hwnd,0);return 1;}
-            SendMessageW(h,WM_SETFONT,st.font as usize,0);SendMessageW(h,EM_SETLIMITTEXT,1024,0);SendMessageW(h,EM_SETPASSWORDCHAR,0x2022,0);
+            SendMessageW(h,WM_SETFONT,st.font as usize,0);SendMessageW(h,EM_SETLIMITTEXT,1024,0);SendMessageW(h,EM_SETPASSWORDCHAR,0x2022,0);center_edit(h);
             MoveWindow(h,px(if change{26}else{28},sc),px(*y,sc),px(entry_width,sc),px(if change{36}else{38},sc),1);st.entries.push(h);
         }
         let (tx,ty,tw)=if change{(26,height-62,78)}else{(width-88,st.mode.fields()[0].1,52)};
