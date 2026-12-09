@@ -179,3 +179,5 @@ Theo yêu cầu, chống xóa nhầm trực tiếp .lock bằng thao tác bình 
 - CI 48210459066 also identified E0425 (SS_LEFT unavailable in imported windows-sys modules). Use documented default STATIC style 0, retaining left alignment. Pending new CI.
 
 - Python UI parity pass: restore original square horizontal-gradient CanvasButton palette, header three-stop gradient, card borders and top gradient strips, separators, full-width unlock control, original wording/label coordinates, Consolas log and original footer length. Verification remains available through right-click on refresh; no extra visible verify button. Combined This PC picker follows. Native rendering still requires visual comparison on Windows.
+
+- Restore original single DUYỆT action. Use IFileDialogCustomize AddPushButton + typed IFileDialogEvents and IFileDialogControlEvents; folder action selects highlighted directory or current directory; archive uses .lock filter; dialog starts at This PC; validate selected filesystem path and detach events. API signatures checked against windows 0.62.2 docs, Windows build and desktop smoke test pending.

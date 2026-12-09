@@ -428,7 +428,7 @@ unsafe fn themed_message(owner:HWND,body:*const u16,title:*const u16,flags:u32)-
 // Modern Windows Shell browser. Both file and directory actions start
 // at This PC rather than remembering an unrelated previous dialog.
 #[derive(Clone,Copy)]
-enum PickKind{Folder,Archive,Chrome}
+enum PickKind{Folder,Archive,Chrome,Combined}
 unsafe fn pick_native(owner:HWND,kind:PickKind)->windows::core::Result<Option<PathBuf>>{
     use windows::{core::{w,Error,HRESULT},Win32::{
         Foundation::HWND as NativeHwnd,
@@ -445,10 +445,10 @@ unsafe fn pick_native(owner:HWND,kind:PickKind)->windows::core::Result<Option<Pa
             dialog.SetTitle(w!("FileLock — Chọn thư mục"))?;
             dialog.SetOkButtonLabel(w!("Chọn thư mục"))?;
         }
-        PickKind::Archive=>{
+        PickKind::Archive|PickKind::Combined=>{
             dialog.SetOptions(options|FOS_FILEMUSTEXIST)?;
             dialog.SetFileTypes(&[COMDLG_FILTERSPEC{pszName:w!("FileLock (*.lock)"),pszSpec:w!("*.lock")}])?;
-            dialog.SetTitle(w!("FileLock — Chọn tệp .lock"))?;
+            dialog.SetTitle(if matches!(kind,PickKind::Combined){w!("FileLock — Chọn thư mục hoặc tệp .lock")}else{w!("FileLock — Chọn tệp .lock")})?;
             dialog.SetOkButtonLabel(w!("Chọn tệp .lock"))?;
         }
         PickKind::Chrome=>{
@@ -459,6 +459,7 @@ unsafe fn pick_native(owner:HWND,kind:PickKind)->windows::core::Result<Option<Pa
     }
     let computer:IShellItem=SHGetKnownFolderItem(&FOLDERID_ComputerFolder,KNOWN_FOLDER_FLAG(0),None)?;
     dialog.SetFolder(&computer)?;
+    if matches!(kind,PickKind::Combined){return combined_picker(owner,&dialog);}
     if let Err(e)=dialog.Show(Some(NativeHwnd(owner))){
         if e.code()==HRESULT(0x800704c7u32 as i32){return Ok(None);}
         return Err(e);
@@ -470,15 +471,92 @@ unsafe fn pick_native(owner:HWND,kind:PickKind)->windows::core::Result<Option<Pa
     CoTaskMemFree(raw.0.cast());
     let valid=path.is_absolute()&&match kind{
         PickKind::Folder=>path.is_dir(),
-        PickKind::Archive=>path.is_file()&&path.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")),
+        PickKind::Archive|PickKind::Combined=>path.is_file()&&path.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")),
         PickKind::Chrome=>path.is_file()&&path.file_name().is_some_and(|x|x.eq_ignore_ascii_case("chrome.exe"))
     };
     if !valid{return Err(Error::from_hresult(HRESULT(0x80070057u32 as i32)));}
     Ok(Some(path))
 }
+// The Python browser uses IFileDialogCustomize.AddPushButton and the
+// IFileDialogEvents/IFileDialogControlEvents callback pair. Reproduce it
+// using typed COM interfaces rather than handwritten vtable pointers.
+mod combined_browse {
+    use super::*;
+    use std::rc::Rc;
+    use windows::{core::{implement,Interface,Ref,Result,Error,HRESULT,w,BOOL},Win32::UI::Shell::*};
+    const FOLDER_BUTTON:u32=1001;
+    fn invalid()->Error{Error::from_hresult(HRESULT(0x80070057u32 as i32))}
+    unsafe fn item_path(item:&IShellItem)->Result<PathBuf>{
+        let raw=item.GetDisplayName(SIGDN_FILESYSPATH)?;
+        if raw.0.is_null(){return Err(invalid());}
+        let p=PathBuf::from(OsString::from_wide(raw.as_wide()));
+        CoTaskMemFree(raw.0.cast());Ok(p)
+    }
+    fn validate(p:PathBuf,dir:bool)->Result<PathBuf>{
+        use std::os::windows::fs::MetadataExt;
+        let meta=std::fs::symlink_metadata(&p).map_err(|_|invalid())?;
+        let extension=p.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"));
+        if !p.is_absolute()||p.file_name().is_none()||meta.file_attributes()&0x400!=0||
+            if dir{!meta.is_dir()||extension}else{!meta.is_file()||!extension||p.with_extension("").extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))}{
+            return Err(invalid());
+        }Ok(p)
+    }
+    #[implement(IFileDialogEvents,IFileDialogControlEvents)]
+    struct Events{dialog:IFileOpenDialog,chosen:Rc<RefCell<Option<PathBuf>>>}
+    impl IFileDialogEvents_Impl for Events_Impl{
+        fn OnFileOk(&self,pfd:Ref<'_,IFileDialog>)->Result<()>{
+            let valid=unsafe{pfd.as_ref().ok_or_else(invalid).and_then(|d|d.GetResult()).and_then(|item|item_path(&item)).and_then(|p|validate(p,false))};
+            match valid{Ok(_)=>Ok(()),Err(_)=>{unsafe{MessageBoxW(GetActiveWindow(),wide("Hãy chọn một tệp .lock hợp lệ.").as_ptr(),wide("FileLock").as_ptr(),MB_OK|MB_ICONWARNING);}Err(Error::from_hresult(HRESULT(1)))}}
+        }
+        fn OnFolderChanging(&self,_:Ref<'_,IFileDialog>,_:Ref<'_,IShellItem>)->Result<()>{Ok(())}
+        fn OnFolderChange(&self,_:Ref<'_,IFileDialog>)->Result<()>{Ok(())}
+        fn OnSelectionChange(&self,_:Ref<'_,IFileDialog>)->Result<()>{Ok(())}
+        fn OnShareViolation(&self,_:Ref<'_,IFileDialog>,_:Ref<'_,IShellItem>)->Result<FDE_SHAREVIOLATION_RESPONSE>{Ok(FDESVR_DEFAULT)}
+        fn OnTypeChange(&self,_:Ref<'_,IFileDialog>)->Result<()>{Ok(())}
+        fn OnOverwrite(&self,_:Ref<'_,IFileDialog>,_:Ref<'_,IShellItem>)->Result<FDE_OVERWRITE_RESPONSE>{Ok(FDEOR_DEFAULT)}
+    }
+    impl IFileDialogControlEvents_Impl for Events_Impl{
+        fn OnItemSelected(&self,_:Ref<'_,IFileDialogCustomize>,_:u32,_:u32)->Result<()>{Ok(())}
+        fn OnCheckButtonToggled(&self,_:Ref<'_,IFileDialogCustomize>,_:u32,_:BOOL)->Result<()>{Ok(())}
+        fn OnControlActivating(&self,_:Ref<'_,IFileDialogCustomize>,_:u32)->Result<()>{Ok(())}
+        fn OnButtonClicked(&self,_:Ref<'_,IFileDialogCustomize>,id:u32)->Result<()>{
+            if id!=FOLDER_BUTTON{return Ok(());}
+            let chosen=unsafe{
+                self.dialog.GetCurrentSelection().and_then(|i|item_path(&i)).ok().filter(|p|p.is_dir())
+                    .map(Ok).unwrap_or_else(||self.dialog.GetFolder().and_then(|i|item_path(&i)))
+                    .and_then(|p|validate(p,true))
+            };
+            match chosen{
+                Ok(p)=>{
+                    *self.chosen.borrow_mut()=Some(p);
+                    if let Err(e)=unsafe{self.dialog.Close(HRESULT(0))}{self.chosen.borrow_mut().take();return Err(e);}
+                },
+                Err(_)=>unsafe{MessageBoxW(GetActiveWindow(),wide("Hãy chọn một thư mục hợp lệ trên ổ đĩa.").as_ptr(),wide("FileLock").as_ptr(),MB_OK|MB_ICONWARNING);}
+            }
+            Ok(())
+        }
+    }
+    pub(super) unsafe fn pick(owner:HWND,dialog:&IFileOpenDialog)->Result<Option<PathBuf>>{
+        let customize:IFileDialogCustomize=dialog.cast()?;
+        customize.AddPushButton(FOLDER_BUTTON,w!("Chọn thư mục"))?;
+        let selected=Rc::new(RefCell::new(None));
+        let events:IFileDialogEvents=Events{dialog:dialog.clone(),chosen:selected.clone()}.into();
+        let cookie=dialog.Advise(&events)?;
+        let result=dialog.Show(Some(windows::Win32::Foundation::HWND(owner)));
+        // Always unadvise; the event object contains a cloned dialog.
+        let detached=dialog.Unadvise(cookie);
+        detached?;
+        if let Err(e)=result{if e.code()==HRESULT(0x800704c7u32 as i32){return Ok(None);}return Err(e);}
+        if let Some(p)=selected.borrow_mut().take(){return Ok(Some(p));}
+        Ok(Some(validate(item_path(&dialog.GetResult()?)?,false)?))
+    }
+}
+unsafe fn combined_picker(owner:HWND,dialog:&windows::Win32::UI::Shell::IFileOpenDialog)->windows::core::Result<Option<PathBuf>>{
+    combined_browse::pick(owner,dialog)
+}
 fn app_mut<T>(f:impl FnOnce(&mut App)->T)->Option<T>{APP.with(|a|{let mut b=a.try_borrow_mut().ok()?;b.as_mut().map(f)})}
 unsafe fn command(hwnd:HWND,id:i32){
-    if [BROWSE,BROWSE_ARCHIVE,BROWSE_PROFILE,BROWSE_CHROME].contains(&id){if app_mut(|a|a.busy).unwrap_or(true){return;}let kind=match id{BROWSE|BROWSE_PROFILE=>PickKind::Folder,BROWSE_ARCHIVE=>PickKind::Archive,_=>PickKind::Chrome};let picked=match pick_native(hwnd,kind){Ok(v)=>v,Err(e)=>{app_mut(|a|a.log(&format!("Không mở được hộp thoại hoặc đường dẫn không hợp lệ: {e}")));return;}};if let Some(path)=picked{app_mut(|a|{let field=match id{BROWSE|BROWSE_ARCHIVE=>ID_FOLDER,BROWSE_PROFILE=>ID_PROFILE,_=>ID_CHROME};let wide:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).chain(Some(0)).collect();SetWindowTextW(a.control(field),wide.as_ptr());if field==ID_FOLDER{a.pending_pw=None;a.pending_change=None;set_text(a.control(ID_PW),"");SendMessageW(a.control(ID_PW),EM_EMPTYUNDOBUFFER,0,0);a.show_pw=false;SendMessageW(a.control(ID_PW),EM_SETPASSWORDCHAR,0x2022,0);set_text(a.control(SHOW),"HIỆN");}a.refresh();if field==ID_FOLDER{a.reattach_protection();}});}return;}
+    if [BROWSE,BROWSE_ARCHIVE,BROWSE_PROFILE,BROWSE_CHROME].contains(&id){if app_mut(|a|a.busy).unwrap_or(true){return;}let kind=match id{BROWSE=>PickKind::Combined,BROWSE_PROFILE=>PickKind::Folder,BROWSE_ARCHIVE=>PickKind::Archive,_=>PickKind::Chrome};let picked=match pick_native(hwnd,kind){Ok(v)=>v,Err(e)=>{app_mut(|a|a.log(&format!("Không mở được hộp thoại hoặc đường dẫn không hợp lệ: {e}")));return;}};if let Some(path)=picked{app_mut(|a|{let field=match id{BROWSE|BROWSE_ARCHIVE=>ID_FOLDER,BROWSE_PROFILE=>ID_PROFILE,_=>ID_CHROME};let wide:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).chain(Some(0)).collect();SetWindowTextW(a.control(field),wide.as_ptr());if field==ID_FOLDER{a.pending_pw=None;a.pending_change=None;set_text(a.control(ID_PW),"");SendMessageW(a.control(ID_PW),EM_EMPTYUNDOBUFFER,0,0);a.show_pw=false;SendMessageW(a.control(ID_PW),EM_SETPASSWORDCHAR,0x2022,0);set_text(a.control(SHOW),"HIỆN");}a.refresh();if field==ID_FOLDER{a.reattach_protection();}});}return;}
     app_mut(|a|match id{REFRESH=>{a.refresh();a.reattach_protection();},CLEAR=>{a.logs.clear();set_text(a.control(ID_LOG),"");a.footer="Sẵn sàng".into();InvalidateRect(hwnd,null(),0);},SHOW=>{a.show_pw=!a.show_pw;SendMessageW(a.control(ID_PW),EM_SETPASSWORDCHAR,if a.show_pw{0}else{0x2022},0);InvalidateRect(a.control(ID_PW),null(),1);set_text(a.control(SHOW),if a.show_pw{"ẨN"}else{"HIỆN"});},CHANGE=>a.change_password(),FORGET=>a.forget_password(),LAUNCH=>a.launch_chrome(),CACHE=>a.clean_cache(),LOCK|UNLOCK|VERIFY=>a.operation(id),OPEN=>{let p=a.path(ID_FOLDER);if p.is_dir()&&p.is_absolute(){let path:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain(Some(0)).collect();let ret=ShellExecuteW(hwnd,wide("open").as_ptr(),path.as_ptr(),null(),null(),SW_SHOWNORMAL);if ret as usize<=32{a.log("Không mở được thư mục.");}}else{a.log("Hãy chọn thư mục hiện có.");}},_=>{}});
 }
 unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
