@@ -100,7 +100,7 @@ impl App{
             }
         }else{self.pending_pw=None;if pwd.is_empty(){self.log("Hãy nhập mật khẩu.");return;}}
         self.busy=true;for field in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(field),0);}
-        self.log(match id{LOCK=>"Đang tạo bản mã hóa; giữ nguyên thư mục nguồn…",UNLOCK=>"Đang xác thực và khôi phục bản sao; giữ nguyên tệp .lock…",_=>"Đang xác thực AES-256-GCM; không ghi dữ liệu đã giải mã…"});
+        self.log(match id{LOCK=>"Đang tạo bản mã hóa; giữ nguyên thư mục nguồn…",UNLOCK=>"Đang xác thực và khôi phục bản sao; giữ nguyên tệp .lock và bản tạm trước đó…",_=>"Đang xác thực AES-256-GCM; không ghi dữ liệu đã giải mã…"});
         let(tx,rx)=mpsc::channel();self.rx=Some(rx);std::thread::spawn(move||{
             let result=(||->std::io::Result<WorkerResult>{
                 if id==VERIFY{

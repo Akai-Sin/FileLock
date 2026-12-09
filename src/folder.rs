@@ -141,7 +141,15 @@ fn extract<R:Read>(input:&mut R,stage:&Path,write_disk:bool)->io::Result<Extract
 /// Restore a new sibling directory; retain the original ciphertext permanently.
 pub fn restore_copy(archive:&Path,password:&[u8])->io::Result<PathBuf>{
     check_absolute(archive)?;if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}let parent=archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?;let _parents=win_fs::pin_parents(parent)?;let mut input=win_fs::pin(archive,false)?;
-    let dest=archive.with_extension("");check_absolute(&dest)?;available(&dest)?;journal::check(&dest)?;let expected=crypto::authenticate(&mut input,password)?;
+    let dest=archive.with_extension("");check_absolute(&dest)?;available(&dest)?;let expected=crypto::authenticate(&mut input,password)?;
+    // An interrupted restore can be retried only from authenticated ciphertext
+    // and with the final destination still absent. Preserve the old marker and
+    // all previous staging data; never reuse untrusted journal paths.
+    if let Some(old)=Journal::open_completed_candidate(&dest,archive)?{
+        available(&dest)?;
+        let history=random_name(parent,".lock-journal-history-")?;
+        old.archive_interrupted_restore(&history)?;
+    }
     let stage=random_name(parent,".lock-restore-")?;let marker=Journal::begin(&dest,archive,&stage,"restore-copy")?;
     let result=(||{
         let held=win_fs::private_dir(&stage)?;

@@ -5,7 +5,7 @@
 //! clear a marker; all incomplete states still require manual inspection.
 use crate::win_fs;
 use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},os::windows::fs::OpenOptionsExt,path::{Path,PathBuf}};
-pub struct Journal{file:File,path:PathBuf}
+pub struct Journal{file:File,path:PathBuf,action:String}
 fn marker(folder:&Path)->io::Result<PathBuf>{
     if !folder.is_absolute()||folder.file_name().is_none(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"Đường dẫn journal không hợp lệ"));}
     let mut name=folder.as_os_str().to_os_string();name.push(".lock-journal");Ok(PathBuf::from(name))
@@ -20,7 +20,7 @@ impl Journal{
         // Use a diagnostic-only representation with escaped path characters.
         // Contains no password, keys, decrypted data or executable commands.
         writeln!(file,"FileLock-Rust journal\naction={action}\nfolder={:?}\narchive={:?}\nstage={:?}",folder.as_os_str(),archive.as_os_str(),stage.as_os_str())?;
-        file.sync_all()?;Ok(Self{file,path})
+        file.sync_all()?;Ok(Self{file,path,action:action.to_owned()})
     }
     // Open only the marker derived from the caller-selected archive/folder.
     // Never use a path recorded in the marker to access the filesystem.
@@ -37,13 +37,20 @@ impl Journal{
         let mut lines=body.lines();
         let expected_folder=format!("folder={:?}",folder.as_os_str());
         let expected_archive=format!("archive={:?}",archive.as_os_str());
-        if lines.next()!=Some("FileLock-Rust journal")||
-            !matches!(lines.next(),Some("action=backup-copy"|"action=restore-copy"))||
+        let header=lines.next();
+        let action=match lines.next(){Some("action=backup-copy")=>"backup-copy",Some("action=restore-copy")=>"restore-copy",_=>""};
+        if header!=Some("FileLock-Rust journal")||action.is_empty()||
             lines.next()!=Some(expected_folder.as_str())||lines.next()!=Some(expected_archive.as_str())||
             !lines.next().is_some_and(|x|x.starts_with("stage="))||lines.next().is_some(){
             return Err(io::Error::new(io::ErrorKind::InvalidData,"Journal không khớp đường dẫn đã chọn; giữ nguyên"));
         }
-        Ok(Some(Self{file,path}))
+        Ok(Some(Self{file,path,action:action.to_owned()}))
+    }
+    pub(crate) fn archive_interrupted_restore(self,history:&Path)->io::Result<()> {
+        if self.action!="restore-copy"{return Err(io::Error::new(io::ErrorKind::InvalidData,"Journal không phải thao tác khôi phục"));}
+        // Rename only this exclusive marker, preserving its diagnostic contents.
+        // No stage path from the marker is interpreted.
+        win_fs::rename_held(&self.file,history)
     }
     pub fn complete(self)->io::Result<()> {
         // Remove the exact marker through its held handle, not by pathname.

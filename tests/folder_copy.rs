@@ -49,3 +49,29 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     fs::write(&marker,&body).unwrap();assert!(reconcile_completed(&archive,pw).unwrap());
     assert!(archive.exists());assert!(dest.join("hello.txt").exists());assert!(!marker.exists());
 }
+
+
+#[test]fn retry_interrupted_restore_preserves_history_and_stage(){
+    let t=Fixture::new();let archive=t.path().join("retry.lock");
+    fs::write(&archive,include_bytes!("fixtures/python-v1.lock")).unwrap();
+    let dest=archive.with_extension("");let marker=t.path().join("retry.lock-journal");
+    let stage=t.path().join("old-stage");fs::create_dir(&stage).unwrap();fs::write(stage.join("partial"),b"keep").unwrap();
+    let body=format!("FileLock-Rust journal\naction=restore-copy\nfolder={:?}\narchive={:?}\nstage={:?}\n",dest.as_os_str(),archive.as_os_str(),stage.as_os_str());
+    fs::write(&marker,&body).unwrap();
+    assert!(restore_copy(&archive,b"wrong password").is_err());assert_eq!(fs::read_to_string(&marker).unwrap(),body);
+    let pw="Fixture-mật-khẩu-2026".as_bytes();
+    assert_eq!(restore_copy(&archive,pw).unwrap(),dest);
+    assert!(!marker.exists());assert!(archive.exists());assert_eq!(fs::read(stage.join("partial")).unwrap(),b"keep");
+    let histories:Vec<_>=fs::read_dir(t.path()).unwrap().filter_map(Result::ok).filter(|e|e.file_name().to_string_lossy().starts_with(".lock-journal-history-")).collect();
+    assert_eq!(histories.len(),1);assert_eq!(fs::read_to_string(histories[0].path()).unwrap(),body);
+}
+#[test]fn retry_refuses_backup_or_forged_journal(){
+    let t=Fixture::new();let archive=t.path().join("retry.lock");
+    fs::write(&archive,include_bytes!("fixtures/python-v1.lock")).unwrap();
+    let dest=archive.with_extension("");let marker=t.path().join("retry.lock-journal");
+    let body=format!("FileLock-Rust journal\naction=backup-copy\nfolder={:?}\narchive={:?}\nstage={:?}\n",dest.as_os_str(),archive.as_os_str(),t.path().join("ignored").as_os_str());
+    fs::write(&marker,&body).unwrap();
+    let pw="Fixture-mật-khẩu-2026".as_bytes();
+    assert!(restore_copy(&archive,pw).is_err());assert!(marker.exists());assert!(!dest.exists());
+    fs::write(&marker,"forged marker").unwrap();assert!(restore_copy(&archive,pw).is_err());assert!(marker.exists());assert!(archive.exists());
+}
