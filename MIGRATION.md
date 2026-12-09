@@ -121,3 +121,5 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 ## Tiếp tục giao dịch khóa/mở khóa
 
 - Journal nhận dạng finalize-lock/finalize-unlock, giữ handle độc quyền marker khi tiếp tục. Resume lock chỉ chấp nhận các mục nguồn còn lại thuộc manifest đã xác thực và khớp SHA-256, từ chối mục mới hoặc bị sửa. Resume unlock luôn yêu cầu toàn bộ bản plaintext khớp archive. Không dùng đường dẫn stage từ journal. Khi source đã biến mất và có finalize-lock journal hợp lệ, xác thực archive rồi hoàn tất bảo vệ và marker. UI hỏi rõ giữa tiếp tục finalizer hoặc khôi phục riêng, không ghi đè. Thêm ca kiểm thử partial lock và dữ liệu ngoài archive. Chưa nghiệm thu Windows.
+
+- Resume backup khi chưa publish archive: giữ nguyên stage mã hóa và đổi tên journal cũ vào lịch sử. Khi hai bản tồn tại với journal backup/restore, chỉ chuyển sang finalizer sau khi kiểm tra đầy đủ; partial lock chỉ tiếp tục từ journal finalize-lock. Unlock từ journal finalize-lock yêu cầu toàn bộ nguồn khớp, không cho phép subset. Bỏ handle bảo vệ của đường dẫn alias khi mở khóa. Cập nhật cảnh báo bộ cài theo chức năng hiện tại. Chưa xác minh runtime Windows.

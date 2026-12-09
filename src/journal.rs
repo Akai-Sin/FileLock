@@ -47,6 +47,10 @@ impl Journal{
         Ok(Some(Self{file,path,action:action.to_owned()}))
     }
     pub(crate) fn action(&self)->&str{&self.action}
+    pub(crate) fn archive_interrupted_backup(self,history:&Path)->io::Result<()> {
+        if self.action!="backup-copy"{return Err(io::Error::new(io::ErrorKind::InvalidData,"Journal không phải sao lưu đang dở"));}
+        win_fs::rename_held(&self.file,history)
+    }
     pub(crate) fn archive_interrupted_restore(self,history:&Path)->io::Result<()> {
         if !matches!(self.action.as_str(),"restore-copy"|"finalize-lock"){return Err(io::Error::new(io::ErrorKind::InvalidData,"Journal không phù hợp để thử lại khôi phục"));}
         // Rename only this exclusive marker, preserving its diagnostic contents.

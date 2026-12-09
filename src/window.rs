@@ -151,7 +151,12 @@ impl App{
         if finalize{
             let prompt=if id==LOCK&&existing_archive{"Archive đã tồn tại. Tiếp tục khóa bằng cách xác thực archive và đối chiếu các mục nguồn còn lại. Chỉ xóa mục đã xác minh; nếu không có journal khóa, phải khớp toàn bộ. Tiếp tục?"}else if id==LOCK{"Tạo archive, đối chiếu nội dung rồi xóa các mục nguồn đã xác minh. Có thể cần phục hồi riêng nếu gián đoạn. Tiếp tục?"}else{"Khôi phục và đối chiếu rồi xóa archive đã xác thực. Có bản sao độc lập trước khi tiếp tục?"};
             if MessageBoxW(self.hwnd,wide(prompt).as_ptr(),wide("FileLock — xác nhận thao tác").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
-            if id==UNLOCK{self.guards.remove(&p);}
+            if id==UNLOCK{
+                // Drop only handles for this archive, including paths selected
+                // earlier through a different spelling of the same file.
+                let actual=std::fs::canonicalize(&p).ok();
+                self.guards.retain(|path,_|path!=&p&&!(actual.is_some()&&std::fs::canonicalize(path).ok()==actual));
+            }
         }
         self.busy=true;for field in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE,AUTO]{EnableWindow(self.control(field),0);}
         self.log(match id{LOCK if finalize=>"Đang tạo archive và đối chiếu nguồn trước khi khóa…",UNLOCK if finalize=>"Đang khôi phục, đối chiếu và hoàn tất mở khóa…",LOCK=>"Đang tạo bản mã hóa; giữ nguyên thư mục nguồn…",UNLOCK=>"Đang xác thực và khôi phục bản sao; giữ nguyên tệp .lock và bản tạm trước đó…",_=>"Đang xác thực AES-256-GCM; không ghi dữ liệu đã giải mã…"});

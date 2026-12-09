@@ -55,8 +55,14 @@ fn write_tar<W:Write>(root:&Path,entries:&BTreeMap<String,Entry>,out:W)->io::Res
 /// Creates sibling `folder.lock`, keeping the complete source untouched.
 pub fn backup(folder:&Path,password:&[u8])->io::Result<PathBuf>{
     check_absolute(folder)?;let parent=folder.parent().ok_or_else(||invalid("Không hỗ trợ thư mục gốc"))?;let _parents=win_fs::pin_parents(parent)?;let _root=win_fs::pin(folder,true)?;win_fs::guard_user_data(folder)?;
-    let mut name=folder.file_name().ok_or_else(||invalid("Thiếu tên thư mục"))?.to_os_string();name.push(".lock");let dest=parent.join(name);available(&dest)?;journal::check(folder)?;
-    let before=scan(folder)?;let tmp=random_name(parent,".lock-backup-")?;let marker=Journal::begin(folder,&dest,&tmp,"backup-copy")?;
+    let mut name=folder.file_name().ok_or_else(||invalid("Thiếu tên thư mục"))?.to_os_string();name.push(".lock");let dest=parent.join(name);available(&dest)?;
+    let before=scan(folder)?;
+    // If no published archive exists, preserve an old backup marker and
+    // partial encrypted stage, then start a fresh backup from the full source.
+    if let Some(old)=Journal::open_completed_candidate(folder,&dest)?{
+        available(&dest)?;
+        old.archive_interrupted_backup(&random_name(parent,".lock-journal-history-")?)?;
+    }let tmp=random_name(parent,".lock-backup-")?;let marker=Journal::begin(folder,&dest,&tmp,"backup-copy")?;
     let result=(||{
         let mut opt=OpenOptions::new();opt.create_new(true).read(true).write(true);
         #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;opt.access_mode(0xc0010000).share_mode(1).custom_flags(0x00200000);}
@@ -225,8 +231,8 @@ pub fn finalize_lock_verified(archive:&Path,password:&[u8])->io::Result<()>{
     let parent=archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?;
     let _parents=win_fs::pin_parents(parent)?;
     let existing=Journal::open_completed_candidate(&source,archive)?;
-    if existing.as_ref().is_some_and(|j|j.action()!="finalize-lock"){return Err(invalid("Journal không phải giao dịch khóa đang dở"));}
-    let resume=existing.is_some();
+    if existing.as_ref().is_some_and(|j|!matches!(j.action(),"finalize-lock"|"backup-copy"|"restore-copy")){return Err(invalid("Journal không phải giao dịch có thể hoàn tất khóa"));}
+    let resume=existing.as_ref().is_some_and(|j|j.action()=="finalize-lock");
     let mut input=win_fs::pin(archive,false)?;
     let expected=crypto::authenticate(&mut input,password)?;
     let (tx,rx)=mpsc::sync_channel(2);
@@ -247,7 +253,11 @@ pub fn finalize_lock_verified(archive:&Path,password:&[u8])->io::Result<()>{
     // Ensure archive remains authenticated and held, and create a durable
     // marker before the first irreversible removal. No path-based recursive
     // deletion: delete only previously authenticated entries by exact handles.
-    let marker=match existing{Some(j)=>j,None=>Journal::begin(&source,archive,archive,"finalize-lock")?};
+    let marker=match existing{
+        Some(j) if resume=>j,
+        Some(j)=>{j.complete()?;Journal::begin(&source,archive,archive,"finalize-lock")?},
+        None=>Journal::begin(&source,archive,archive,"finalize-lock")?
+    };
     crate::archive_acl::protect(archive,&input)?;
     held.sort_by(|a,b| b.0.split('/').count().cmp(&a.0.split('/').count()).then_with(||a.1.cmp(&b.1)).then_with(||b.0.len().cmp(&a.0.len())));
     for (name,dir,f) in held{
@@ -329,7 +339,7 @@ pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{
     let source=archive.with_extension("");check_absolute(&source)?;
     let _parents=win_fs::pin_parents(archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?)?;
     let existing=Journal::open_completed_candidate(&source,archive)?;
-    if existing.as_ref().is_some_and(|j|j.action()!="finalize-unlock"){return Err(invalid("Journal không phải giao dịch mở khóa đang dở"));}
+    if existing.as_ref().is_some_and(|j|!matches!(j.action(),"finalize-unlock"|"backup-copy"|"restore-copy"|"finalize-lock")){return Err(invalid("Journal không phù hợp để hoàn tất mở khóa"));}
     let mut input=win_fs::pin_exclusive_read(archive)?;
     let expected=crypto::authenticate(&mut input,password)?;
     let (tx,rx)=mpsc::sync_channel(2);
@@ -343,7 +353,11 @@ pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{
     })?;
     win_fs::guard_user_data(&source)?;win_fs::guard_user_data(archive)?;
     let _held=verified_tree(&source,&manifest,false,false)?;
-    let marker=match existing{Some(j)=>j,None=>Journal::begin(&source,archive,archive,"finalize-unlock")?};
+    let marker=match existing{
+        Some(j) if j.action()=="finalize-unlock"=>j,
+        Some(j)=>{j.complete()?;Journal::begin(&source,archive,archive,"finalize-unlock")?},
+        None=>Journal::begin(&source,archive,archive,"finalize-unlock")?
+    };
     let id=crate::archive_acl::identity(&input)?;
     crate::archive_acl::unprotect(archive,&input)?;
     drop(input);

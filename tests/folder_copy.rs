@@ -136,3 +136,14 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     restore_copy(&archive,PW).unwrap();filelock::folder::finalize_unlock_verified(&archive,PW).unwrap();
     assert_eq!(fs::read(src.join("a")).unwrap(),b"first");assert_eq!(fs::read(src.join("b")).unwrap(),b"second");
 }
+
+
+#[test]fn interrupted_backup_retries_without_touching_old_stage(){
+    let t=Fixture::new();let src=t.path().join("retry-backup");fs::create_dir(&src).unwrap();fs::write(src.join("a"),b"data").unwrap();
+    let archive=t.path().join("retry-backup.lock");let stage=t.path().join("old-encrypted-stage");fs::write(&stage,b"partial archive").unwrap();
+    let marker=t.path().join("retry-backup.lock-journal");let body=format!("FileLock-Rust journal\naction=backup-copy\nfolder={:?}\narchive={:?}\nstage={:?}\n",src.as_os_str(),archive.as_os_str(),stage.as_os_str());
+    fs::write(&marker,&body).unwrap();
+    assert_eq!(backup(&src,PW).unwrap(),archive);assert_eq!(fs::read(&stage).unwrap(),b"partial archive");assert!(src.join("a").exists());
+    assert!(!marker.exists());
+    assert!(fs::read_dir(t.path()).unwrap().filter_map(Result::ok).any(|e|e.file_name().to_string_lossy().starts_with(".lock-journal-history-")));
+}
