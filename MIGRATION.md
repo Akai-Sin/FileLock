@@ -79,3 +79,8 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 
 - Nếu thư mục đích chưa tồn tại và .lock đã xác thực đúng mật khẩu, cho phép retry journal restore-copy hợp lệ bằng cách đổi tên marker qua handle sang lịch sử ngẫu nhiên không ghi đè. Tạo stage mới; giữ toàn bộ stage cũ và archive. Không dùng đường dẫn stage trong journal. Từ chối journal backup-copy/sai định dạng, mật khẩu sai, đích đã tồn tại.
 - Thêm kiểm thử retry thành công, bảo toàn lịch sử/stage, mật khẩu sai, journal giả và journal sai loại. Chưa nghiệm thu Windows. Không tự xóa plaintext cũ; người dùng phải kiểm tra stage trước khi dọn.
+
+## Engine hoàn tất khóa thử nghiệm (chưa nối UI)
+
+- `finalize_lock_verified` xác thực archive, phân tích manifest, giữ handle nguồn độc quyền, kiểm tra từng SHA-256 và tên, từ chối dữ liệu ngoài archive, ADS/hardlink/reparse, file chỉ đọc và cây quá 8192 mục. Tạo journal trước khi xóa, chỉ xóa mục đã kiểm tra qua handle, thư mục từ sâu đến nông; luôn giữ archive. Không ép quyền/xóa đệ quy, không bảo đảm secure erase hoặc toàn bộ metadata NTFS.
+- Thêm test khóa rồi restore trên dữ liệu mẫu; sai mật khẩu, dữ liệu thay đổi, mục mới, file đang mở phải không làm mất nguồn. Chưa nghiệm thu CI/NTFS thật. UI giữ backup/restore-copy; chưa bật finalize cho dữ liệu người dùng. Cần phục hồi sang đích khác khi finalize bị gián đoạn, xác minh metadata và stress/fault injection trước khi bật.

@@ -43,6 +43,27 @@ pub fn private_dir(path:&Path)->io::Result<File>{
     win::delete_marker(f)
 }
 #[cfg(windows)] pub(crate) fn inspect_file(f:&File)->io::Result<()>{check(&f.metadata()?,false)?;win::inspect(f,false)}
+// Caller must hold and authenticate a separate archive and compare every
+// source entry to its manifest before committing any removal.
+#[cfg(windows)] pub(crate) fn pin_for_verified_removal(path:&Path,dir:bool)->io::Result<File>{
+    use std::os::windows::fs::OpenOptionsExt;
+    check(&std::fs::symlink_metadata(path)?,dir)?;
+    let mut opts=OpenOptions::new();
+    opts.access_mode(if dir{0x10080}else{0x80010000})
+        .share_mode(if dir{3}else{0})
+        .custom_flags(0x00200000|if dir{0x02000000}else{0});
+    let f=opts.open(path)?;
+    check(&f.metadata()?,dir)?;
+    win::inspect(&f,dir)?;
+    // Never reset attributes or ACLs to force deletion.
+    if f.metadata()?.permissions().readonly(){return Err(invalid("Không tự xóa tệp/thư mục chỉ đọc"));}
+    Ok(f)
+}
+#[cfg(windows)] pub(crate) fn remove_verified_entry(f:&File,dir:bool)->io::Result<()>{
+    check(&f.metadata()?,dir)?;
+    win::inspect(f,dir)?;
+    win::delete_marker(f)
+}
 #[cfg(windows)] mod win {
     use super::*;
     use std::{ffi::c_void,os::windows::{ffi::{OsStrExt,OsStringExt},io::AsRawHandle},ptr::null_mut};
@@ -70,7 +91,7 @@ pub fn private_dir(path:&Path)->io::Result<File>{
         }Ok(())
     }}
     // Used for exclusive diagnostic-marker handles and individually validated
-    // cache-file handles. Never called on source folders or .lock archives.
+    // cache-file handles and the explicitly verified experimental source-removal engine.
     pub fn delete_marker(f:&File)->io::Result<()>{unsafe{
         let info=FILE_DISPOSITION_INFO{DeleteFile:true};
         if SetFileInformationByHandle(f.as_raw_handle() as HANDLE,FileDispositionInfo,(&info as *const FILE_DISPOSITION_INFO).cast(),std::mem::size_of::<FILE_DISPOSITION_INFO>()as u32)==0{return Err(err());}Ok(())

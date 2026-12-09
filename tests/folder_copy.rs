@@ -75,3 +75,20 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     assert!(restore_copy(&archive,pw).is_err());assert!(marker.exists());assert!(!dest.exists());
     fs::write(&marker,"forged marker").unwrap();assert!(restore_copy(&archive,pw).is_err());assert!(marker.exists());assert!(archive.exists());
 }
+
+
+#[test]fn finalize_lock_requires_authenticated_identical_source(){
+    use filelock::folder::finalize_lock_verified;
+    let t=Fixture::new();let src=t.path().join("finalize");fs::create_dir(&src).unwrap();fs::create_dir(src.join("sub")).unwrap();fs::create_dir(src.join("empty")).unwrap();
+    fs::write(src.join("a"),b"keep").unwrap();fs::write(src.join("sub").join("b"),b"content").unwrap();
+    let archive=backup(&src,PW).unwrap();
+    assert!(finalize_lock_verified(&archive,b"wrong password").is_err());assert!(src.join("a").exists());assert!(archive.exists());
+    fs::write(src.join("a"),b"changed").unwrap();
+    assert!(finalize_lock_verified(&archive,PW).is_err());assert_eq!(fs::read(src.join("a")).unwrap(),b"changed");
+    fs::write(src.join("a"),b"keep").unwrap();fs::write(src.join("new"),b"not archived").unwrap();
+    assert!(finalize_lock_verified(&archive,PW).is_err());assert!(src.join("new").exists());assert!(src.join("sub").join("b").exists());fs::remove_file(src.join("new")).unwrap();
+    {let _open=fs::File::open(src.join("a")).unwrap();assert!(finalize_lock_verified(&archive,PW).is_err());assert!(src.join("a").exists());}
+    finalize_lock_verified(&archive,PW).unwrap();assert!(!src.exists());assert!(archive.exists());assert!(!t.path().join("finalize.lock-journal").exists());
+    assert_eq!(restore_copy(&archive,PW).unwrap(),src);
+    assert_eq!(fs::read(src.join("a")).unwrap(),b"keep");assert_eq!(fs::read(src.join("sub").join("b")).unwrap(),b"content");assert!(src.join("empty").is_dir());
+}
