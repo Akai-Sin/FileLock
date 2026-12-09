@@ -1,7 +1,8 @@
 //! Durable, no-overwrite operation marker. It is diagnostic, not authority for
 //! deleting or moving user files. A failed or interrupted operation leaves the
 //! marker and every remaining data copy in place. Never interpret untrusted
-//! journal paths as commands; manual inspection is required at this stage.
+//! journal paths as commands. Only a completed, matching final pair may
+//! clear a marker; all incomplete states still require manual inspection.
 use crate::win_fs;
 use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},os::windows::fs::OpenOptionsExt,path::{Path,PathBuf}};
 pub struct Journal{file:File,path:PathBuf}

@@ -147,7 +147,8 @@ pub fn restore_copy(archive:&Path,password:&[u8])->io::Result<PathBuf>{
         let held=win_fs::private_dir(&stage)?;
         let (tx,rx)=mpsc::sync_channel(2);
         let extracted=std::thread::scope(|scope|->io::Result<Extracted>{
-            let producer=scope.spawn(move ||crypto::decrypt_into(&mut input,password,&mut Sender(tx)));
+            let input_ref=&mut input;
+            let producer=scope.spawn(move ||crypto::decrypt_into(input_ref,password,&mut Sender(tx)));
             let mut reader=Receiver{rx,b:Zeroizing::new(Vec::new()),pos:0};
             let parsed=extract(&mut reader,&stage,true);drop(reader);
             let decrypted=producer.join().map_err(|_|invalid("Tiến trình giải mã bị gián đoạn"))?;let parsed=parsed?;
@@ -175,7 +176,8 @@ pub fn reconcile_completed(archive:&Path,password:&[u8])->io::Result<bool>{
     let before=scan(&dest)?;
     let (tx,rx)=mpsc::sync_channel(2);
     let manifest=std::thread::scope(|scope|->io::Result<Extracted>{
-        let producer=scope.spawn(move||crypto::decrypt_into(&mut input,password,&mut Sender(tx)));
+        let input_ref=&mut input;
+        let producer=scope.spawn(move||crypto::decrypt_into(input_ref,password,&mut Sender(tx)));
         let mut reader=Receiver{rx,b:Zeroizing::new(Vec::new()),pos:0};
         let parsed=extract(&mut reader,&dest,false);drop(reader);
         let decoded=producer.join().map_err(|_|invalid("Tiến trình giải mã bị gián đoạn"))?;
@@ -184,6 +186,6 @@ pub fn reconcile_completed(archive:&Path,password:&[u8])->io::Result<bool>{
     let after=scan(&dest)?;
     let files:BTreeMap<_,_>=after.iter().filter_map(|(n,e)|e.digest.map(|d|(n.clone(),d))).collect();
     let dirs:std::collections::BTreeSet<_>=after.iter().filter(|(n,e)|!n.is_empty()&&e.dir).map(|(n,_)|n.clone()).collect();
-    if before!=after||files!=manifest.files||dirs!=manifest.dirs.into_values().collect(){return Err(invalid("Hai bản dữ liệu không khớp; giữ nguyên journal và mọi dữ liệu"));}
+    if before!=after||files!=manifest.files||dirs!=manifest.dirs.into_values().collect::<std::collections::BTreeSet<_>>(){return Err(invalid("Hai bản dữ liệu không khớp; giữ nguyên journal và mọi dữ liệu"));}
     marker.complete()?;Ok(true)
 }

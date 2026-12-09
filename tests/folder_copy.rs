@@ -34,3 +34,18 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     assert!(reconcile_completed(&archive,PW).unwrap());assert!(!marker.exists());assert!(archive.exists());assert_eq!(fs::read(src.join("a.txt")).unwrap(),b"original");assert!(src.join("empty").is_dir());
     fs::write(&marker,"untrusted marker").unwrap();assert!(reconcile_completed(&archive,PW).is_err());assert!(marker.exists());
 }
+
+
+#[test]fn reconcile_legacy_restore_and_missing_source(){
+    use filelock::folder::reconcile_completed;
+    let t=Fixture::new();let archive=t.path().join("legacy.lock");
+    fs::write(&archive,include_bytes!("fixtures/python-v1.lock")).unwrap();
+    let dest=archive.with_extension("");let marker=t.path().join("legacy.lock-journal");
+    let body=format!("FileLock-Rust journal\naction=restore-copy\nfolder={:?}\narchive={:?}\nstage={:?}\n",dest.as_os_str(),archive.as_os_str(),t.path().join("not-followed").as_os_str());
+    let pw="Fixture-mật-khẩu-2026".as_bytes();
+    fs::write(&marker,&body).unwrap();
+    assert!(reconcile_completed(&archive,pw).is_err());assert!(marker.exists());assert!(archive.exists());assert!(!dest.exists());
+    fs::remove_file(&marker).unwrap();restore_copy(&archive,pw).unwrap();
+    fs::write(&marker,&body).unwrap();assert!(reconcile_completed(&archive,pw).unwrap());
+    assert!(archive.exists());assert!(dest.join("hello.txt").exists());assert!(!marker.exists());
+}

@@ -72,3 +72,5 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 
 - Khi người dùng chọn Kiểm tra .lock, nếu có journal và cả hai bản cuối tồn tại, xác thực AES-GCM, phân tích TAR bằng cùng parser an toàn ở chế độ chỉ đọc và so sánh tên + SHA-256 từng tệp với thư mục thực tế. Quét thư mục hai lượt để nhận biết thay đổi. Chỉ dọn marker qua handle độc quyền nếu khớp. Không tin đường dẫn stage trong marker; không xóa hoặc di chuyển dữ liệu, không ghi TAR plaintext.
 - Chỉ đối chiếu giao dịch backup-copy/restore-copy đã hoàn tất, không phục hồi stage dở dang và không xác nhận toàn bộ metadata NTFS. Thêm kiểm thử mật khẩu sai, dữ liệu bị đổi, marker không tin cậy và trường hợp thành công. Chưa chạy CI mới.
+
+- Giữ handle archive xuyên suốt khôi phục/đối chiếu đến khi publish hoặc hoàn tất journal; xác thực lại toàn bộ archive trên handle bảo vệ sau thao tác thay vì chỉ đọc magic. Bổ sung test journal thiếu thư mục và đối chiếu archive Python sau restore-copy. Chưa có kết quả build/test.
