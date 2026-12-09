@@ -44,3 +44,33 @@ impl Renderer {
     }
 }
 pub unsafe fn fill(dc:g::HDC,r:Rect,c:u32){let b=g::CreateSolidBrush(rgb(c));if !b.is_null(){let r=windows_sys::Win32::Foundation::RECT{left:r.x,top:r.y,right:r.x+r.w,bottom:r.y+r.h};g::FillRect(dc,&r,b);g::DeleteObject(b);}}
+
+
+/// Native rounded button with a one-pixel outline. The corner color is
+/// stable across hover/pressed/disabled states, avoiding leftover pixels.
+pub unsafe fn rounded_button(dc:g::HDC,r:Rect,body:u32,edge:u32,radius:i32){
+    fill(dc,r,0x192B40);
+    let brush=g::CreateSolidBrush(rgb(body));let pen=g::CreatePen(g::PS_SOLID,1,rgb(edge));
+    if brush.is_null()||pen.is_null(){
+        if !brush.is_null(){g::DeleteObject(brush);}if !pen.is_null(){g::DeleteObject(pen);}fill(dc,r,body);return;
+    }
+    let old_b=g::SelectObject(dc,brush);let old_p=g::SelectObject(dc,pen);
+    g::RoundRect(dc,r.x,r.y,r.x+r.w,r.y+r.h,radius.max(2),radius.max(2));
+    g::SelectObject(dc,old_p);g::SelectObject(dc,old_b);g::DeleteObject(pen);g::DeleteObject(brush);
+}
+/// Draw a short brand word with a left-to-right blue gradient without
+/// allocating a new bitmap for every frame. Use the actual glyph widths.
+pub unsafe fn gradient_title(dc:g::HDC,x:i32,y:i32,font:g::HFONT,text:&str,first:u32,last:u32){
+    let old=g::SelectObject(dc,font);
+    let old_mode=g::SetBkMode(dc,g::TRANSPARENT as i32);
+    let letters:Vec<u16>=text.encode_utf16().collect();
+    let mut width=0;let total=letters.len().saturating_sub(1).max(1);
+    for (i,ch) in letters.iter().enumerate(){
+        let color=blend(first,last,i as f32/total as f32);
+        g::SetTextColor(dc,rgb(color));
+        g::TextOutW(dc,x+width,y,ch,1);
+        let mut size=windows_sys::Win32::Foundation::SIZE{cx:0,cy:0};
+        if g::GetTextExtentPoint32W(dc,ch,1,&mut size)!=0{width+=size.cx;}
+    }
+    g::SetBkMode(dc,old_mode);g::SelectObject(dc,old);
+}
