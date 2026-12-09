@@ -105,3 +105,7 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 - Tự mở Chrome chỉ khi mở khóa thật thành công, checkbox bật và profile nằm trong thư mục vừa khôi phục; vẫn qua WinTrust và kiểm tra xung đột. Không tự mở ở chế độ backup/restore-copy, không tự động đóng Chrome. Test phạm vi path component. CI kiểm tra compile feature nhưng không phân phối EXE experimental. Chưa nghiệm thu Windows; không bật mặc định, không phát hành chính thức.
 
 - Đối chiếu Python `paths`: bổ sung chặn thư mục hệ thống (SystemRoot, Program Files, ProgramData), thư mục executable, cấu hình FileLock và toàn bộ user profile/cha. Canonicalize đường dẫn, đối chiếu component không phân biệt hoa/thường; áp dụng backup, restore, finalizer và cache. Đây là bảo vệ tránh thao tác nhầm, không phải ranh giới quyền trước tác nhân có quyền sửa môi trường. Thêm unit test trên Windows; chưa chạy CI.
+
+## Thay đổi hướng triển khai theo yêu cầu người dùng
+
+- Bật luồng khóa/mở khóa mặc định, không chờ nghiệm thu từng tính năng. Copy-only vẫn build được với --no-default-features. Giữ toàn bộ kiểm tra xác thực và đối chiếu dữ liệu, xác nhận trước thao tác xóa; không coi CI chưa chạy là đã đạt. Tiếp tục hoàn thiện ACL và các chức năng khác.

@@ -190,3 +190,6 @@ trong ZIP legacy, dùng Python và cryptography chỉ trong môi trường kiể
 src/archive_path.rs; chưa được nối vào thao tác giải nén. Chưa có kết quả
 biên dịch Rust tại môi trường tạo mã nguồn. Không phát hành chính thức khi
 các điều kiện trong MIGRATION.md chưa hoàn thành.
+
+
+CURRENT BUILD BEHAVIOR: The default Rust build now enables full lock/unlock, including verified source/archive removal. Use `cargo build --release --no-default-features` for copy-only mode. This supersedes older preview-only descriptions in this file. Windows acceptance is deferred, not represented as passed. Keep independent backups.

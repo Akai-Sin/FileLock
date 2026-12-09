@@ -39,8 +39,8 @@ jobs:
             cargo +stable generate-lockfile || exit /b 1
           )
           cargo +stable test --locked --target x86_64-pc-windows-msvc -- --test-threads=1 || exit /b 1
-          rem Compile the gated experimental UI without distributing it.
-          cargo +stable check --locked --target x86_64-pc-windows-msvc --features experimental-finalize || exit /b 1
+          rem Also compile the non-destructive fallback.
+          cargo +stable check --locked --target x86_64-pc-windows-msvc --no-default-features || exit /b 1
           rem Test-only dependency: no Python runtime ships with the application.
           python -m pip install --disable-pip-version-check --only-binary=:all: cryptography==46.0.4 || exit /b 1
           set "FILELOCK_INTEROP_PYTHON=python"
@@ -86,5 +86,5 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = "preview-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          gh release create $tag --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --prerelease --latest=false --title 'FileLock Rust Preview' --notes 'Experimental build. Non-destructive backup and restore-copy only. Full locking, transaction recovery and protection are not implemented. Use only test data.' dist/FileLock.exe dist/FileLock-Setup.exe dist/FileLock-Offline-Setup.exe dist/SHA256SUMS.txt dist/Cargo.lock
+          gh release create $tag --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --prerelease --latest=false --title 'FileLock Rust Preview' --notes 'Development build with full lock/unlock enabled. Keep independent backups; Windows acceptance and persistent ACL protection may be incomplete. Not a production endorsement.' dist/FileLock.exe dist/FileLock-Setup.exe dist/FileLock-Offline-Setup.exe dist/SHA256SUMS.txt dist/Cargo.lock
           if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
