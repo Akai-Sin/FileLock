@@ -39,6 +39,8 @@ jobs:
             cargo +stable generate-lockfile || exit /b 1
           )
           cargo +stable test --locked --target x86_64-pc-windows-msvc -- --test-threads=1 || exit /b 1
+          rem Compile the gated experimental UI without distributing it.
+          cargo +stable check --locked --target x86_64-pc-windows-msvc --features experimental-finalize || exit /b 1
           rem Test-only dependency: no Python runtime ships with the application.
           python -m pip install --disable-pip-version-check --only-binary=:all: cryptography==46.0.4 || exit /b 1
           set "FILELOCK_INTEROP_PYTHON=python"

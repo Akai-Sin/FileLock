@@ -46,6 +46,17 @@ fn verify_google(path:&Path,file:&File)->io::Result<()> {unsafe{
     })();
     data.dwStateAction=WTD_STATEACTION_CLOSE;WinVerifyTrust(null_mut(),&mut policy,(&mut data as *mut WINTRUST_DATA).cast());verified
 }}
+fn restored_profile_scope(restored:&Path,profile:&Path)->io::Result<()>{
+    check_path(restored)?;check_path(profile)?;
+    // Strict component containment, never a string prefix. Reject aliases
+    // rather than unexpectedly launching a profile outside the restored tree.
+    if !profile.starts_with(restored){return Err(invalid("Chrome Profile không nằm trong thư mục vừa mở khóa"));}
+    Ok(())
+}
+pub fn launch_restored(restored:&Path,profile:&Path,exe:&Path)->io::Result<()>{
+    restored_profile_scope(restored,profile)?;
+    launch(profile,exe)
+}
 pub fn launch(profile:&Path,exe:&Path)->io::Result<()> {
     let exe=find_chrome(exe)?;let _exe_parents=win_fs::pin_parents(exe.parent().ok_or_else(||invalid("Thiếu thư mục Chrome"))?)?;let file=win_fs::pin(&exe,false)?;
     verify_google(&exe,&file)?;let (args,_profile_pins)=profile_args(profile)?;
@@ -182,6 +193,14 @@ pub fn clean_cache(profile:&Path)->io::Result<CacheReport>{
         fs::write(cache.join("b"),b"keep").unwrap();fs::hard_link(cache.join("b"),p.join("linked")).unwrap();
         assert!(plan_cache(&cache).is_err());assert!(cache.join("b").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]fn auto_launch_only_inside_restored_folder(){
+        let root=Path::new(r"C:\Private\Chrome");
+        assert!(restored_profile_scope(root,root).is_ok());
+        assert!(restored_profile_scope(root,Path::new(r"C:\Private\Chrome\Default")).is_ok());
+        assert!(restored_profile_scope(root,Path::new(r"C:\Private\Chrome-other")).is_err());
+        assert!(restored_profile_scope(root,Path::new(r"C:\Private\Chrome\..\other")).is_err());
+        assert!(restored_profile_scope(root,Path::new("")).is_err());
     }
     #[test]fn refuses_wrong_executable(){assert!(find_chrome(Path::new(r"C:\Windows\notepad.exe")).is_err());assert!(find_chrome(Path::new("chrome.exe")).is_err());}
     #[test]fn scopes_profile_and_blocks_archive(){let mut b=[0;16];openssl::rand::rand_bytes(&mut b).unwrap();let root=std::env::temp_dir().join(format!("filelock-chrome-{}",b.iter().map(|x|format!("{x:02x}")).collect::<String>()));fs::create_dir(&root).unwrap();fs::write(root.join("Local State"),b"{}").unwrap();let p=root.join("Profile 1");fs::create_dir(&p).unwrap();fs::write(p.join("Preferences"),b"{}").unwrap();{let (args,_pins)=profile_args(&p).unwrap();assert_eq!(args.len(),2);assert_eq!(args[1],OsString::from("--profile-directory=Profile 1"));}let lock=root.join("Profile 1.lock");fs::write(&lock,b"sample").unwrap();assert!(profile_args(&p).is_err());fs::remove_dir_all(root).unwrap();}

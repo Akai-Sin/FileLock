@@ -9,6 +9,8 @@ const ID_FOLDER:i32=101;const ID_PW:i32=102;const ID_PROFILE:i32=103;const ID_CH
 const OPEN:i32=201;const LOCK:i32=202;const REFRESH:i32=203;const CLEAR:i32=204;const BROWSE:i32=205;const CHANGE:i32=206;const FORGET:i32=207;const SHOW:i32=208;const UNLOCK:i32=209;const BROWSE_PROFILE:i32=210;const BROWSE_CHROME:i32=211;const CACHE:i32=212;const LAUNCH:i32=213;const AUTO:i32=214;
 const VERIFY:i32=215;
 const TIMER:usize=1;
+// Never enable destructive UI in the default distributable preview.
+const FINALIZE:bool=cfg!(feature="experimental-finalize");
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};static CUSTOM:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(Some(0)).collect()}
 fn px(v:i32,s:f32)->i32{(v as f32*s).round() as i32}
@@ -28,9 +30,9 @@ impl App{
         let mut a=Self{hwnd,controls:vec![],font,fonts:vec![],label_fonts:BTreeMap::new(),scene:None,field:CreateSolidBrush(rgb(FIELD)),renderer:Renderer::new(),icon,scroll:0,moving:false,show_pw:false,busy:false,rx:None,guards:BTreeMap::new(),pending_pw:None,pending_change:None,status:"● CHƯA CHỌN THƯ MỤC".into(),detail:"Chọn đường dẫn thư mục hoặc tệp .lock để kiểm tra.".into(),footer:"Bản Rust thử nghiệm — giữ dữ liệu nguồn".into(),logs:vec![],start:Instant::now(),force_gdi:std::env::args().any(|x|x=="--gdi")};
         for (id,secret) in [(ID_FOLDER,false),(ID_PW,true),(ID_PROFILE,false),(ID_CHROME,false)]{let h=child(hwnd,"EDIT","",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL as u32|if secret{ES_PASSWORD as u32}else{0},id);SendMessageW(h,EM_SETLIMITTEXT,if secret{1024}else{32767},0);a.add(id,h);}
         let h=child(hwnd,"EDIT","",WS_BORDER|WS_VSCROLL|ES_MULTILINE as u32|ES_AUTOVSCROLL as u32|ES_READONLY as u32,ID_LOG);a.add(ID_LOG,h);
-        for (id,t,enabled) in [(OPEN,"↗  MỞ THƯ MỤC",true),(LOCK,"−  TẠO BẢN MÃ HÓA",true),(REFRESH,"↻  LÀM MỚI TRẠNG THÁI",true),(CLEAR,"Xóa nhật ký",true),(BROWSE,"DUYỆT",true),(CHANGE,"ĐỔI MẬT KHẨU",true),(FORGET,"XÓA ĐÃ LƯU",true),(SHOW,"HIỆN",true),(UNLOCK,"▣  KHÔI PHỤC BẢN SAO",true),(VERIFY,"KIỂM TRA .lock",true),(BROWSE_PROFILE,"DUYỆT",true),(BROWSE_CHROME,"DUYỆT",true),(CACHE,"DỌN CACHE",true),(LAUNCH,"▶  MỞ CHROME PROFILE",true)]{let h=child(hwnd,"BUTTON",t,WS_TABSTOP|BS_OWNERDRAW as u32,id);a.add(id,h);if !enabled{EnableWindow(h,0);}}
-        let h=child(hwnd,"BUTTON","Tự mở Chrome Profile sau khi mở khóa",BS_AUTOCHECKBOX as u32,AUTO);a.add(AUTO,h);EnableWindow(h,0);
-        a.log("Rust preview: tạo bản mã hóa và khôi phục bản sao; không xóa thư mục gốc hoặc tệp .lock.");
+        for (id,t,enabled) in [(OPEN,"↗  MỞ THƯ MỤC",true),(LOCK,if FINALIZE{"−  KHÓA THƯ MỤC"}else{"−  TẠO BẢN MÃ HÓA"},true),(REFRESH,"↻  LÀM MỚI TRẠNG THÁI",true),(CLEAR,"Xóa nhật ký",true),(BROWSE,"DUYỆT",true),(CHANGE,"ĐỔI MẬT KHẨU",true),(FORGET,"XÓA ĐÃ LƯU",true),(SHOW,"HIỆN",true),(UNLOCK,if FINALIZE{"▣  MỞ KHÓA"}else{"▣  KHÔI PHỤC BẢN SAO"},true),(VERIFY,"KIỂM TRA .lock",true),(BROWSE_PROFILE,"DUYỆT",true),(BROWSE_CHROME,"DUYỆT",true),(CACHE,"DỌN CACHE",true),(LAUNCH,"▶  MỞ CHROME PROFILE",true)]{let h=child(hwnd,"BUTTON",t,WS_TABSTOP|BS_OWNERDRAW as u32,id);a.add(id,h);if !enabled{EnableWindow(h,0);}}
+        let h=child(hwnd,"BUTTON","Tự mở Chrome Profile sau khi mở khóa",WS_TABSTOP|BS_AUTOCHECKBOX as u32,AUTO);a.add(AUTO,h);EnableWindow(h,if FINALIZE{1}else{0});
+        a.log(if FINALIZE{"Build kiểm thử finalizer: chỉ dùng dữ liệu mẫu có bản sao độc lập."}else{"Rust preview: tạo bản mã hóa và khôi phục bản sao; không xóa thư mục gốc hoặc tệp .lock."});
         match password_store::load_ui_paths(){
             Ok(Some(paths))=>{for (id,path) in [ID_FOLDER,ID_PROFILE,ID_CHROME].into_iter().zip(paths){set_text(a.control(id),&path);}a.refresh();},
             Ok(None)=>{},Err(e)=>a.log(&format!("Không đọc được cấu hình đường dẫn: {e}"))
@@ -47,7 +49,7 @@ impl App{
     fn control(&self,id:i32)->HWND{self.controls.iter().find(|(i,_)|*i==id).map(|(_,h)|*h).unwrap_or(null_mut())}
     unsafe fn log(&mut self,s:&str){self.footer=s.into();self.logs.push(s.into());if self.logs.len()>200{self.logs.remove(0);}set_text(self.control(ID_LOG),&self.logs.join("\r\n"));let h=self.control(ID_LOG);SendMessageW(h,EM_SETSEL,usize::MAX,-1);SendMessageW(h,EM_SCROLLCARET,0,0);InvalidateRect(self.hwnd,null(),0);}
     unsafe fn path(&self,id:i32)->PathBuf {PathBuf::from(OsString::from_wide(&get_text(self.control(id))))}
-    unsafe fn refresh(&mut self){let p=self.path(ID_FOLDER);let (s,d)=if p.as_os_str().is_empty(){("● CHƯA CHỌN THƯ MỤC","Chọn đường dẫn thư mục cần bảo vệ.")}else if p.is_file()&&p.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){("● TỆP .lock","Nhập mật khẩu để kiểm tra .lock, đối chiếu journal hoặc khôi phục.") }else if p.is_dir(){("● THƯ MỤC HIỆN CÓ","Có thể tạo bản mã hóa; thư mục nguồn vẫn tồn tại.")}else{("● KHÔNG TÌM THẤY","Kiểm tra đường dẫn hoặc chọn tệp .lock.")};self.status=s.into();self.detail=d.into();InvalidateRect(self.hwnd,null(),0);}
+    unsafe fn refresh(&mut self){let p=self.path(ID_FOLDER);let (s,d)=if p.as_os_str().is_empty(){("● CHƯA CHỌN THƯ MỤC","Chọn đường dẫn thư mục cần bảo vệ.")}else if p.is_file()&&p.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){("● TỆP .lock","Nhập mật khẩu để kiểm tra .lock, đối chiếu journal hoặc khôi phục.") }else if p.is_dir(){("● THƯ MỤC HIỆN CÓ",if FINALIZE{"Có thể khóa; chỉ sử dụng dữ liệu mẫu."}else{"Có thể tạo bản mã hóa; thư mục nguồn vẫn tồn tại."})}else{("● KHÔNG TÌM THẤY","Kiểm tra đường dẫn hoặc chọn tệp .lock.")};self.status=s.into();self.detail=d.into();InvalidateRect(self.hwnd,null(),0);}
     unsafe fn layout(&mut self){if IsIconic(self.hwnd)!=0{return;}let mut r:RECT=std::mem::zeroed();GetClientRect(self.hwnd,&mut r);let s=scale(self.hwnd);let top=if custom(){px(34,s)}else{0};let l=Layout::new((r.right as f32/s).round() as i32);let full=px(HEIGHT,s)+top;self.scroll=self.scroll.clamp(0,(full-r.bottom).max(0));let mut si:SCROLLINFO=std::mem::zeroed();si.cbSize=std::mem::size_of::<SCROLLINFO>() as u32;si.fMask=SIF_RANGE|SIF_PAGE|SIF_POS;si.nMax=full-1;si.nPage=r.bottom.max(1) as u32;si.nPos=self.scroll;SetScrollInfo(self.hwnd,SB_VERT,&si,1);
         let x=l.left;let p=x+21;let rgt=l.right;let q=rgt+21;let lw=l.lw;let rw=l.rw;let placements=[(OPEN,Rect::new(p-3,386,lw-36,36)),(LOCK,Rect::new(p-3,432,lw-36,36)),(REFRESH,Rect::new(p-3,478,lw-36,36)),(CLEAR,Rect::new(x+lw-116,640,96,23)),(ID_LOG,Rect::new(p-3,669,lw-36,193)),(ID_FOLDER,Rect::new(q,191,rw-137,39)),(BROWSE,Rect::new(rgt+rw-94,191,74,39)),(CHANGE,Rect::new(rgt+rw-254,323,136,31)),(FORGET,Rect::new(rgt+rw-110,323,90,31)),(ID_PW,Rect::new(q,388,rw-137,37)),(SHOW,Rect::new(rgt+rw-94,388,74,37)),(UNLOCK,Rect::new(q,465,(rw-52)*2/3,37)),(VERIFY,Rect::new(q+(rw-52)*2/3+10,465,(rw-52)/3,37)),(ID_PROFILE,Rect::new(q,621,rw-137,36)),(BROWSE_PROFILE,Rect::new(rgt+rw-94,621,74,36)),(ID_CHROME,Rect::new(q,698,rw-137,36)),(BROWSE_CHROME,Rect::new(rgt+rw-94,698,74,36)),(AUTO,Rect::new(q,747,rw-42,24)),(CACHE,Rect::new(rgt+rw-140,773,119,27)),(LAUNCH,Rect::new(q,841,rw-42,37))];
         let mut defer=BeginDeferWindowPos(placements.len() as i32);for (id,b) in placements {let h=self.control(id);let xx=px(b.x,s);let yy=top+px(b.y,s)-self.scroll;let ww=px(b.w,s);let hh=px(b.h,s);if custom(){ShowWindow(h,if yy<top{SW_HIDE}else{SW_SHOWNA});}if !defer.is_null(){defer=DeferWindowPos(defer,h,null_mut(),xx,yy,ww,hh,SWP_NOZORDER|SWP_NOACTIVATE);}else{MoveWindow(h,xx,yy,ww,hh,1);}}if !defer.is_null(){EndDeferWindowPos(defer);}InvalidateRect(self.hwnd,null(),0);
@@ -75,7 +77,7 @@ impl App{
     }
     unsafe fn launch_chrome(&mut self){
         if self.busy{return;}let profile=self.path(ID_PROFILE);let exe=self.path(ID_CHROME);self.pending_pw=None;self.pending_change=None;self.busy=true;
-        for id in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(id),0);}
+        for id in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE,AUTO]{EnableWindow(self.control(id),0);}
         self.log("Đang xác minh và mở Chrome Profile…");let(tx,rx)=mpsc::channel();self.rx=Some(rx);std::thread::spawn(move||{let r=chrome::launch(&profile,&exe).map(|_|WorkerResult{message:"Đã gửi lệnh mở Chrome Profile.".into(),guard:None}).map_err(|e|e.to_string());let _=tx.send(r);});
     }
     unsafe fn clean_cache(&mut self){
@@ -85,7 +87,7 @@ impl App{
         let prompt=format!("Dọn các tệp cache có thể tái tạo trong:\n{}\n\nĐóng toàn bộ Chrome trước khi tiếp tục. Không xóa cookies, session, extension storage hoặc Service Worker. Có thể chỉ dọn được một phần.",profile.display());
         if MessageBoxW(self.hwnd,wide(&prompt).as_ptr(),wide("Dọn cache Chrome").as_ptr(),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES{return;}
         self.pending_pw=None;self.pending_change=None;self.busy=true;
-        for id in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(id),0);}
+        for id in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE,AUTO]{EnableWindow(self.control(id),0);}
         self.log("Đang kiểm tra phạm vi và dọn cache Chrome…");
         let(tx,rx)=mpsc::channel();self.rx=Some(rx);
         std::thread::spawn(move||{
@@ -122,8 +124,16 @@ impl App{
                 Err(e)=>{self.pending_pw=None;self.log(&format!("Không đọc được mật khẩu lưu: {e}. Không tạo bản mã hóa."));return;}
             }
         }else{self.pending_pw=None;if pwd.is_empty(){self.log("Hãy nhập mật khẩu.");return;}}
-        self.busy=true;for field in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(field),0);}
-        self.log(match id{LOCK=>"Đang tạo bản mã hóa; giữ nguyên thư mục nguồn…",UNLOCK=>"Đang xác thực và khôi phục bản sao; giữ nguyên tệp .lock và bản tạm trước đó…",_=>"Đang xác thực AES-256-GCM; không ghi dữ liệu đã giải mã…"});
+        let finalize=FINALIZE&&!recovery&&(id==LOCK||id==UNLOCK);
+        let auto=finalize&&id==UNLOCK&&SendMessageW(self.control(AUTO),BM_GETCHECK,0,0)==BST_CHECKED as isize;
+        let profile=self.path(ID_PROFILE);let exe=self.path(ID_CHROME);
+        if finalize{
+            let prompt=if id==LOCK{"CHỈ DỮ LIỆU MẪU: tạo archive, đối chiếu nội dung rồi xóa các mục nguồn đã xác minh. Có thể cần phục hồi riêng nếu gián đoạn. Tiếp tục?"}else{"CHỈ DỮ LIỆU MẪU: khôi phục và đối chiếu rồi xóa archive đã xác thực. Có bản sao độc lập trước khi tiếp tục?"};
+            if MessageBoxW(self.hwnd,wide(prompt).as_ptr(),wide("FileLock — kiểm thử finalizer").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
+            if id==UNLOCK{self.guards.remove(&p);}
+        }
+        self.busy=true;for field in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE,AUTO]{EnableWindow(self.control(field),0);}
+        self.log(match id{LOCK if finalize=>"Đang tạo archive và đối chiếu nguồn trước khi khóa…",UNLOCK if finalize=>"Đang khôi phục, đối chiếu và hoàn tất mở khóa…",LOCK=>"Đang tạo bản mã hóa; giữ nguyên thư mục nguồn…",UNLOCK=>"Đang xác thực và khôi phục bản sao; giữ nguyên tệp .lock và bản tạm trước đó…",_=>"Đang xác thực AES-256-GCM; không ghi dữ liệu đã giải mã…"});
         let(tx,rx)=mpsc::channel();self.rx=Some(rx);std::thread::spawn(move||{
             let result=(||->std::io::Result<WorkerResult>{
                 if id==VERIFY{
@@ -137,8 +147,37 @@ impl App{
                     return Ok(WorkerResult{message,guard:Some((p.clone(),guard))});
                 }
                 let (archive,mut message)=match id{
-                    LOCK=>{let v=folder::backup(&p,&pwd)?;let saved=match password_store::remember(&p,&pwd){Ok(())=>"Đã lưu mật khẩu DPAPI.".into(),Err(e)=>format!("Không lưu được mật khẩu: {e}")};let msg=format!("Đã tạo bản mã hóa: {}. Thư mục nguồn vẫn còn. {saved}",v.display());(v,msg)},
-                    UNLOCK=>{let v=if recovery{folder::restore_recovery_copy(&p,&pwd)?}else{folder::restore_copy(&p,&pwd)?};let saved=match password_store::remember(&p,&pwd){Ok(())=>"Đã lưu mật khẩu DPAPI.".into(),Err(e)=>format!("Không lưu được mật khẩu: {e}")};(p.clone(),format!("Đã khôi phục bản sao: {}. Tệp .lock vẫn còn. {saved}",v.display()))},
+                    LOCK=>{
+                        let v=folder::backup(&p,&pwd)?;
+                        let saved=match password_store::remember(&p,&pwd){
+                            Ok(())=>"Đã lưu mật khẩu DPAPI.".into(),
+                            Err(e) if finalize=>return Err(std::io::Error::other(format!("Đã tạo archive {}, nhưng không lưu được mật khẩu: {e}. Không xóa nguồn.",v.display()))),
+                            Err(e)=>format!("Không lưu được mật khẩu: {e}")
+                        };
+                        if finalize{folder::finalize_lock_verified(&v,&pwd)?;}
+                        let msg=format!("{}: {}. {saved}",if finalize{"Đã hoàn tất khóa thử nghiệm"}else{"Đã tạo bản mã hóa; thư mục nguồn vẫn còn"},v.display());
+                        (v,msg)
+                    },
+                    UNLOCK=>{
+                        let v=if recovery{folder::restore_recovery_copy(&p,&pwd)?}else{folder::restore_copy(&p,&pwd)?};
+                        let saved=match password_store::remember(&p,&pwd){
+                            Ok(())=>"Đã lưu mật khẩu DPAPI.".into(),
+                            Err(e) if finalize=>return Err(std::io::Error::other(format!("Đã khôi phục {}, nhưng không lưu được mật khẩu: {e}. Giữ archive.",v.display()))),
+                            Err(e)=>format!("Không lưu được mật khẩu: {e}")
+                        };
+                        if finalize{
+                            folder::finalize_unlock_verified(&p,&pwd)?;
+                            let mut message=format!("Đã mở khóa thử nghiệm: {}. {saved}",v.display());
+                            if auto{
+                                match chrome::launch_restored(&v,&profile,&exe){
+                                    Ok(())=>message.push_str(" Đã gửi lệnh mở Chrome Profile."),
+                                    Err(e)=>message.push_str(&format!(" Không tự mở Chrome: {e}"))
+                                }
+                            }
+                            return Ok(WorkerResult{message,guard:None});
+                        }
+                        (p.clone(),format!("Đã khôi phục bản sao: {}. Tệp .lock vẫn còn. {saved}",v.display()))
+                    },
                     _=>return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Thao tác không hợp lệ"))
                 };
                 let guard=match ArchiveGuard::hold_verified(&archive,&pwd){Ok((g,_))=>{message.push_str(" Đang giữ handle chống ghi/xóa tới khi thoát FileLock.");Some((archive,g))},Err(e)=>{message.push_str(&format!(" Không giữ được handle bảo vệ: {e}"));None}};
@@ -146,13 +185,13 @@ impl App{
             })().map_err(|e|e.to_string());let _=tx.send(result);
         });
     }
-    unsafe fn tick(&mut self){let result=self.rx.as_ref().map(|r|r.try_recv());match result{Some(Ok(v))=>{self.rx=None;self.busy=false;for id in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(id),1);}match v{Ok(v)=>{if let Some((p,g))=v.guard{self.guards.insert(p,g);}self.log(&v.message);},Err(e)=>self.log(&format!("Không hoàn tất: {e}"))}self.refresh();},Some(Err(mpsc::TryRecvError::Disconnected))=>{self.rx=None;self.busy=false;for id in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(id),1);}self.log("Tiến trình bị gián đoạn. Kiểm tra bản tạm nếu có; không xóa bản gốc.");},_=>{}}if !self.moving&&IsIconic(self.hwnd)==0&&IsWindowVisible(self.hwnd)!=0{InvalidateRect(self.hwnd,null(),0);}}
+    unsafe fn tick(&mut self){let result=self.rx.as_ref().map(|r|r.try_recv());match result{Some(Ok(v))=>{self.rx=None;self.busy=false;for id in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(id),1);}EnableWindow(self.control(AUTO),if FINALIZE{1}else{0});match v{Ok(v)=>{if let Some((p,g))=v.guard{self.guards.insert(p,g);}self.log(&v.message);},Err(e)=>self.log(&format!("Không hoàn tất: {e}"))}self.refresh();},Some(Err(mpsc::TryRecvError::Disconnected))=>{self.rx=None;self.busy=false;for id in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(id),1);}EnableWindow(self.control(AUTO),if FINALIZE{1}else{0});self.log("Tiến trình bị gián đoạn. Kiểm tra bản tạm nếu có; không xóa bản gốc.");},_=>{}}if !self.moving&&IsIconic(self.hwnd)==0&&IsWindowVisible(self.hwnd)!=0{InvalidateRect(self.hwnd,null(),0);}}
     unsafe fn paint(&mut self,dc:HDC){let mut r:RECT=std::mem::zeroed();GetClientRect(self.hwnd,&mut r);let(w,h)=(r.right,r.bottom);if w<1||h<1{return;}let mem=CreateCompatibleDC(dc);if mem.is_null(){return;}let bmp=CreateCompatibleBitmap(dc,w,h);if bmp.is_null(){DeleteDC(mem);return;}let old=SelectObject(mem,bmp);let s=scale(self.hwnd);let top=if custom(){px(34,s)}else{0};let l=Layout::new((w as f32/s).round() as i32);let key=(w,h,top,self.scroll,(s*96.) as i32);
         if self.scene.as_ref().map(|c|c.key)!=Some(key){self.scene=None;let bgdc=CreateCompatibleDC(dc);if !bgdc.is_null(){let b=CreateCompatibleBitmap(dc,w,h);if !b.is_null(){let o=SelectObject(bgdc,b);self.renderer.background(bgdc,w,h,l,s,top,self.scroll,self.force_gdi);self.scene=Some(SceneCache{dc:bgdc,bmp:b,old:o,key});}else{DeleteDC(bgdc);}}}
         if let Some(c)=&self.scene{BitBlt(mem,0,0,w,h,c.dc,0,0,SRCCOPY);}else{self.renderer.background(mem,w,h,l,s,top,self.scroll,self.force_gdi);}
         let t=self.start.elapsed().as_secs_f32();for i in 0..75{let u=((i*197+79)%997) as f32/997.;let v=(((i*347+111)%991) as f32/991.-t*(0.005+(i%5)as f32*0.001)).rem_euclid(1.);let x=(u*w as f32)as i32;let y=top+(v*px(HEIGHT,s)as f32)as i32-self.scroll;let c=if i%3==0{GREEN}else{ACCENT};fill(mem,Rect::new(x-1,y-1,3,3),blend(BACK.0,c,0.27));fill(mem,Rect::new(x,y,1,1),blend(BACK.0,c,0.70));}
         DrawIconEx(mem,px(25,s),top+px(21,s)-self.scroll,self.icon,px(56,s),px(56,s),0,null_mut(),DI_NORMAL);
-        let p=l.left+21;let q=l.right+21;let mut labels:Vec<(Rect,&str,i32,bool,u32)>=vec![(Rect::new(98,23,260,40),"FileLock",30,true,0xC9EEFF),(Rect::new(98,63,400,24),"BẢO MẬT THƯ MỤC TRÊN WINDOWS",12,true,0x8FB4DB),(Rect::new(p,122,l.lw-42,24),"TRẠNG THÁI THƯ MỤC",12,true,SOFT),(Rect::new(p,162,l.lw-42,34),&self.status,22,true,ACCENT),(Rect::new(p,205,l.lw-42,44),&self.detail,14,false,MUTED),(Rect::new(p,321,l.lw-42,26),"THAO TÁC THƯ MỤC",18,true,WHITE),(Rect::new(p,352,l.lw-42,24),"Mã hóa và quản lý thư mục được bảo vệ.",13,false,MUTED),(Rect::new(p,548,l.lw-42,24),"Lưu ý",14,true,ORANGE),(Rect::new(p,577,l.lw-42,48),"Bản thử nghiệm giữ nguyên nguồn. Bảo vệ handle chỉ khi FileLock đang chạy.",13,false,MUTED),(Rect::new(p,643,l.lw-150,24),"NHẬT KÝ HOẠT ĐỘNG",12,true,SOFT),(Rect::new(p,874,l.lw-42,34),&self.footer,12,false,SOFT),(Rect::new(q,123,l.rw-42,28),"ĐƯỜNG DẪN THƯ MỤC",18,true,WHITE),(Rect::new(q,166,l.rw-42,25),"Thư mục hoặc tệp .lock",13,false,MUTED),(Rect::new(q,288,l.rw-42,28),"KHÔI PHỤC FILELOCK",18,true,WHITE),(Rect::new(q,329,(l.rw-290).max(80),26),"Mật khẩu lưu DPAPI",12,false,SOFT),(Rect::new(q,367,l.rw-42,24),"Mật khẩu FileLock",13,false,MUTED),(Rect::new(q,441,l.rw-42,24),"Khôi phục sang thư mục mới, giữ tệp .lock.",12,false,SOFT),(Rect::new(q,559,l.rw-42,28),"CHROME PROFILE",18,true,WHITE),(Rect::new(q,599,l.rw-42,24),"Thư mục lưu Chrome Profile",13,false,MUTED),(Rect::new(q,676,l.rw-42,24),"Ứng dụng Chrome (tự tìm nếu để trống)",13,false,MUTED),(Rect::new(q,802,l.rw-42,34),"Dọn cache chọn lọc; cần đóng toàn bộ Chrome.",12,false,ORANGE)];
+        let p=l.left+21;let q=l.right+21;let mut labels:Vec<(Rect,&str,i32,bool,u32)>=vec![(Rect::new(98,23,260,40),"FileLock",30,true,0xC9EEFF),(Rect::new(98,63,400,24),"BẢO MẬT THƯ MỤC TRÊN WINDOWS",12,true,0x8FB4DB),(Rect::new(p,122,l.lw-42,24),"TRẠNG THÁI THƯ MỤC",12,true,SOFT),(Rect::new(p,162,l.lw-42,34),&self.status,22,true,ACCENT),(Rect::new(p,205,l.lw-42,44),&self.detail,14,false,MUTED),(Rect::new(p,321,l.lw-42,26),"THAO TÁC THƯ MỤC",18,true,WHITE),(Rect::new(p,352,l.lw-42,24),"Mã hóa và quản lý thư mục được bảo vệ.",13,false,MUTED),(Rect::new(p,548,l.lw-42,24),"Lưu ý",14,true,ORANGE),(Rect::new(p,577,l.lw-42,48),if FINALIZE{"Build kiểm thử có thao tác xóa dữ liệu. Chỉ dùng bản sao mẫu."}else{"Bản thử nghiệm giữ nguyên nguồn. Bảo vệ handle chỉ khi FileLock đang chạy."},13,false,MUTED),(Rect::new(p,643,l.lw-150,24),"NHẬT KÝ HOẠT ĐỘNG",12,true,SOFT),(Rect::new(p,874,l.lw-42,34),&self.footer,12,false,SOFT),(Rect::new(q,123,l.rw-42,28),"ĐƯỜNG DẪN THƯ MỤC",18,true,WHITE),(Rect::new(q,166,l.rw-42,25),"Thư mục hoặc tệp .lock",13,false,MUTED),(Rect::new(q,288,l.rw-42,28),"KHÔI PHỤC FILELOCK",18,true,WHITE),(Rect::new(q,329,(l.rw-290).max(80),26),"Mật khẩu lưu DPAPI",12,false,SOFT),(Rect::new(q,367,l.rw-42,24),"Mật khẩu FileLock",13,false,MUTED),(Rect::new(q,441,l.rw-42,24),if FINALIZE{"Khôi phục và đối chiếu trước khi hoàn tất mở khóa."}else{"Khôi phục sang thư mục mới, giữ tệp .lock."},12,false,SOFT),(Rect::new(q,559,l.rw-42,28),"CHROME PROFILE",18,true,WHITE),(Rect::new(q,599,l.rw-42,24),"Thư mục lưu Chrome Profile",13,false,MUTED),(Rect::new(q,676,l.rw-42,24),"Ứng dụng Chrome (tự tìm nếu để trống)",13,false,MUTED),(Rect::new(q,802,l.rw-42,34),"Dọn cache chọn lọc; cần đóng toàn bộ Chrome.",12,false,ORANGE)];
         for (b,txt,size,bold,c) in labels.drain(..){let f=*self.label_fonts.entry((size,bold,(s*96.)as i32)).or_insert_with(||font(size,bold,s));draw_label(mem,Rect::new(px(b.x,s),top+px(b.y,s)-self.scroll,px(b.w,s),px(b.h,s)),txt,f,c);}
         if custom(){fill(mem,Rect::new(0,0,w,top),BACK.0);let f=*self.label_fonts.entry((12,false,(s*96.)as i32)).or_insert_with(||font(12,false,s));draw_label(mem,Rect::new(px(12,s),px(4,s),px(180,s),px(25,s)),"FileLock",f,MUTED);}
         BitBlt(dc,0,0,w,h,mem,0,0,SRCCOPY);SelectObject(mem,old);DeleteObject(bmp);DeleteDC(mem);

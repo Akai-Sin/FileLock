@@ -6,6 +6,10 @@ rust-version = "1.85"
 publish = false
 build = "build.rs"
 
+[features]
+default = []
+experimental-finalize = []
+
 [dependencies]
 openssl = { version = "=0.10.82", features = ["vendored"] }
 zeroize = "=1.8.2"

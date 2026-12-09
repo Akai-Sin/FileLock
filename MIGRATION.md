@@ -98,3 +98,8 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 ## Lưu cấu hình đường dẫn
 
 - Lưu/đọc ba trường đường dẫn thư mục, Chrome Profile và chrome.exe bằng DPAPI record riêng, giới hạn độ dài, kiểm tra Unicode và ghi atomic qua store.guard. Không ghi password từ UI, nhật ký hoặc lệnh thực thi; không tự mở chương trình khi load. Lưu lúc đóng bình thường; không đảm bảo lưu khi ứng dụng bị kill. Thêm unit test encode/decode và roundtrip store. Chưa nghiệm thu CI.
+
+## Tích hợp finalizer có cổng kiểm thử
+
+- Feature Cargo `experimental-finalize` (mặc định tắt): đổi nút khóa/mở khóa, xác nhận rõ chỉ dữ liệu mẫu; lưu DPAPI thành công trước finalization, chỉ xóa qua engine đã xác minh, giữ archive/nguồn khi lỗi trước xóa; phục hồi riêng luôn không phá hủy. Giải phóng handle archive của phiên trước khi finalize-unlock; alias còn giữ handle sẽ thất bại an toàn.
+- Tự mở Chrome chỉ khi mở khóa thật thành công, checkbox bật và profile nằm trong thư mục vừa khôi phục; vẫn qua WinTrust và kiểm tra xung đột. Không tự mở ở chế độ backup/restore-copy, không tự động đóng Chrome. Test phạm vi path component. CI kiểm tra compile feature nhưng không phân phối EXE experimental. Chưa nghiệm thu Windows; không bật mặc định, không phát hành chính thức.
