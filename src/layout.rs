@@ -11,7 +11,12 @@ pub const ACCENT:u32=0x68A7FF;
 pub const GREEN:u32=0x30D6A1;
 pub const ORANGE:u32=0xFFC56D;
 pub const SOFT:u32=0x7288A5;
-pub const RED:u32=0xF18D93;
+pub const RED:u32=0xFF788A;
+pub const BG:u32=0x0A101E;
+pub const PANEL:u32=0x111C2D;
+pub const ACCENT_HOVER:u32=0x8DBEFF;
+pub const GREEN_HOVER:u32=0x5BE6BC;
+pub const ORANGE_HOVER:u32=0xFFDA97;
 /// Unicode-safe truncation: preserve the end of a long selected path.
 pub fn tail_text(s:&str,limit:usize)->String{let count=s.chars().count();if count<=limit{return s.to_owned();}if limit==0{return String::new();}format!("…{}",s.chars().skip(count-limit+1).collect::<String>())}
 pub fn head_text(s:&str,limit:usize)->String{if s.chars().count()<=limit{return s.to_owned();}if limit==0{return String::new();}format!("{}…",s.chars().take(limit-1).collect::<String>())}

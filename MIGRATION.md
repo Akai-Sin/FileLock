@@ -177,3 +177,5 @@ Theo yêu cầu, chống xóa nhầm trực tiếp .lock bằng thao tác bình 
 - Fix Windows compiler E0317 in EN_CHANGE callback by discarding InvalidateRect BOOL result; closure now returns (). Prevent parent close during themed modal/reentrant RefCell borrow, retain safe cancel if dialog partially initializes and fails. Reset password visibility/undo on folder selection or edits. No crypto/ACL changes. New CI required.
 
 - CI 48210459066 also identified E0425 (SS_LEFT unavailable in imported windows-sys modules). Use documented default STATIC style 0, retaining left alignment. Pending new CI.
+
+- Python UI parity pass: restore original square horizontal-gradient CanvasButton palette, header three-stop gradient, card borders and top gradient strips, separators, full-width unlock control, original wording/label coordinates, Consolas log and original footer length. Verification remains available through right-click on refresh; no extra visible verify button. Combined This PC picker follows. Native rendering still requires visual comparison on Windows.

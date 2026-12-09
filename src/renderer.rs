@@ -19,7 +19,7 @@ impl Renderer {
         f.CreateDCRenderTarget(&p)
     }
     pub unsafe fn background(&mut self, dc:g::HDC, width:i32,height:i32, layout:Layout, scale:f32, top:i32, scroll:i32, force_gdi:bool) {
-        let mut items=vec![(Rect::new(0,0,width,height),BACK.0,BACK.1)];
+        let mut items=vec![(Rect::new(0,top-scroll,width,(HEIGHT as f32*scale).round() as i32),BACK.0,BACK.1)];
         for (r,a,b) in layout.panels(){items.push((Rect::new((r.x as f32*scale).round() as i32,top+(r.y as f32*scale).round() as i32-scroll,(r.w as f32*scale).round() as i32,(r.h as f32*scale).round() as i32),a,b));}
         if !force_gdi {
             if self.target.is_none(){self.target=Self::init().ok();}
@@ -27,12 +27,12 @@ impl Renderer {
                 let area=RECT{left:0,top:0,right:width,bottom:height};
                 if t.BindDC(HDC(dc),&area).is_ok(){
                     if let Ok(brush)=t.CreateSolidColorBrush(&color(BACK.0),None){
-                        t.BeginDraw();
+                        t.BeginDraw();brush.SetColor(&color(BACK.1));t.FillRectangle(&rect(Rect::new(0,0,width,height)),&brush);
                         for (i,(r,a,b)) in items.iter().enumerate(){
                             // Bounded gradient bands: reuse one brush, no per-band allocations.
                             let steps=64.min(r.h.max(1));
                             for j in 0..steps {let y=r.y+r.h*j/steps;let y2=r.y+r.h*(j+1)/steps;brush.SetColor(&color(blend(*a,*b,j as f32/(steps-1).max(1) as f32)));t.FillRectangle(&rect(Rect::new(r.x,y,r.w,y2-y)),&brush);}
-                            if i>0 {brush.SetColor(&color(0x426C9B));t.FillRectangle(&rect(Rect::new(r.x,r.y,r.w,2)),&brush);}
+                            if i>0 {brush.SetColor(&color(BORDER));t.DrawRectangle(&rect(*r),&brush,1.,None);let n=64.min(r.w.max(1));for k in 0..n{let x=r.x+r.w*k/n;let x2=r.x+r.w*(k+1)/n;brush.SetColor(&color(blend(0x426C9B,0x215B58,k as f32/(n-1).max(1)as f32)));t.FillRectangle(&rect(Rect::new(x,r.y,x2-x,2)),&brush);}}
                         }
                         if t.EndDraw(None,None).is_ok(){return;}
                     }
@@ -40,7 +40,7 @@ impl Renderer {
             }
             self.target=None;
         }
-        for (i,(r,a,b)) in items.iter().enumerate(){let steps=64.min(r.h.max(1));for j in 0..steps {let y=r.y+r.h*j/steps;let y2=r.y+r.h*(j+1)/steps;fill(dc,Rect::new(r.x,y,r.w,y2-y),blend(*a,*b,j as f32/(steps-1).max(1) as f32));}if i>0{fill(dc,Rect::new(r.x,r.y,r.w,2),0x426C9B);}}
+        fill(dc,Rect::new(0,0,width,height),BACK.1);for (i,(r,a,b)) in items.iter().enumerate(){let steps=64.min(r.h.max(1));for j in 0..steps {let y=r.y+r.h*j/steps;let y2=r.y+r.h*(j+1)/steps;fill(dc,Rect::new(r.x,y,r.w,y2-y),blend(*a,*b,j as f32/(steps-1).max(1) as f32));}if i>0{fill(dc,Rect::new(r.x,r.y,r.w,1),BORDER);fill(dc,Rect::new(r.x,r.y+r.h-1,r.w,1),BORDER);fill(dc,Rect::new(r.x,r.y,1,r.h),BORDER);fill(dc,Rect::new(r.x+r.w-1,r.y,1,r.h),BORDER);horizontal_gradient(dc,Rect::new(r.x,r.y,r.w,2),0x426C9B,0x215B58);}}
     }
 }
 pub unsafe fn fill(dc:g::HDC,r:Rect,c:u32){let b=g::CreateSolidBrush(rgb(c));if !b.is_null(){let r=windows_sys::Win32::Foundation::RECT{left:r.x,top:r.y,right:r.x+r.w,bottom:r.y+r.h};g::FillRect(dc,&r,b);g::DeleteObject(b);}}
@@ -66,11 +66,16 @@ pub unsafe fn gradient_title(dc:g::HDC,x:i32,y:i32,font:g::HFONT,text:&str,first
     let letters:Vec<u16>=text.encode_utf16().collect();
     let mut width=0;let total=letters.len().saturating_sub(1).max(1);
     for (i,ch) in letters.iter().enumerate(){
-        let color=blend(first,last,i as f32/total as f32);
+        let t=i as f32/total as f32;let color=if t<=0.5{blend(first,0xC9EEFF,t*2.)}else{blend(0xC9EEFF,last,(t-0.5)*2.)};
         g::SetTextColor(dc,rgb(color));
         g::TextOutW(dc,x+width,y,ch,1);
         let mut size=windows_sys::Win32::Foundation::SIZE{cx:0,cy:0};
         if g::GetTextExtentPoint32W(dc,ch,1,&mut size)!=0{width+=size.cx;}
     }
     g::SetBkMode(dc,old_mode);g::SelectObject(dc,old);
+}
+
+pub unsafe fn horizontal_gradient(dc:g::HDC,r:Rect,a:u32,b:u32){
+    let n=r.w.max(1).min(128);
+    for i in 0..n{let x=r.x+r.w*i/n;let x2=r.x+r.w*(i+1)/n;fill(dc,Rect::new(x,r.y,x2-x,r.h),blend(a,b,i as f32/(n-1).max(1)as f32));}
 }

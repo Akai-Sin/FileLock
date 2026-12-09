@@ -17,3 +17,5 @@ Anti-Delete: chống xóa nhầm trực tiếp tệp .lock và ghi sửa thông 
 Giao diện: DUYỆT mở hộp thoại thư mục tại This PC; TỆP .lock mở hộp thoại chọn archive tại This PC. Không có popup hỏi loại đường dẫn. Trạng thái mật khẩu hiển thị sự tồn tại của hồ sơ DPAPI, không xác thực mật khẩu; lúc khóa app vẫn kiểm tra bản ghi. Nhật ký có thời gian địa phương.
 
 Hộp thoại xác nhận sử dụng màu FileLock, mặc định Không/Hủy cho thao tác thay đổi dữ liệu; nếu không khởi tạo được sẽ dùng hộp thoại Windows. Không tự xác nhận thao tác xóa dữ liệu chính.
+
+KIỂM TRA .lock vẫn có thể mở qua nhấp chuột phải nút LÀM MỚI TRẠNG THÁI để giữ bố cục chính như bản Python.
