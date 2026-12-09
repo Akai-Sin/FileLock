@@ -32,10 +32,10 @@ pub fn set_dir_time(path:&Path,time:std::time::SystemTime)->io::Result<()> {
     check(&f.metadata()?,true)?; f.set_modified(time)
 }
 pub fn private_dir(path:&Path)->io::Result<File>{
-    #[cfg(windows)] {win::private_dir(path,true)}
+    #[cfg(windows)] {win::private_dir(path,true,true)}
     #[cfg(not(windows))] {let _=path;Err(io::Error::new(io::ErrorKind::Unsupported,"Cần NTFS DACL trên Windows"))}
 }
-#[cfg(windows)] pub(crate) fn open_private_dir(path:&Path)->io::Result<File>{win::private_dir(path,false)}
+#[cfg(windows)] pub(crate) fn private_store_dir(path:&Path,create:bool)->io::Result<File>{win::private_dir(path,create,false)}
 #[cfg(windows)] pub(crate) fn delete_marker(f:&File)->io::Result<()> {win::delete_marker(f)}
 // Cache deletion is restricted to a pre-opened exclusive regular-file handle.
 #[cfg(windows)] pub(crate) fn delete_cache_file(f:&File)->io::Result<()>{
@@ -116,7 +116,7 @@ pub fn private_dir(path:&Path)->io::Result<File>{
         for _ in 0..(*a).AceCount {if at+4>size{return Err(invalid("ACE không hợp lệ"));}let n=u16::from_le_bytes([bytes[at+2],bytes[at+3]])as usize;if n<4||at+n>size{return Err(invalid("ACE không hợp lệ"));}aces.push(bytes[at..at+n].to_vec());at+=n;}
         Ok(aces)
     }
-    pub fn private_dir(path:&Path,create:bool)->io::Result<File>{unsafe{
+    pub fn private_dir(path:&Path,create:bool,rename:bool)->io::Result<File>{unsafe{
         let mut token=null_mut();if OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&mut token)==0{return Err(err());}let token=Handle(token);
         let mut need=0;GetTokenInformation(token.0,TokenUser,null_mut(),0,&mut need);if need==0{return Err(err());}
         let mut buf=vec![0usize;(need as usize+std::mem::size_of::<usize>()-1)/std::mem::size_of::<usize>()];
@@ -131,7 +131,7 @@ pub fn private_dir(path:&Path)->io::Result<File>{
         check(&std::fs::symlink_metadata(path)?,true)?;
         // Keep a handle that denies delete/rename while plaintext is written.
         use std::os::windows::fs::OpenOptionsExt;
-        let f=OpenOptions::new().read(true).access_mode(0x30180).share_mode(3).custom_flags(0x02200000).open(path)?;check(&f.metadata()?,true)?;
+        let f=OpenOptions::new().read(true).access_mode(if rename{0x30180}else{0x20080}).share_mode(3).custom_flags(0x02200000).open(path)?;check(&f.metadata()?,true)?;
         let mut expected=null_mut();let mut present=0;let mut defaulted=0;if GetSecurityDescriptorDacl(sd.0,&mut present,&mut expected,&mut defaulted)==0||present==0{return Err(err());}
         let mut actual=null_mut();let mut owner=null_mut();let mut desc=null_mut();let rc=GetSecurityInfo(f.as_raw_handle() as HANDLE,SE_FILE_OBJECT,5,&mut owner,null_mut(),&mut actual,null_mut(),&mut desc);let desc=Local(desc);if rc!=0{return Err(io::Error::from_raw_os_error(rc as i32));}
         let mut control=0;let mut revision=0;if owner.is_null()||EqualSid(owner,sid)==0||GetSecurityDescriptorControl(desc.0,&mut control,&mut revision)==0||control&0x1000==0||acl_bytes(expected)?!=acl_bytes(actual)?{return Err(invalid("Không xác nhận được DACL riêng"));}

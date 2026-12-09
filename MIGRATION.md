@@ -90,3 +90,7 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 - Thêm `finalize_unlock_verified` (chưa nối UI): archive giữ handle read/delete độc quyền, xác thực toàn bộ, đối chiếu từng mục nguồn đã khôi phục và giữ handle nguồn đến khi chỉ archive được xóa. Journal tạo trước xóa, không xóa dữ liệu plaintext. Test toàn bộ backup → finalize-lock → restore → finalize-unlock, mật khẩu sai, thay đổi dữ liệu, archive đang mở. UI có lựa chọn phục hồi riêng khi journal còn mà thư mục đích chưa tồn tại. Cần nghiệm thu Windows trước khi bật hai finalizer.
 
 - CI 48195136696 xác nhận lỗi WinTrust và disposition đã qua biên dịch thư viện; binary UI còn thiếu dấu đóng ngoặc trong thông báo lỗi mật khẩu. Đã sửa, chưa có CI xanh.
+
+## CI 48196631883
+
+- Windows đã biên dịch và chạy 18 unit test, 17 đạt, `password_store::tests::store_roundtrip` lỗi sharing violation (32) khi ghi record lần đầu. Thư mục store nay được mở với READ_CONTROL + FILE_READ_ATTRIBUTES, không yêu cầu DELETE/WRITE_ATTRIBUTES như staging directory, vẫn giữ deny-delete sharing và kiểm tra DACL. Thêm ngữ cảnh lỗi publish, xóa record qua handle. Đây là sửa theo nguyên nhân nghi ngờ; cần CI xác nhận, chưa bỏ test.

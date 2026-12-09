@@ -36,7 +36,7 @@ impl Store{
     fn open(root:PathBuf)->io::Result<Self>{
         let parent=root.parent().ok_or_else(||invalid("Thiếu thư mục cha settings"))?;
         let parents=win_fs::pin_parents(parent)?;
-        let dir=match fs::symlink_metadata(&root){Ok(_)=>win_fs::open_private_dir(&root)?,Err(e) if e.kind()==io::ErrorKind::NotFound=>win_fs::private_dir(&root)?,Err(e)=>return Err(e)};
+        let dir=match fs::symlink_metadata(&root){Ok(_)=>win_fs::private_store_dir(&root,false)?,Err(e) if e.kind()==io::ErrorKind::NotFound=>win_fs::private_store_dir(&root,true)?,Err(e)=>return Err(e)};
         // Guard all cooperating processes. OPEN_REPARSE_POINT and inspect the
         // actual opened file. No lock file is ever deleted or truncated.
         let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).custom_flags(0x00200000).open(root.join("store.guard"))?;
@@ -58,11 +58,11 @@ impl Store{
         let mut f=OpenOptions::new().write(true).create_new(true).share_mode(0).custom_flags(0x00200000).open(&tmp)?;
         // Keep any interrupted temporary record encrypted with DPAPI; never
         // truncate the active record before the new record is flushed.
-        f.write_all(&blob)?;f.sync_all()?;drop(f);fs::rename(&tmp,&p)?;
+        f.write_all(&blob)?;f.sync_all()?;drop(f);fs::rename(&tmp,&p).map_err(|e|io::Error::new(e.kind(),format!("Không publish được record DPAPI: {e}")))?;
         if self.read(k)?.as_ref().map(|x|x.as_slice())!=Some(password){return Err(invalid("Không xác minh được mật khẩu đã lưu"));}Ok(())
     }
     fn forget(&self,k:&str)->io::Result<()> {
-        let p=self.path(k);let f=match win_fs::pin(&p,false){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e)};drop(f);fs::remove_file(p)
+        let p=self.path(k);let f=match win_fs::pin_for_verified_removal(&p,false){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e)};win_fs::remove_verified_entry(&f,false)?;drop(f);Ok(())
     }
 }
 fn open()->io::Result<Store>{Store::open(root()?)}
