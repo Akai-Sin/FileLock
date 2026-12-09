@@ -76,10 +76,14 @@ pub unsafe fn gradient_title(dc:g::HDC,x:i32,y:i32,font:g::HFONT,text:&str,first
 }
 
 pub unsafe fn horizontal_gradient(dc:g::HDC,r:Rect,a:u32,b:u32){
-    let n=r.w.max(1).min(128);
-    for i in 0..n{let x=r.x+r.w*i/n;let x2=r.x+r.w*(i+1)/n;fill(dc,Rect::new(x,r.y,x2-x,r.h),blend(a,b,i as f32/(n-1).max(1)as f32));}
+    if r.w<=0||r.h<=0{return;}
+    let vertex=|x:i32,y:i32,c:u32|g::TRIVERTEX{x,y,Red:(((c>>16)&255)<<8)as u16,Green:(((c>>8)&255)<<8)as u16,Blue:((c&255)<<8)as u16,Alpha:0};
+    let v=[vertex(r.x,r.y,a),vertex(r.x+r.w,r.y+r.h,b)];
+    let mesh=g::GRADIENT_RECT{UpperLeft:0,LowerRight:1};
+    if g::GdiGradientFill(dc,v.as_ptr(),2,(&mesh as *const g::GRADIENT_RECT).cast(),1,g::GRADIENT_FILL_RECT_H)==0{
+        fill(dc,r,blend(a,b,0.5));
+    }
 }
-
 
 // Original Python random.Random(1728) sequence: position, tint, level,
 // speed. Keep this as data so Rust does not substitute another RNG.
