@@ -112,6 +112,16 @@ impl Store{
 pub fn load_ui_paths()->io::Result<Option<[String;3]>>{open()?.read_ui()}
 pub fn save_ui_paths(paths:&[String;3])->io::Result<()>{open()?.write_ui(paths)}
 
+/// UI-only indication of an existing record. Never decrypts a password.
+pub fn has_record(path:&Path)->io::Result<bool>{
+    let k=key(path)?;
+    let store=open()?;
+    match win_fs::pin(&store.path(&k),false){
+        Ok(f)=>Ok(f.metadata()?.len()>0&&f.metadata()?.len()<=MAX_RECORD),
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(false),
+        Err(e)=>Err(e)
+    }
+}
 pub fn load(path:&Path)->io::Result<Option<Zeroizing<Vec<u8>>>>{open()?.read(&key(path)?)}
 pub fn remember(path:&Path,password:&[u8])->io::Result<()>{open()?.write(&key(path)?,password)}
 pub fn forget(path:&Path)->io::Result<()>{open()?.forget(&key(path)?)}
