@@ -5,7 +5,7 @@
 use crate::{archive_path::safe_member,crypto::{self,MAX_STREAM},journal::{self,Journal},win_fs};
 use openssl::hash::{Hasher,MessageDigest};
 use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf},sync::{mpsc,Arc},time::{SystemTime,UNIX_EPOCH}};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize,Zeroizing};
 fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
 fn crypt(e:openssl::error::ErrorStack)->io::Error{io::Error::other(e)}
 const MAX_ENTRIES:usize=1_000_000;
@@ -28,8 +28,8 @@ thread_local!{static HASH_BUFFER:std::cell::RefCell<Zeroizing<Vec<u8>>>=std::cel
 fn hash_reader(r:&mut impl Read)->io::Result<[u8;32]>{
     HASH_BUFFER.with(|cell|{
         let mut b=cell.borrow_mut();let mut h=Hasher::new(MessageDigest::sha256()).map_err(crypt)?;
-        loop{let n=match r.read(&mut b[..]){Ok(n)=>n,Err(e)=>{b[..].fill(0);return Err(e)}};if n==0{break;}
-            let result=h.update(&b[..n]).map_err(crypt);b[..n].fill(0);result?;
+        loop{let n=match r.read(&mut b[..]){Ok(n)=>n,Err(e)=>{b[..].zeroize();return Err(e)}};if n==0{break;}
+            let result=h.update(&b[..n]).map_err(crypt);b[..n].zeroize();result?;
         }let mut a=[0;32];a.copy_from_slice(h.finish().map_err(crypt)?.as_ref());Ok(a)
     })
 }
@@ -77,8 +77,11 @@ struct HashingReader<R>{r:R,h:Hasher}
 impl<R:Read> Read for HashingReader<R>{fn read(&mut self,b:&mut[u8])->io::Result<usize>{let n=self.r.read(b)?;self.h.update(&b[..n]).map_err(crypt)?;Ok(n)}}
 fn write_tar<W:Write>(root:&Path,entries:&BTreeMap<String,Entry>,out:W)->io::Result<()> {
     let mut tar=tar::Builder::new(out);
+    // Reuse pinned parent chains for adjacent entries in the same directory.
+    let mut pinned_parent:Option<(PathBuf,Vec<File>)>=None;
     for (name,e) in entries{
-        let parts=safe_member(name)?;let path=parts.iter().fold(root.to_path_buf(),|p,c|p.join(c));let _parents=win_fs::pin_parents(path.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?)?;
+        let parts=safe_member(name)?;let path=parts.iter().fold(root.to_path_buf(),|p,c|p.join(c));let parent=path.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?;
+        if pinned_parent.as_ref().is_none_or(|(p,_)|p!=parent){let pins=win_fs::pin_parents(parent)?;pinned_parent=Some((parent.to_owned(),pins));}
         let f=win_fs::pin(&path,e.dir)?;let m=f.metadata()?;if m.modified()?!=e.modified||(!e.dir&&m.len()!=e.size){return Err(invalid("Nguồn đã thay đổi"));}
         // PAX path preserves Unicode/long names; GNU header supports sizes >8 GiB.
         let duration=e.modified.duration_since(UNIX_EPOCH).map_err(|_|invalid("Thời gian trước 1970 chưa hỗ trợ tạo bản mã hóa"))?;
