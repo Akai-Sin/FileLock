@@ -8,4 +8,4 @@ Development build: keep independent backups, Windows acceptance is not yet compl
 
 Current high-security format: Argon2id 2 GiB (1 pass, 4 lanes), independent random DEK wrapped with AES-GCM, HKDF-SHA256 epoch keys every 256 frames, locked key buffers. Previous format 02 is also incompatible. Keep old builds until migration is complete. See FORMAT.md.
 
-Password persistence is opt-in per operation, unchecked by default. Existing DPAPI records are not automatically removed; use Delete saved password to remove them explicitly. Other settings and ACL recovery records continue using DPAPI.
+Password workflow: set and confirm a password on first lock, then lock using the stored DPAPI password with an empty password field. Unlock and Verify always require manually entered passwords. Successful unlock saves the authenticated password for the restored folder. Change saved passwords only while unlocked; Delete saved password resets the next lock to first-use setup. DPAPI protects stored records for the current Windows account, not against malware running as that user.

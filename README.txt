@@ -8,4 +8,4 @@ Sử dụng: chọn thư mục, nhập mật khẩu tối thiểu 8 ký tự và
 
 Build: cargo build --release --target x86_64-pc-windows-msvc. CI đóng gói FileLock.zip. Bản mặc định bật khóa/mở khóa thật; --no-default-features chỉ sao lưu/khôi phục bản sao. Chưa nghiệm thu đầy đủ Windows.
 
-Mặc định không lưu mật khẩu; chỉ bật Lưu mật khẩu (DPAPI) khi cần. Hồ sơ mật khẩu đã lưu trước đây không tự xóa; dùng XÓA ĐÃ LƯU. Không dùng lại archive 02 trong app mới.
+Lần khóa đầu: nhập mật khẩu và xác nhận lại. Những lần khóa sau: để trống ô mật khẩu, FileLock tự dùng mật khẩu đã lưu bằng DPAPI. Mở khóa và KIỂM TRA .lock luôn yêu cầu nhập mật khẩu. Sau khi khôi phục thành công, lưu mật khẩu đã xác thực cho đúng thư mục khôi phục. ĐỔI MẬT KHẨU khi đã mở khóa; XÓA ĐÃ LƯU để thiết lập lại lần khóa sau. DPAPI không chống được mã độc chạy dưới cùng tài khoản Windows. Không dùng lại archive 02 trong app mới.

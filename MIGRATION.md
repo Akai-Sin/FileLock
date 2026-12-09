@@ -149,3 +149,7 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 - High-security wire 03: RFC 9106 first recommended KDF 2 GiB/t1/p4, fallible allocation and wipe, independent 256-bit DEK wrapped under KEK, HKDF-SHA256 epoch keys every 256 frames, dedicated zeroized VirtualLock key allocations. Frame AAD binds entire header. Old revisions rejected; password rewrap not yet implemented. Full tests now require >=2 GiB available RAM per KDF and will be slower. No claim of independent audit or performance measurement.
 
 - Mặc định không lưu mật khẩu: checkbox Lưu mật khẩu (DPAPI) tắt khi mở app/chuyển đường dẫn, chỉ load/remember khi bật; không xóa hồ sơ cũ tự động. Giữ chức năng quản lý mật khẩu lưu và DPAPI ACL. Dùng VirtualAlloc riêng từng key trên Windows để tránh nhiều key dùng chung trang VirtualLock; xóa trước unlock/free. Chưa nghiệm thu.
+
+## Chính sách mật khẩu mới nhất
+
+- Theo yêu cầu, quay lại trải nghiệm bản cũ: thiết lập và xác nhận mật khẩu lần đầu, lưu DPAPI theo đường dẫn, tự lấy mật khẩu khi khóa tiếp theo; bắt buộc nhập mật khẩu khi mở khóa/kiểm tra. Bỏ checkbox opt-in. Lưu mật khẩu sau khôi phục đã xác thực cho đúng thư mục thực tế, không ghi đè hồ sơ đường dẫn gốc khi phục hồi riêng. Lỗi lưu trước finalization giữ nguyên các bản dữ liệu. Giữ nguyên crypto revision 03, Argon2id 2 GiB, DEK/HKDF và ACL. Lưu DPAPI tăng rủi ro trước mã độc cùng user. Chưa chạy nghiệm thu Windows cho thay đổi này.
