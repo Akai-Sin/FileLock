@@ -108,7 +108,7 @@ impl App{
                 Ok(Some(saved))=>{if !pwd.is_empty()&&pwd.as_slice()!=saved.as_slice(){self.pending_pw=None;self.log("Mật khẩu nhập khác mật khẩu đã lưu. Hãy dùng mật khẩu lưu hoặc đổi/xóa mục lưu trước.");return;}pwd=saved;self.pending_pw=None;},
                 Ok(None)=>{if std::str::from_utf8(&pwd).map(|p|p.chars().count()).unwrap_or(0)<8{self.pending_pw=None;self.log("Mật khẩu mới cần ít nhất 8 ký tự.");return;}
                     match self.pending_pw.take(){Some((old_path,old)) if old_path==p=>{if old.as_slice()!=pwd.as_slice(){self.log("Mật khẩu xác nhận không khớp; nhập lại từ đầu.");return;}},_=>{self.pending_pw=Some((p,pwd));self.log("Nhập lại mật khẩu xác nhận rồi nhấn TẠO BẢN MÃ HÓA lần nữa.");return;}}},
-                Err(e)=>{self.pending_pw=None;self.log(&format!("Không đọc được mật khẩu lưu: {e}. Không tạo bản mã hóa.");return;}
+                Err(e)=>{self.pending_pw=None;self.log(&format!("Không đọc được mật khẩu lưu: {e}. Không tạo bản mã hóa."));return;}
             }
         }else{self.pending_pw=None;if pwd.is_empty(){self.log("Hãy nhập mật khẩu.");return;}}
         self.busy=true;for field in [LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{EnableWindow(self.control(field),0);}

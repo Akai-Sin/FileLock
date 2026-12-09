@@ -88,3 +88,5 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 - Thêm restore_recovery_copy, tạo thư mục FileLock-recovered-* cùng thư mục cha, không ghi đè nguồn còn sót hoặc journal cũ. UI hỏi xác nhận khi đích thông thường đã tồn tại. Test giữ source, archive và marker finalize bị gián đoạn. Không tự dọn bất kỳ bản phục hồi nào. Chưa nghiệm thu CI.
 
 - Thêm `finalize_unlock_verified` (chưa nối UI): archive giữ handle read/delete độc quyền, xác thực toàn bộ, đối chiếu từng mục nguồn đã khôi phục và giữ handle nguồn đến khi chỉ archive được xóa. Journal tạo trước xóa, không xóa dữ liệu plaintext. Test toàn bộ backup → finalize-lock → restore → finalize-unlock, mật khẩu sai, thay đổi dữ liệu, archive đang mở. UI có lựa chọn phục hồi riêng khi journal còn mà thư mục đích chưa tồn tại. Cần nghiệm thu Windows trước khi bật hai finalizer.
+
+- CI 48195136696 xác nhận lỗi WinTrust và disposition đã qua biên dịch thư viện; binary UI còn thiếu dấu đóng ngoặc trong thông báo lỗi mật khẩu. Đã sửa, chưa có CI xanh.
