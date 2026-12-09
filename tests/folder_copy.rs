@@ -186,3 +186,30 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     finalize_unlock_verified(&archive,PW).unwrap();
     assert!(!archive.exists());assert_eq!(fs::read(src.join("a")).unwrap(),b"safe");
 }
+
+#[test]fn prepared_transaction_roundtrip_with_small_file_batches(){
+    use filelock::folder::{prepare_lock_interactive,prepare_restore};
+    let t=Fixture::new();let src=t.path().join("prepared-batches");fs::create_dir(&src).unwrap();
+    for i in 0..300{fs::write(src.join(format!("small-{i:03}")),vec![i as u8;1024+i]).unwrap();}
+    fs::create_dir(src.join("empty")).unwrap();fs::write(src.join("large"),vec![42;1024*1024]).unwrap();
+    let start=std::time::Instant::now();
+    let tx=prepare_lock_interactive(&src,PW,&mut |_|false,&mut |_|{}).unwrap();
+    let archive=tx.path().to_owned();let guard=tx.finish().unwrap();
+    eprintln!("Prepared lock: {:?}",start.elapsed());
+    assert!(!src.exists());assert!(archive.exists());drop(guard);
+    let start=std::time::Instant::now();let tx=prepare_restore(&archive,PW).unwrap();
+    assert_eq!(tx.path(),src.as_path());tx.finish().unwrap();
+    eprintln!("Prepared unlock: {:?}",start.elapsed());
+    assert!(!archive.exists());assert!(src.join("empty").is_dir());
+    for i in 0..300{assert_eq!(fs::read(src.join(format!("small-{i:03}"))).unwrap(),vec![i as u8;1024+i]);}
+    assert_eq!(fs::read(src.join("large")).unwrap(),vec![42;1024*1024]);
+}
+#[test]fn prepared_transactions_preserve_copies_on_changed_source(){
+    use filelock::folder::{prepare_lock_interactive,prepare_restore,finalize_lock_verified};
+    let t=Fixture::new();let src=t.path().join("prepared-changes");fs::create_dir(&src).unwrap();fs::write(src.join("a"),b"original").unwrap();
+    let tx=prepare_lock_interactive(&src,PW,&mut |_|false,&mut |_|{}).unwrap();let archive=tx.path().to_owned();
+    fs::write(src.join("a"),b"changed").unwrap();assert!(tx.finish().is_err());assert!(archive.exists());assert_eq!(fs::read(src.join("a")).unwrap(),b"changed");
+    fs::write(src.join("a"),b"original").unwrap();finalize_lock_verified(&archive,PW).unwrap();
+    let tx=prepare_restore(&archive,PW).unwrap();fs::write(src.join("a"),b"changed again").unwrap();
+    assert!(tx.finish().is_err());assert!(archive.exists());assert_eq!(fs::read(src.join("a")).unwrap(),b"changed again");
+}
