@@ -19,3 +19,5 @@ Giao diện: DUYỆT mở hộp thoại kết hợp tại This PC với hai hàn
 Hộp thoại xác nhận sử dụng màu FileLock, mặc định Không/Hủy cho thao tác thay đổi dữ liệu; nếu không khởi tạo được sẽ dùng hộp thoại Windows. Không tự xác nhận thao tác xóa dữ liệu chính.
 
 KIỂM TRA .lock vẫn có thể mở qua nhấp chuột phải nút LÀM MỚI TRẠNG THÁI để giữ bố cục chính như bản Python.
+
+Lần đầu khóa hiện hộp thoại tạo mật khẩu; lần khóa sau tự dùng mật khẩu lưu. Mở khóa có thể nhập ở ô chính hoặc cửa sổ mật khẩu. Đổi mật khẩu sử dụng hộp thoại ba ô như bản Python. Chỉ đổi khi thư mục đã mở và không còn giao dịch chưa hoàn thành.
