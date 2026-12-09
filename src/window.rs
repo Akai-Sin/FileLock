@@ -597,9 +597,16 @@ unsafe fn pick_native(owner:HWND,kind:PickKind)->windows::core::Result<Option<Pa
 // IFileDialogEvents/IFileDialogControlEvents callback pair. Reproduce it
 // using typed COM interfaces rather than handwritten vtable pointers.
 mod combined_browse {
-    use super::*;
+    // Import only the raw Win32 functions/types needed here. Shell COM
+    // enums must come from windows, not the raw windows-sys aliases.
+    use super::{HWND,OsString,OsStringExt,PathBuf,RefCell,CoTaskMemFree,MessageBoxW,GetActiveWindow,MB_OK,MB_ICONWARNING,wide};
     use std::rc::Rc;
-    use windows::{core::{implement,Interface,Ref,Result,Error,HRESULT,w,BOOL},Win32::UI::Shell::*};
+    use windows_core::{implement,Interface,Ref,Result,Error,HRESULT,w,BOOL};
+    use windows::Win32::UI::Shell::{
+        IFileOpenDialog,IFileDialog,IFileDialogCustomize,IShellItem,
+        IFileDialogEvents,IFileDialogEvents_Impl,IFileDialogControlEvents,IFileDialogControlEvents_Impl,
+        SIGDN_FILESYSPATH,FDE_SHAREVIOLATION_RESPONSE,FDESVR_DEFAULT,FDE_OVERWRITE_RESPONSE,FDEOR_DEFAULT
+    };
     const FOLDER_BUTTON:u32=1001;
     fn invalid()->Error{Error::from_hresult(HRESULT(0x80070057u32 as i32))}
     unsafe fn item_path(item:&IShellItem)->Result<PathBuf>{
