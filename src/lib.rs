@@ -17,3 +17,4 @@ pub mod archive_path;
 #[cfg(windows)] mod journal;
 
 #[cfg(windows)] mod archive_acl;
+#[cfg(windows)] pub fn archive_parent_delete_child(path:&std::path::Path)->std::io::Result<bool>{archive_acl::parent_delete_child(path)}

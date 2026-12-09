@@ -191,7 +191,14 @@ impl App{
                             Err(e)=>format!("Không lưu được mật khẩu: {e}")
                         };
                         if finalize{if chrome_lock{chrome::ensure_profile_closed_for_lock(&p,&profile)?;}folder::finalize_lock_verified(&v,&pwd)?;}
-                        let msg=format!("{}: {}. {saved}{}",if finalize{"Đã khóa thư mục"}else{"Đã tạo bản mã hóa; thư mục nguồn vẫn còn"},v.display(),if finalize{" ACL: tự động xử lý."}else{""});
+                        let mut msg=format!("{}: {}. {saved}{}",if finalize{"Đã khóa thư mục"}else{"Đã tạo bản mã hóa; thư mục nguồn vẫn còn"},v.display(),if finalize{" ACL: tự động xử lý."}else{""});
+                        if finalize{
+                            match filelock::archive_parent_delete_child(&v){
+                                Ok(true)=>msg.push_str(" Lưu ý: thư mục cha cho phép DELETE_CHILD; Anti-Delete có thể bị vượt qua khi đóng ứng dụng."),
+                                Ok(false)=>{},
+                                Err(e)=>msg.push_str(&format!(" Không xác minh được quyền xóa từ thư mục cha: {e}. Giữ bản sao độc lập."))
+                            }
+                        }
                         (v,msg)
                     },
                     UNLOCK=>{

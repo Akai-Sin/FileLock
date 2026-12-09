@@ -9,7 +9,10 @@ use windows_sys::Win32::{
     Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION,GetFileInformationByHandle,GetVolumeInformationByHandleW}
 };
 const MAGIC:&[u8]=b"FileLock-ACL-1\0";
-const DENY:[u8;20]=[1,0,20,0,6,0,1,0,1,1,0,0,0,0,0,1,0,0,0,0]; // Everyone: DELETE | WRITE_DATA | APPEND_DATA
+// Everyone: DELETE | WRITE_DATA | APPEND_DATA | WRITE_EA | WRITE_ATTRIBUTES.
+// The previous mask remains recognizable for safe recovery of existing records.
+const DENY:[u8;20]=[1,0,20,0,0x16,1,1,0,1,1,0,0,0,0,0,1,0,0,0,0];
+const OLD_DENY:[u8;20]=[1,0,20,0,6,0,1,0,1,1,0,0,0,0,0,1,0,0,0,0];
 fn bad(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
 fn handle(f:&File)->HANDLE{f.as_raw_handle() as HANDLE}
 fn info(f:&File)->io::Result<BY_HANDLE_FILE_INFORMATION>{unsafe{
@@ -56,7 +59,7 @@ fn difference(actual:&State,expected:&State)->String{
 }
 fn with_deny(old:&State)->io::Result<State>{
     let entries=aces(&old.acl)?;
-    if entries.iter().any(|a|*a==DENY.as_slice()){return Err(bad("ACL đã có ACE bảo vệ nhưng không có hồ sơ tương ứng"));}
+    if entries.iter().any(|a|*a==DENY.as_slice()||*a==OLD_DENY.as_slice()){return Err(bad("ACL đã có ACE bảo vệ nhưng không có hồ sơ tương ứng"));}
     let size=8+DENY.len()+entries.iter().map(|e|e.len()).sum::<usize>();
     if size>u16::MAX as usize||entries.len()>=u16::MAX as usize{return Err(bad("ACL quá lớn"));}
     let mut acl=vec![old.acl[0],0,0,0,0,0,0,0];
@@ -82,15 +85,18 @@ fn read_state(f:&File)->io::Result<State>{unsafe{
     if GetSecurityDescriptorControl(sd,&mut control,&mut revision)==0{return Err(io::Error::last_os_error());}
     Ok(State{acl:bytes,protected:control&0x1000!=0,readonly:f.metadata()?.permissions().readonly()})
 }}
-fn set_state(f:&File,state:&State)->io::Result<()>{unsafe{
+fn set_acl(f:&File,state:&State)->io::Result<()>{unsafe{
     aces(&state.acl)?;
     // SetSecurityInfo requires an aligned ACL pointer.
     let mut words=vec![0u32;state.acl.len().div_ceil(4)];
     std::ptr::copy_nonoverlapping(state.acl.as_ptr(),words.as_mut_ptr().cast::<u8>(),state.acl.len());
     let rc=SetSecurityInfo(handle(f),SE_FILE_OBJECT,4|if state.protected{0x80000000}else{0x20000000},null_mut(),null_mut(),words.as_ptr().cast(),null_mut());
     if rc!=0{return Err(io::Error::from_raw_os_error(rc as i32));}
-    let mut perms=f.metadata()?.permissions();perms.set_readonly(state.readonly);f.set_permissions(perms)
+    Ok(())
 }}
+fn set_readonly(f:&File,value:bool)->io::Result<()>{
+    let mut perms=f.metadata()?.permissions();perms.set_readonly(value);f.set_permissions(perms)
+}
 fn record(id:&str,old:&State,new:&State)->Vec<u8>{
     let mut b=MAGIC.to_vec();b.extend_from_slice(id.as_bytes());
     for s in [old,new]{b.push(u8::from(s.protected));b.push(u8::from(s.readonly));b.extend_from_slice(&(s.acl.len()as u32).to_le_bytes());b.extend_from_slice(&s.acl);}b
@@ -103,24 +109,45 @@ fn decode(id:&str,b:&[u8])->io::Result<(State,State)>{
         if n>65535||n>b.len()-6{return Err(bad("Hồ sơ ACL bị cắt"));}
         let s=State{protected:b[0]==1,readonly:b[1]==1,acl:b[6..6+n].to_vec()};aces(&s.acl)?;*b=&b[6+n..];Ok(s)
     }
-    let old=take(&mut b)?;let new=take(&mut b)?;if !b.is_empty()||!new.protected||!new.readonly||aces(&new.acl)?.first().copied()!=Some(DENY.as_slice()){return Err(bad("Hồ sơ ACL sai định dạng"));}Ok((old,new))
+    let old=take(&mut b)?;let new=take(&mut b)?;if !b.is_empty()||!new.protected||!new.readonly||!aces(&new.acl)?.first().is_some_and(|a|*a==DENY.as_slice()||*a==OLD_DENY.as_slice()){return Err(bad("Hồ sơ ACL sai định dạng"));}Ok((old,new))
 }
 fn metadata(path:&Path,held:&File)->io::Result<File>{
     // Only metadata access, compatible with the held no-write/no-delete read handle.
-    let f=OpenOptions::new().access_mode(0x60180).share_mode(7).custom_flags(0x00200000).open(path)?;
+    let f=OpenOptions::new().access_mode(0x60080).share_mode(7).custom_flags(0x00200000).open(path)?;
     win_fs::inspect_file(&f)?;
     if identity(&f)?!=identity(held)?{return Err(bad("Nhận dạng archive đã thay đổi"));}
     Ok(f)
+}
+fn attributes(path:&Path,held:&File)->io::Result<File>{
+    let f=OpenOptions::new().access_mode(0x180).share_mode(7).custom_flags(0x00200000).open(path)?;
+    if identity(&f)?!=identity(held)?{return Err(bad("Nhận dạng archive đã thay đổi"));}
+    Ok(f)
+}
+/// A successful probe means the current user has the parent delete-child right.
+/// An access-denied probe is only a statement about this token, not other users.
+pub(crate) fn parent_delete_child(path:&Path)->io::Result<bool>{
+    let p=path.parent().ok_or_else(||bad("Thiếu thư mục cha"))?;
+    let _parents=win_fs::pin_parents(p)?;
+    match OpenOptions::new().access_mode(0x40).share_mode(7).custom_flags(0x02200000).open(p){
+        Ok(_)=>Ok(true),
+        Err(e)if e.kind()==io::ErrorKind::PermissionDenied=>Ok(false),
+        Err(e)=>Err(e)
+    }
 }
 pub(crate) fn protect(path:&Path,held:&File)->io::Result<()>{
     if !ntfs(held)?{return Ok(());} // non-NTFS: session-only protection
     let m=metadata(path,held)?;let id=identity(held)?;let current=read_state(&m)?;
     let (old,new)=match password_store::load_acl(&id)?{
         Some(b)=>{let (old,new)=decode(&id,&b)?;if same(&current,&new)?{return Ok(());}if !same_acl(&current,&old)?&&!same_acl(&current,&new)?{return Err(bad("ACL đã thay đổi; giữ nguyên nguồn"));}(old,new)},
-        None=>{let new=with_deny(&current)?;password_store::save_acl(&id,&record(&id,&current,&new))?;(current,new)}
+        None=>{let new=with_deny(&current)?;password_store::save_acl(&id,&record(&id,&current,&new))?;(current.clone(),new)}
     };
+    // If a previous attempt applied DACL before readonly, restore only
+    // the recorded ACL first so the attribute handle can be opened again.
+    if same_acl(&current,&new)?{set_acl(&m,&old)?;}
+    let attr=attributes(path,held)?;
     let result=(||{
-        set_state(&m,&new)?;
+        set_readonly(&attr,new.readonly)?;
+        set_acl(&m,&new)?;
         let actual=read_state(&m)?;
         // Refuse unexpected Windows normalization rather than overwrite an
         // unrelated ACL; compare ACE contents rather than padding bytes.
@@ -128,7 +155,7 @@ pub(crate) fn protect(path:&Path,held:&File)->io::Result<()>{
         let check=metadata(path,held)?;if identity(&check)?!=id{return Err(bad("Không mở lại được metadata archive"));}
         Ok(())
     })();
-    if result.is_err(){let _=set_state(&m,&old);}
+    if result.is_err(){let _=set_acl(&m,&old);let _=set_readonly(&attr,old.readonly);}
     result
 }
 /// Remove only FileLock's own recorded protection, after restore verification.
@@ -140,10 +167,20 @@ pub(crate) fn unprotect(path:&Path,held:&File)->io::Result<()>{
     let (old,new)=decode(&id,&b)?;let m=metadata(path,held)?;let current=read_state(&m)?;
     if same(&current,&old)?{return Ok(());}
     if !same_acl(&current,&new)?&&!same_acl(&current,&old)?{return Err(bad("ACL không khớp hồ sơ FileLock; không tự thay đổi"));}
-    if let Err(e)=set_state(&m,&old){let _=set_state(&m,&new);return Err(e);}
-    let actual=read_state(&m)?;
-    if !same(&actual,&old)?{let _=set_state(&m,&new);return Err(io::Error::new(io::ErrorKind::InvalidData,format!("Không xác nhận được ACL gốc: {}",difference(&actual,&old))));}
-    Ok(())
+    // Restore the original ACL before requesting WRITE_ATTRIBUTES; the
+    // protected file intentionally denies that right, even to its owner.
+    set_acl(&m,&old)?;
+    let attr=match attributes(path,held){
+        Ok(f)=>f,Err(e)=>{let _=set_acl(&m,&new);return Err(e);}
+    };
+    let result=(||->io::Result<()>{
+        set_readonly(&attr,old.readonly)?;
+        let actual=read_state(&m)?;
+        if !same(&actual,&old)?{return Err(io::Error::new(io::ErrorKind::InvalidData,format!("Không xác nhận được ACL gốc: {}",difference(&actual,&old))));}
+        Ok(())
+    })();
+    if result.is_err(){let _=set_readonly(&attr,new.readonly);let _=set_acl(&m,&new);}
+    result
 }
 #[cfg(test)]mod tests{
     use super::*;
@@ -157,7 +194,15 @@ pub(crate) fn unprotect(path:&Path,held:&File)->io::Result<()>{
         protect(&p,&f).unwrap();drop(f);
         assert!(std::fs::metadata(&p).unwrap().permissions().readonly());
         assert!(std::fs::OpenOptions::new().write(true).open(&p).is_err());
-        assert!(std::fs::remove_file(&p).is_err());
+        assert!(OpenOptions::new().access_mode(0x100).share_mode(7).open(&p).is_err());
+        // Win32 DeleteFile must reject readonly. Rust remove_file may use
+        // FileDispositionInfoEx, which can bypass readonly via DELETE_CHILD.
+        use std::os::windows::ffi::OsStrExt;
+        let wide:Vec<u16>=p.as_os_str().encode_wide().chain(Some(0)).collect();
+        assert_eq!(unsafe{windows_sys::Win32::Storage::FileSystem::DeleteFileW(wide.as_ptr())},0);
+        let bypass=parent_delete_child(&p).unwrap();
+        if bypass{eprintln!("LIMITATION: parent FILE_DELETE_CHILD permits bypass of file-only ACL; not testing destructive removal on the sole fixture");}
+        else{assert!(std::fs::remove_file(&p).is_err());}
         let f=win_fs::pin_exclusive_read(&p).unwrap();unprotect(&p,&f).unwrap();assert!(same(&old,&read_state(&f).unwrap()).unwrap());drop(f);
         std::fs::remove_file(&p).unwrap();password_store::forget_acl(&id).unwrap();
     }

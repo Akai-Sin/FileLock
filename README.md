@@ -9,3 +9,5 @@ Development build: keep independent backups, Windows acceptance is not yet compl
 Current high-security format: Argon2id 2 GiB (1 pass, 4 lanes), independent random DEK wrapped with AES-GCM, HKDF-SHA256 epoch keys every 256 frames, locked key buffers. Previous format 02 is also incompatible. Keep old builds until migration is complete. See FORMAT.md.
 
 Password workflow: set and confirm a password on first lock, then lock using the stored DPAPI password with an empty password field. Unlock and Verify always require manually entered passwords. Successful unlock saves the authenticated password for the restored folder. Change saved passwords only while unlocked; Delete saved password resets the next lock to first-use setup. DPAPI protects stored records for the current Windows account, not against malware running as that user.
+
+Anti-Delete denies file data, extended-attribute and attribute writes plus DELETE. The application reports current-token parent DELETE_CHILD rights; this can bypass a file-only ACL. It does not modify arbitrary parent directory permissions. Session handles block deletion while held, not after exit. Keep independent backups.
