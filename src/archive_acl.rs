@@ -150,7 +150,7 @@ pub(crate) fn unprotect(path:&Path,held:&File)->io::Result<()>{
     #[test]fn ntfs_protection_survives_handle_close(){
         let mut r=[0;16];openssl::rand::rand_bytes(&mut r).unwrap();
         let p=std::env::temp_dir().join(format!("filelock-acl-{}.lock",r.iter().map(|x|format!("{x:02x}")).collect::<String>()));
-        std::fs::write(&p,include_bytes!("../tests/fixtures/python-v1.lock")).unwrap();
+        let mut bytes=Vec::new();crate::crypto::encode_tar(&mut std::io::Cursor::new(b"ACL test payload"),&mut bytes,b"FileLock-test-password").unwrap();std::fs::write(&p,bytes).unwrap();
         let f=win_fs::pin(&p,false).unwrap();
         if !ntfs(&f).unwrap(){drop(f);std::fs::remove_file(p).unwrap();return;}
         let id=identity(&f).unwrap();let old=read_state(&f).unwrap();

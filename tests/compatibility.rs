@@ -1,14 +1,25 @@
-use filelock::crypto::{authenticate, encode_tar, HEADER, BLOCK};
+use filelock::crypto::{authenticate,encode_tar,HEADER,BLOCK,MAGIC};
 use std::io::Cursor;
-const PASS:&str="Fixture-mật-khẩu-2026";
-const LEGACY:&[u8]=include_bytes!("fixtures/python-v1.lock");
-const TAR:&[u8]=include_bytes!("fixtures/python-v1.tar");
-#[test] fn reads_python_v1(){let v=authenticate(&mut Cursor::new(LEGACY),PASS.as_bytes()).unwrap();assert_eq!(v.plaintext_bytes,TAR.len() as u64);assert_eq!(v.tar_sha256,openssl::sha::sha256(TAR));}
-#[test] fn wrong_password(){assert!(authenticate(&mut Cursor::new(LEGACY),b"wrong-password").is_err());}
-#[test] fn altered_ciphertext(){let mut b=LEGACY.to_vec();b[HEADER+12]^=1;assert!(authenticate(&mut Cursor::new(b),PASS.as_bytes()).is_err());}
-#[test] fn altered_tag(){let mut b=LEGACY.to_vec();let n=b.len();b[n-1]^=1;assert!(authenticate(&mut Cursor::new(b),PASS.as_bytes()).is_err());}
-#[test] fn invalid_header(){let mut b=LEGACY.to_vec();b[0]^=1;assert!(authenticate(&mut Cursor::new(b),PASS.as_bytes()).is_err());}
-#[test] fn truncated(){assert!(authenticate(&mut Cursor::new(&LEGACY[..HEADER]),PASS.as_bytes()).is_err());}
-#[test] fn writer_roundtrip(){let mut out=vec![];let v=encode_tar(&mut Cursor::new(TAR),&mut out,PASS.as_bytes()).unwrap();assert_eq!(v,authenticate(&mut Cursor::new(out),PASS.as_bytes()).unwrap());}
-#[test] fn multiple_blocks(){let input=vec![0xa5;BLOCK+37];let mut out=vec![];let v=encode_tar(&mut Cursor::new(&input),&mut out,PASS.as_bytes()).unwrap();assert_eq!(v.plaintext_bytes,input.len() as u64);assert_eq!(v,authenticate(&mut Cursor::new(out),PASS.as_bytes()).unwrap());}
-#[test] fn short_new_password(){assert!(encode_tar(&mut Cursor::new(TAR),&mut vec![],b"short").is_err());}
+const PASS:&[u8]="Fixture-mật-khẩu-2026".as_bytes();
+fn encrypted(input:&[u8])->Vec<u8>{let mut out=vec![];encode_tar(&mut Cursor::new(input),&mut out,PASS).unwrap();out}
+fn verify(b:&[u8])->bool{authenticate(&mut Cursor::new(b),PASS).is_ok()}
+#[test]fn new_container_roundtrip(){let data=b"Rust-native .lock";let b=encrypted(data);assert_eq!(&b[..10],MAGIC);let v=authenticate(&mut Cursor::new(b),PASS).unwrap();assert_eq!(v.plaintext_bytes,data.len()as u64);assert_eq!(v.tar_sha256,openssl::sha::sha256(data));}
+#[test]fn empty_stream(){assert!(verify(&encrypted(b"")));}
+#[test]fn wrong_password(){assert!(authenticate(&mut Cursor::new(encrypted(b"data")),b"wrong-password").is_err());}
+#[test]fn tampered_header(){let mut b=encrypted(b"data");b[15]^=1;assert!(!verify(&b));}
+#[test]fn altered_ciphertext(){let mut b=encrypted(b"data");b[HEADER+4]^=1;assert!(!verify(&b));}
+#[test]fn altered_final_tag(){let mut b=encrypted(b"data");let n=b.len();b[n-1]^=1;assert!(!verify(&b));}
+#[test]fn invalid_header(){let mut b=encrypted(b"data");b[0]^=1;assert!(!verify(&b));}
+#[test]fn oversized_frame(){let mut b=encrypted(b"data");b[HEADER..HEADER+4].copy_from_slice(&u32::MAX.to_le_bytes());assert!(!verify(&b));}
+#[test]fn truncated(){let b=encrypted(b"data");assert!(!verify(&b[..HEADER]));assert!(!verify(&b[..b.len()-20]));}
+#[test]fn trailing_bytes(){let mut b=encrypted(b"data");b.push(0);assert!(!verify(&b));}
+#[test]fn multiple_blocks(){let data=vec![0xa5;BLOCK+37];let b=encrypted(&data);let v=authenticate(&mut Cursor::new(b),PASS).unwrap();assert_eq!(v.plaintext_bytes,data.len()as u64);assert_eq!(v.tar_sha256,openssl::sha::sha256(&data));}
+#[test]fn reordered_and_duplicated_frames(){
+    let data=vec![0x5a;2*BLOCK];let b=encrypted(&data);let frame=BLOCK+20;
+    let first=&b[HEADER..HEADER+frame];let second=&b[HEADER+frame..HEADER+2*frame];let end=&b[HEADER+2*frame..];
+    let mut reordered=b[..HEADER].to_vec();reordered.extend_from_slice(second);reordered.extend_from_slice(first);reordered.extend_from_slice(end);assert!(!verify(&reordered));
+    let mut duplicated=b[..HEADER].to_vec();duplicated.extend_from_slice(first);duplicated.extend_from_slice(first);duplicated.extend_from_slice(end);assert!(!verify(&duplicated));
+}
+#[test]fn cross_archive_splice(){let a=encrypted(b"same-size");let b=encrypted(b"same-size");assert_ne!(&a[10..HEADER],&b[10..HEADER]);let mut c=a[..HEADER].to_vec();c.extend_from_slice(&b[HEADER..]);assert!(!verify(&c));}
+#[test]fn reject_old_python_format(){let b=include_bytes!("fixtures/python-v1.lock");let e=authenticate(&mut Cursor::new(b),PASS).unwrap_err();assert!(e.to_string().contains("FileLock cũ"));}
+#[test]fn short_password(){assert!(encode_tar(&mut Cursor::new(b"data"),&mut vec![],b"short").is_err());}

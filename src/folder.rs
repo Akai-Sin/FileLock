@@ -31,7 +31,7 @@ fn scan_root(root:&Path,existing:Option<&File>)->io::Result<BTreeMap<String,Entr
     fn walk(p:&Path,name:String,dir:bool,out:&mut BTreeMap<String,Entry>,sum:&mut u64,existing:Option<&File>)->io::Result<()> {
         if out.len()>=MAX_ENTRIES||name.matches('/').count()>128{return Err(invalid("Quá nhiều tệp"));}
         let mut held=match existing{Some(f)=>f.try_clone()?,None=>win_fs::pin(p,dir)?};let m=held.metadata()?;let modified=m.modified()?;let size=if dir{0}else{m.len()};
-        *sum=sum.checked_add(size).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Vượt giới hạn 60 GiB"))?;
+        *sum=sum.checked_add(size).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Vượt giới hạn 1 TiB"))?;
         let digest=if dir{None}else{Some(hash_reader(&mut held)?)};
         let after=held.metadata()?;if after.modified()?!=modified||(!dir&&after.len()!=size){return Err(invalid("Nguồn thay đổi trong lúc đọc"));}
         out.insert(name.clone(),Entry{dir,size,modified,digest});

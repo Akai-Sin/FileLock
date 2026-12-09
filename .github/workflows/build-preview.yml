@@ -58,7 +58,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           # Offline setup is self-contained; the online installer needs a matching release.
-          Compress-Archive -LiteralPath @('dist/FileLock.exe','dist/FileLock-Offline-Setup.exe','dist/FileLock-Setup.exe','dist/SHA256SUMS.txt','README.txt') -DestinationPath dist/FileLock.zip
+          Compress-Archive -LiteralPath @('dist/FileLock.exe','dist/FileLock-Offline-Setup.exe','dist/FileLock-Setup.exe','dist/SHA256SUMS.txt','README.txt','FORMAT.md') -DestinationPath dist/FileLock.zip
           Get-FileHash dist/FileLock.zip -Algorithm SHA256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -78,10 +78,6 @@ jobs:
           cargo +stable test --locked --target x86_64-pc-windows-msvc -- --test-threads=1 || exit /b 1
           rem Also compile the non-destructive fallback.
           cargo +stable check --locked --target x86_64-pc-windows-msvc --no-default-features || exit /b 1
-          rem Test-only dependency: no Python runtime ships with the application.
-          python -m pip install --disable-pip-version-check --only-binary=:all: cryptography==46.0.4 || exit /b 1
-          set "FILELOCK_INTEROP_PYTHON=python"
-          cargo +stable test --locked --target x86_64-pc-windows-msvc --test python_interop -- --ignored --test-threads=1 || exit /b 1
   publish:
     if: inputs.publish && github.ref == 'refs/heads/main'
     needs: build
