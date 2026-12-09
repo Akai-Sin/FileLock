@@ -23,18 +23,18 @@ fn custom()->bool{CUSTOM.with(|c|c.get())}
 struct SceneCache{dc:HDC,bmp:HBITMAP,old:HGDIOBJ,key:(i32,i32,i32,i32,i32)}
 impl Drop for SceneCache{fn drop(&mut self){unsafe{SelectObject(self.dc,self.old);DeleteObject(self.bmp);DeleteDC(self.dc);}}}
 struct WorkerResult{message:String,guard:Option<(PathBuf,ArchiveGuard)>,selection:Option<PathBuf>}
-struct App{hwnd:HWND,controls:Vec<(i32,HWND)>,font:HFONT,log_font:HFONT,label_fonts:BTreeMap<(i32,bool,i32),HFONT>,scene:Option<SceneCache>,frame:Option<SceneCache>,hover:HWND,wheel_remainder:i32,field:HBRUSH,renderer:Renderer,icon:HICON,scroll:i32,moving:bool,show_pw:bool,busy:bool,rx:Option<mpsc::Receiver<Result<WorkerResult,String>>>,guards:BTreeMap<PathBuf,ArchiveGuard>,status:String,detail:String,current:String,saved_label:String,saved_color:u32,path_dirty:Option<Instant>,footer:String,logs:Vec<String>,start:Instant,force_gdi:bool}
+struct App{hwnd:HWND,controls:Vec<(i32,HWND)>,font:HFONT,log_font:HFONT,label_fonts:BTreeMap<(i32,bool,i32),HFONT>,scene:Option<SceneCache>,frame:Option<SceneCache>,hover:HWND,wheel_remainder:i32,field:HBRUSH,renderer:Renderer,icon:HICON,scroll:i32,moving:bool,show_pw:bool,busy:bool,active_action:i32,rx:Option<mpsc::Receiver<Result<WorkerResult,String>>>,guards:BTreeMap<PathBuf,ArchiveGuard>,status:String,detail:String,current:String,saved_label:String,saved_color:u32,path_dirty:Option<Instant>,footer:String,logs:Vec<String>,start:Instant,force_gdi:bool}
 impl App{
     unsafe fn new(hwnd:HWND,icon:HICON)->Self{
         let font=font(14,false,scale(hwnd));
-        let mut a=Self{hwnd,controls:vec![],font,log_font:null_mut(),label_fonts:BTreeMap::new(),scene:None,frame:None,hover:null_mut(),wheel_remainder:0,field:CreateSolidBrush(rgb(FIELD)),renderer:Renderer::new(),icon,scroll:0,moving:false,show_pw:false,busy:false,rx:None,guards:BTreeMap::new(),status:"● CHƯA CHỌN THƯ MỤC".into(),detail:"Chọn đường dẫn thư mục hoặc tệp .lock để kiểm tra.".into(),current:"Chưa chọn đường dẫn".into(),saved_label:"Chưa lưu mật khẩu".into(),saved_color:SOFT,path_dirty:None,footer:"Sẵn sàng".into(),logs:vec![],start:Instant::now(),force_gdi:std::env::args().any(|x|x=="--gdi")};
+        let mut a=Self{hwnd,controls:vec![],font,log_font:null_mut(),label_fonts:BTreeMap::new(),scene:None,frame:None,hover:null_mut(),wheel_remainder:0,field:CreateSolidBrush(rgb(FIELD)),renderer:Renderer::new(),icon,scroll:0,moving:false,show_pw:false,busy:false,active_action:0,rx:None,guards:BTreeMap::new(),status:"● CHƯA CHỌN THƯ MỤC".into(),detail:"Chọn đường dẫn thư mục hoặc tệp .lock để kiểm tra.".into(),current:"Chưa chọn đường dẫn".into(),saved_label:"Chưa lưu mật khẩu".into(),saved_color:SOFT,path_dirty:None,footer:"Sẵn sàng".into(),logs:vec![],start:Instant::now(),force_gdi:std::env::args().any(|x|x=="--gdi")};
         for (id,secret) in [(ID_FOLDER,false),(ID_PW,true),(ID_PROFILE,false),(ID_CHROME,false)]{let h=child(hwnd,"EDIT","",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL as u32|if secret{ES_PASSWORD as u32}else{0},id);SendMessageW(h,EM_SETLIMITTEXT,if secret{1024}else{32767},0);a.add(id,h);}
         let h=child(hwnd,"EDIT","",WS_BORDER|WS_VSCROLL|ES_MULTILINE as u32|ES_AUTOVSCROLL as u32|ES_READONLY as u32,ID_LOG);a.add(ID_LOG,h);
         SendMessageW(h,EM_SETMARGINS,3,((px(9,scale(hwnd))as isize)<<16)|px(9,scale(hwnd))as isize);
         a.log_font=log_font(scale(hwnd));if !a.log_font.is_null(){SendMessageW(h,WM_SETFONT,a.log_font as usize,0);}
         for (id,t,enabled) in [(OPEN,"↗  MỞ THƯ MỤC",true),(LOCK,if FINALIZE{"−  KHÓA THƯ MỤC"}else{"−  TẠO BẢN MÃ HÓA"},true),(REFRESH,"↻  LÀM MỚI TRẠNG THÁI",true),(CLEAR,"Xóa nhật ký",true),(BROWSE,"DUYỆT",true),(CHANGE,"ĐỔI MẬT KHẨU",true),(FORGET,"XÓA ĐÃ LƯU",true),(SHOW,"HIỆN",true),(UNLOCK,if FINALIZE{"▣  MỞ KHÓA FILELOCK"}else{"▣  KHÔI PHỤC BẢN SAO"},true),(BROWSE_PROFILE,"DUYỆT",true),(BROWSE_CHROME,"DUYỆT",true),(CACHE,"DỌN CACHE",true),(LAUNCH,"▶  MỞ CHROME PROFILE",true)]{let h=child(hwnd,"BUTTON",t,WS_TABSTOP|BS_OWNERDRAW as u32,id);a.add(id,h);if !enabled{EnableWindow(h,0);}}
         let h=child(hwnd,"BUTTON","Tự mở Chrome Profile sau khi mở khóa",WS_TABSTOP|BS_AUTOCHECKBOX as u32,AUTO);a.add(AUTO,h);EnableWindow(h,if FINALIZE{1}else{0});
-        a.log(if FINALIZE{"FileLock sẵn sàng. Hãy giữ bản sao độc lập cho dữ liệu quan trọng."}else{"Rust preview: tạo bản mã hóa và khôi phục bản sao; không xóa thư mục gốc hoặc tệp .lock."});
+        a.log(if FINALIZE{"Giao diện đã sẵn sàng. Chọn thư mục và bắt đầu."}else{"Rust preview: tạo bản mã hóa và khôi phục bản sao; không xóa thư mục gốc hoặc tệp .lock."});
         match password_store::load_ui_paths(){
             Ok(Some(paths))=>{for (id,path) in [ID_FOLDER,ID_PROFILE,ID_CHROME].into_iter().zip(paths){set_text(a.control(id),&path);}a.refresh();a.reattach_protection();},
             Ok(None)=>{},Err(e)=>a.log(&format!("Không đọc được cấu hình đường dẫn: {e}"))
@@ -67,18 +67,22 @@ impl App{
         let p=self.path(ID_FOLDER);
         let folder=if p.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!p.is_dir(){p.with_extension("")}else{p.clone()};
         let archive=archive_path(&folder);
-        let mut marker=archive.as_os_str().to_os_string();marker.push("-journal");
+        let suffix=|s:&str|{let mut n=archive.as_os_str().to_os_string();n.push(s);PathBuf::from(n)};
         let valid=p.is_absolute()&&folder.file_name().is_some()&&!folder.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"));
-        let opened=valid&&folder.is_dir();
-        let locked=valid&&archive.is_file();
-        let journal=valid&&PathBuf::from(marker).exists();
+        let meta=|p:&std::path::Path|std::fs::symlink_metadata(p).ok();
+        use std::os::windows::fs::MetadataExt;
+        let f=meta(&folder);let ar=meta(&archive);
+        let opened=valid&&f.as_ref().is_some_and(|m|m.is_dir()&&m.file_attributes()&0x400==0);
+        let locked=valid&&ar.as_ref().is_some_and(|m|m.is_file()&&m.file_attributes()&0x400==0);
+        let journal=valid&&meta(&suffix("-journal")).is_some();
+        let recovery=valid&&meta(&suffix("-recovery")).is_some();
+        let conflict=valid&&(journal||recovery||(f.is_some()&&ar.is_some())||(f.is_some()&&!opened)||(ar.is_some()&&!locked));
         let (status,detail)=if p.as_os_str().is_empty(){("● CHƯA CHỌN THƯ MỤC","Chọn đường dẫn thư mục cần bảo vệ.")}
         else if !valid{("● KHÔNG KHẢ DỤNG","Chọn thư mục hoặc tệp .lock bằng đường dẫn tuyệt đối hợp lệ.")}
-        else if journal{("● CẦN PHỤC HỒI","Có journal thao tác trước. Giữ các bản dữ liệu và đối chiếu hoặc khôi phục riêng.")}
-        else if opened&&locked{("● CÓ HAI BẢN DỮ LIỆU","Thư mục và .lock cùng tồn tại. Không ghi đè; hãy đối chiếu hoặc khôi phục riêng.")}
-        else if locked{("● ĐÃ KHÓA","Thư mục đã được mã hóa. Nhập mật khẩu để mở khóa hoặc kiểm tra.")}
+        else if conflict{("● CẦN KIỂM TRA","Có dữ liệu xung đột hoặc bản phục hồi. Giữ lại tất cả để kiểm tra; app không tự xóa.")}
+        else if locked{("● ĐÃ KHÓA","Thư mục đã được mã hóa. Nhập mật khẩu để khôi phục.")}
         else if opened{("● ĐÃ MỞ KHÓA","Dữ liệu đang ở trạng thái mở, chưa được mã hóa.")}
-        else{("● KHÔNG TÌM THẤY","Kiểm tra đường dẫn hoặc chọn tệp .lock.")};
+        else{("● KHÔNG KHẢ DỤNG","Không tìm thấy thư mục hoặc tệp đã khóa.")};
         self.status=status.into();self.detail=detail.into();
         self.current=if p.as_os_str().is_empty(){"Chưa chọn đường dẫn".into()}else{format!("Đang chọn: {}",tail_text(&p.to_string_lossy(),65))};
         let saved=if valid{password_store::has_record(&folder).ok()}else{Some(false)};
@@ -87,13 +91,14 @@ impl App{
             Some(false)=>("Chưa lưu mật khẩu".into(),SOFT),
             None=>("Chưa kiểm tra mật khẩu lưu".into(),ORANGE)
         };
-        // Preserve recovery actions for a partial transaction. Display status
-        // is advisory; operation and engine preflights remain authoritative.
-        for (id,enabled) in [
-            (OPEN,opened),(LOCK,opened||FINALIZE&&locked&&journal),
-            (UNLOCK,locked),(VERIFY,locked),(CHANGE,(opened||locked)&&!journal&&saved!=Some(false)),
-            (FORGET,valid&&saved!=Some(false))
-        ]{if !self.control(id).is_null(){EnableWindow(self.control(id),(!self.busy&&enabled)as i32);}}
+        for &(id,h) in &self.controls{
+            let enabled=match id{
+                OPEN|LOCK=>opened&&!conflict,UNLOCK=>locked&&!conflict,
+                CHANGE=>saved==Some(true)&&(opened||locked)&&!conflict,
+                FORGET=>saved==Some(true),AUTO=>FINALIZE,_=>true
+            };
+            EnableWindow(h,(enabled&&(!self.busy||id==ID_LOG))as i32);
+        }
         InvalidateRect(self.hwnd,null(),0);
     }
     unsafe fn reattach_protection(&mut self){
@@ -124,20 +129,19 @@ impl App{
         }
         if !p.is_dir()||!p.is_absolute(){self.log("Chọn thư mục đã mở khóa để đổi mật khẩu lưu.");return;}
         let Some(values)=password_dialog(self.hwnd,PasswordMode::Change)else{return;};
-        match password_store::change(&p,&values[0],&values[1]){
-            Ok(())=>{self.log("Đã đổi mật khẩu cho lần khóa tiếp theo.");self.refresh();},
-            Err(e)=>{let message=e.to_string();self.log(&format!("Không đổi được mật khẩu: {message}"));themed_message(self.hwnd,wide(&message).as_ptr(),wide("Không thể đổi mật khẩu").as_ptr(),MB_OK|MB_ICONWARNING);}
-        }
+        let _=self.read_password();self.busy=true;self.active_action=CHANGE;self.refresh();
+        let(tx,rx)=mpsc::channel();self.rx=Some(rx);std::thread::spawn(move||{
+            let r=password_store::change(&p,&values[0],&values[1]).map(|_|WorkerResult{message:"Đã đổi mật khẩu cho lần khóa tiếp theo.".into(),guard:None,selection:Some(p)}).map_err(|e|e.to_string());let _=tx.send(r);
+        });
     }
     unsafe fn forget_password(&mut self){
-        if self.busy{return;}set_text(self.control(ID_PW),"");let p=self.path(ID_FOLDER);
+        if self.busy{return;}let _=self.read_password();let selected=self.path(ID_FOLDER);let p=if selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!selected.is_dir(){selected.with_extension("")}else{selected};
         if !p.is_absolute(){self.log("Chọn đường dẫn trước khi xóa mật khẩu lưu.");return;}
-        if themed_message(self.hwnd,wide("Chỉ xóa mật khẩu đã lưu trong bản Rust. Không đổi mật khẩu tệp .lock. Hãy đảm bảo bạn vẫn nhớ mật khẩu.").as_ptr(),wide("Xóa mật khẩu đã lưu?").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES{return;}
-        match password_store::forget(&p){Ok(())=>{self.log("Đã xóa mục mật khẩu lưu của đường dẫn.");self.refresh();},Err(e)=>self.log(&format!("Không xóa được mật khẩu lưu: {e}"))}
+        if themed_message(self.hwnd,wide("Thao tác này chỉ xóa mật khẩu đã lưu trong FileLock, không đổi mật khẩu của tệp đã khóa. Hãy chắc chắn rằng bạn vẫn nhớ mật khẩu.").as_ptr(),wide("Xóa mật khẩu đã lưu?").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES{return;}
+        match password_store::forget(&p){Ok(())=>{self.log("Đã xóa mật khẩu đã lưu.");self.refresh();},Err(e)=>self.log(&format!("Không xóa được mật khẩu lưu: {e}"))}
     }
     unsafe fn launch_chrome(&mut self){
-        if self.busy{return;}let profile=self.path(ID_PROFILE);let exe=self.path(ID_CHROME);self.busy=true;
-        for id in [OPEN,SHOW,LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,BROWSE_ARCHIVE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE,AUTO]{if !self.control(id).is_null(){EnableWindow(self.control(id),0);}}
+        if self.busy{return;}let profile=self.path(ID_PROFILE);let exe=self.path(ID_CHROME);self.busy=true;self.active_action=LAUNCH;self.refresh();
         self.log("Đang xác minh và mở Chrome Profile…");let(tx,rx)=mpsc::channel();self.rx=Some(rx);std::thread::spawn(move||{let r=chrome::launch(&profile,&exe).map(|_|WorkerResult{message:"Đã gửi lệnh mở Chrome Profile.".into(),guard:None,selection:None}).map_err(|e|e.to_string());let _=tx.send(r);});
     }
     unsafe fn clean_cache(&mut self){
@@ -146,8 +150,7 @@ impl App{
         if !profile.is_absolute(){self.log("Hãy chọn Chrome Profile hiện có.");return;}
         let prompt=format!("Dọn các tệp cache có thể tái tạo trong:\n{}\n\nĐóng toàn bộ Chrome trước khi tiếp tục. Không xóa cookies, session, extension storage hoặc Service Worker. Có thể chỉ dọn được một phần.",profile.display());
         if themed_message(self.hwnd,wide(&prompt).as_ptr(),wide("Dọn cache Chrome").as_ptr(),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES{return;}
-        self.busy=true;
-        for id in [OPEN,SHOW,LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,BROWSE_ARCHIVE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE,AUTO]{if !self.control(id).is_null(){EnableWindow(self.control(id),0);}}
+        self.busy=true;self.active_action=CACHE;self.refresh();
         self.log("Đang kiểm tra phạm vi và dọn cache Chrome…");
         let(tx,rx)=mpsc::channel();self.rx=Some(rx);
         std::thread::spawn(move||{
@@ -206,7 +209,7 @@ impl App{
         }else{false};
         if finalize{
             let prompt=if id==LOCK&&existing_archive{"Archive đã tồn tại. Tiếp tục khóa bằng cách xác thực archive và đối chiếu các mục nguồn còn lại. Chỉ xóa mục đã xác minh; nếu không có journal khóa, phải khớp toàn bộ. Tiếp tục?"}else if id==LOCK{"Tạo archive, đối chiếu nội dung rồi xóa các mục nguồn đã xác minh. Có thể cần phục hồi riêng nếu gián đoạn. Tiếp tục?"}else{"Khôi phục và đối chiếu rồi xóa archive đã xác thực. Có bản sao độc lập trước khi tiếp tục?"};
-            if themed_message(self.hwnd,wide(prompt).as_ptr(),wide("FileLock — xác nhận thao tác").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
+            if (existing_archive||existing_source)&&themed_message(self.hwnd,wide(prompt).as_ptr(),wide("FileLock — xác nhận thao tác").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
             // ACL consent is automatic for every selected lock target, not
             // only Chrome. The explicit operation confirmation remains.
             self.log("ACL: tự động chấp thuận quyền riêng cho dữ liệu được FileLock xử lý; không khôi phục ACL tùy chỉnh cũ.");
@@ -217,7 +220,7 @@ impl App{
                 self.guards.retain(|path,_|path!=&p&&!(actual.is_some()&&std::fs::canonicalize(path).ok()==actual));
             }
         }
-        self.busy=true;for field in [OPEN,SHOW,LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,BROWSE_ARCHIVE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE,AUTO]{EnableWindow(self.control(field),0);}
+        self.busy=true;self.active_action=id;self.refresh();
         self.log(match id{LOCK if finalize=>"Đang tạo archive và đối chiếu nguồn trước khi khóa…",UNLOCK if finalize=>"Đang khôi phục, đối chiếu và hoàn tất mở khóa…",LOCK=>"Đang tạo bản mã hóa; giữ nguyên thư mục nguồn…",UNLOCK=>"Đang xác thực và khôi phục bản sao; giữ nguyên tệp .lock và bản tạm trước đó…",_=>"Đang xác thực AES-256-GCM; không ghi dữ liệu đã giải mã…"});
         let(tx,rx)=mpsc::channel();self.rx=Some(rx);std::thread::spawn(move||{
             let result=(||->std::io::Result<WorkerResult>{
@@ -244,7 +247,7 @@ impl App{
                             if chrome_lock{chrome::ensure_profile_closed_for_lock(&p,&profile)?;}
                             let guard=folder::finalize_lock_guarded(&v,&pwd)?;
                             let message=format!("Đã khóa thư mục: {}. {saved} ACL: tự động xử lý. Đang giữ handle chống ghi/xóa tới khi thoát FileLock.",v.display());
-                            return Ok(WorkerResult{message,guard:Some((v,guard)),selection:Some(p.clone())});
+                            return Ok(WorkerResult{message,guard:Some((v.clone(),guard)),selection:Some(v)});
                         }
                         let msg=format!("Đã tạo bản mã hóa; thư mục nguồn vẫn còn: {}. {saved}",v.display());
                         (v,msg)
@@ -278,7 +281,32 @@ impl App{
             })().map_err(|e|e.to_string());let _=tx.send(result);
         });
     }
-    unsafe fn tick(&mut self){if !self.busy&&self.path_dirty.is_some_and(|t|t.elapsed().as_millis()>=250){self.refresh();self.reattach_protection();}let result=self.rx.as_ref().map(|r|r.try_recv());match result{Some(Ok(v))=>{self.rx=None;self.busy=false;for id in [OPEN,SHOW,LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,BROWSE_ARCHIVE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{if !self.control(id).is_null(){EnableWindow(self.control(id),1);}}EnableWindow(self.control(AUTO),if FINALIZE{1}else{0});match v{Ok(v)=>{if let Some((p,g))=v.guard{self.guards.insert(p,g);}if let Some(p)=v.selection{let text:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain(Some(0)).collect();SetWindowTextW(self.control(ID_FOLDER),text.as_ptr());}self.log(&v.message);},Err(e)=>self.log(&format!("Không hoàn tất: {e}"))}self.refresh();self.reattach_protection();},Some(Err(mpsc::TryRecvError::Disconnected))=>{self.rx=None;self.busy=false;for id in [OPEN,SHOW,LOCK,UNLOCK,VERIFY,ID_FOLDER,ID_PW,BROWSE,BROWSE_ARCHIVE,REFRESH,CHANGE,FORGET,LAUNCH,ID_PROFILE,ID_CHROME,BROWSE_PROFILE,BROWSE_CHROME,CACHE]{if !self.control(id).is_null(){EnableWindow(self.control(id),1);}}EnableWindow(self.control(AUTO),if FINALIZE{1}else{0});self.log("Tiến trình bị gián đoạn. Kiểm tra bản tạm nếu có; không xóa bản gốc.");self.refresh();self.reattach_protection();},_=>{}}if !self.moving&&IsIconic(self.hwnd)==0&&IsWindowVisible(self.hwnd)!=0{
+    unsafe fn tick(&mut self){
+        if !self.busy&&self.path_dirty.is_some_and(|t|t.elapsed().as_millis()>=75){self.refresh();self.reattach_protection();}
+        let finished=match self.rx.as_ref().map(|r|r.try_recv()){
+            Some(Ok(v))=>Some(v),
+            Some(Err(mpsc::TryRecvError::Disconnected))=>Some(Err("Tiến trình bị gián đoạn. Kiểm tra bản tạm nếu có; không xóa bản gốc.".into())),
+            _=>None
+        };
+        if let Some(v)=finished{
+            self.rx=None;self.busy=false;let action=std::mem::take(&mut self.active_action);
+            match v{
+                Ok(v)=>{
+                    if let Some((p,g))=v.guard{self.guards.insert(p,g);}
+                    if let Some(p)=v.selection{let text:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain(Some(0)).collect();SetWindowTextW(self.control(ID_FOLDER),text.as_ptr());}
+                    self.log(&v.message);self.refresh();self.reattach_protection();
+                    if let Err(e)=self.save_ui(){self.log(&format!("Không lưu được đường dẫn mới: {e}"));}
+                    if action==CACHE{themed_message(self.hwnd,wide(&v.message).as_ptr(),wide("Dọn cache hoàn tất").as_ptr(),MB_OK|MB_ICONINFORMATION);}
+                },
+                Err(e)=>{
+                    self.refresh();self.reattach_protection();self.log(&format!("Lỗi: {e}"));
+                    let title=match action{LOCK=>"Không thể khóa",UNLOCK=>"Không thể mở khóa",CHANGE=>"Không thể hoàn tất đổi mật khẩu",LAUNCH=>"Không thể mở Chrome Profile",CACHE=>"Dừng dọn cache",_=>"Lỗi FileLock"};
+                    let body=if action==LOCK||action==UNLOCK{format!("{e}\n\nNếu còn bản .lock-recovery hoặc cả thư mục và tệp mã hóa, hãy giữ lại tất cả để kiểm tra.")}else if action==CACHE{format!("{e}\n\nMột phần cache có thể đã được dọn trước khi dừng.")}else{e};
+                    themed_message(self.hwnd,wide(&body).as_ptr(),wide(title).as_ptr(),MB_OK|MB_ICONERROR);
+                }
+            }
+        }
+        if !self.moving&&IsIconic(self.hwnd)==0&&IsWindowVisible(self.hwnd)!=0{
         let mut pt:POINT=std::mem::zeroed();
         let under=if GetCursorPos(&mut pt)!=0{WindowFromPoint(pt)}else{null_mut()};
         let next=if self.controls.iter().any(|(id,h)|*id>=OPEN&&*id!=AUTO&&*h==under)&&IsWindowEnabled(under)!=0{under}else{null_mut()};
@@ -301,9 +329,9 @@ impl App{
         DrawIconEx(mem,px(25,s),top+px(21,s)-self.scroll,self.icon,px(56,s),px(56,s),0,null_mut(),DI_NORMAL);
         let p=l.left+21;let q=l.right+21;
         for y in [527,625]{fill(mem,Rect::new(px(p-3,s),top+px(y,s)-self.scroll,px(l.lw-36,s),1),BORDER);}
-        let status_color=if self.busy{ORANGE}else if self.status=="● ĐÃ MỞ KHÓA"{GREEN}else if self.status=="● ĐÃ KHÓA"{ORANGE}else if self.status=="● CẦN PHỤC HỒI"||self.status=="● CÓ HAI BẢN DỮ LIỆU"{ORANGE}else if self.status=="● KHÔNG TÌM THẤY"||self.status=="● KHÔNG KHẢ DỤNG"{RED}else{MUTED};
-        let title=if self.busy{"● ĐANG XỬ LÝ"}else{&self.status};
-        let detail=if self.busy{"Đang xử lý dữ liệu. Không đóng FileLock hoặc thay đổi thư mục."}else{&self.detail};
+        let status_color=if self.status=="● ĐÃ MỞ KHÓA"{GREEN}else if self.status=="● ĐÃ KHÓA"{ORANGE}else if self.status=="● CẦN KIỂM TRA"||self.status=="● KHÔNG KHẢ DỤNG"{RED}else{SOFT};
+        let title=&self.status;
+        let detail=&self.detail;
         let title_font=*self.label_fonts.entry((27,true,(s*96.)as i32)).or_insert_with(||font(27,true,s));
         crate::renderer::gradient_title(mem,px(98,s),top+px(23,s)-self.scroll,title_font,"FileLock",0xF3FAFF,0x62C8FF);
         let mut labels:Vec<(Rect,&str,i32,bool,u32)>=vec![(Rect::new(98,63,400,24),"BẢO MẬT THƯ MỤC TRÊN WINDOWS",12,true,0x8FB4DB),(Rect::new(p,122,l.lw-42,24),"TRẠNG THÁI THƯ MỤC",12,true,SOFT),(Rect::new(p,162,l.lw-42,34),title,22,true,status_color),(Rect::new(p,205,l.lw-42,44),detail,14,false,MUTED),(Rect::new(p,250,l.lw-42,26),&self.current,12,false,SOFT),(Rect::new(p,321,l.lw-42,26),"THAO TÁC THƯ MỤC",16,true,WHITE),(Rect::new(p,352,l.lw-42,24),"Mã hóa và quản lý thư mục được bảo vệ.",12,false,MUTED),(Rect::new(p,548,l.lw-42,24),"Lưu ý",14,true,ORANGE),(Rect::new(p,577,l.lw-42,48),if FINALIZE{"Đóng Chrome và mọi tệp đang mở trước khi khóa. Hãy giữ bản sao lưu riêng và ghi nhớ mật khẩu để khôi phục dữ liệu."}else{"Bản thử nghiệm giữ nguyên nguồn. Bảo vệ handle chỉ khi FileLock đang chạy."},13,false,MUTED),(Rect::new(p,643,l.lw-150,24),"NHẬT KÝ HOẠT ĐỘNG",12,true,SOFT),(Rect::new(p,874,l.lw-42,34),&self.footer,12,false,SOFT),(Rect::new(q,123,l.rw-42,28),"ĐƯỜNG DẪN THƯ MỤC",16,true,WHITE),(Rect::new(q,166,l.rw-42,25),"Thư mục hoặc tệp .lock",12,false,MUTED),(Rect::new(q,288,l.rw-42,28),"MỞ KHÓA FILELOCK",16,true,WHITE),(Rect::new(q,329,(l.rw-290).max(20),35),&self.saved_label,12,false,self.saved_color),(Rect::new(q,367,l.rw-42,24),"Mật khẩu FileLock (nhập khi mở khóa)",12,false,MUTED),(Rect::new(q,441,l.rw-42,24),"Lần khóa tiếp theo tự dùng mật khẩu đã lưu.",12,false,SOFT),(Rect::new(q,559,l.rw-42,28),"CHROME PROFILE",16,true,WHITE),(Rect::new(q,599,l.rw-42,24),"Thư mục lưu Chrome Profile",13,false,MUTED),(Rect::new(q,676,l.rw-42,24),"Ứng dụng Chrome (tự tìm nếu để trống)",13,false,MUTED),(Rect::new(q,802,l.rw-42,34),"Lưu ý: Đóng toàn bộ cửa sổ Chrome Profile trước khi khóa.",11,false,ORANGE)];
@@ -680,7 +708,7 @@ unsafe fn combined_picker(owner:HWND,dialog:&windows::Win32::UI::Shell::IFileOpe
 fn app_mut<T>(f:impl FnOnce(&mut App)->T)->Option<T>{APP.with(|a|{let mut b=a.try_borrow_mut().ok()?;b.as_mut().map(f)})}
 unsafe fn command(hwnd:HWND,id:i32){
     if [BROWSE,BROWSE_ARCHIVE,BROWSE_PROFILE,BROWSE_CHROME].contains(&id){if app_mut(|a|a.busy).unwrap_or(true){return;}let kind=match id{BROWSE=>PickKind::Combined,BROWSE_PROFILE=>PickKind::Folder,BROWSE_ARCHIVE=>PickKind::Archive,_=>PickKind::Chrome};let picked=match pick_native(hwnd,kind){Ok(v)=>v,Err(e)=>{app_mut(|a|a.log(&format!("Không mở được hộp thoại hoặc đường dẫn không hợp lệ: {e}")));return;}};if let Some(path)=picked{app_mut(|a|{let field=match id{BROWSE|BROWSE_ARCHIVE=>ID_FOLDER,BROWSE_PROFILE=>ID_PROFILE,_=>ID_CHROME};let wide:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).chain(Some(0)).collect();SetWindowTextW(a.control(field),wide.as_ptr());if field==ID_FOLDER{set_text(a.control(ID_PW),"");SendMessageW(a.control(ID_PW),EM_EMPTYUNDOBUFFER,0,0);a.show_pw=false;SendMessageW(a.control(ID_PW),EM_SETPASSWORDCHAR,0x2022,0);set_text(a.control(SHOW),"HIỆN");}a.refresh();if field==ID_FOLDER{a.reattach_protection();}});}return;}
-    app_mut(|a|match id{REFRESH=>{a.refresh();a.reattach_protection();},CLEAR=>{a.logs.clear();set_text(a.control(ID_LOG),"");a.footer="Sẵn sàng".into();InvalidateRect(hwnd,null(),0);},SHOW=>{a.show_pw=!a.show_pw;SendMessageW(a.control(ID_PW),EM_SETPASSWORDCHAR,if a.show_pw{0}else{0x2022},0);InvalidateRect(a.control(ID_PW),null(),1);set_text(a.control(SHOW),if a.show_pw{"ẨN"}else{"HIỆN"});},CHANGE=>a.change_password(),FORGET=>a.forget_password(),LAUNCH=>a.launch_chrome(),CACHE=>a.clean_cache(),LOCK|UNLOCK|VERIFY=>a.operation(id),OPEN=>{let p=a.path(ID_FOLDER);if p.is_dir()&&p.is_absolute(){let path:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain(Some(0)).collect();let ret=ShellExecuteW(hwnd,wide("open").as_ptr(),path.as_ptr(),null(),null(),SW_SHOWNORMAL);if ret as usize<=32{a.log("Không mở được thư mục.");}}else{a.log("Hãy chọn thư mục hiện có.");}},_=>{}});
+    app_mut(|a|match id{REFRESH=>{a.refresh();a.reattach_protection();},CLEAR=>{a.logs.clear();set_text(a.control(ID_LOG),"");InvalidateRect(hwnd,null(),0);},SHOW=>{a.show_pw=!a.show_pw;SendMessageW(a.control(ID_PW),EM_SETPASSWORDCHAR,if a.show_pw{0}else{0x2022},0);InvalidateRect(a.control(ID_PW),null(),1);set_text(a.control(SHOW),if a.show_pw{"ẨN"}else{"HIỆN"});},CHANGE=>a.change_password(),FORGET=>a.forget_password(),LAUNCH=>a.launch_chrome(),CACHE=>a.clean_cache(),LOCK|UNLOCK|VERIFY=>a.operation(id),OPEN=>{let selected=a.path(ID_FOLDER);let p=if selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!selected.is_dir(){selected.with_extension("")}else{selected};if p.is_dir()&&p.is_absolute(){let path:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain(Some(0)).collect();let ret=ShellExecuteW(hwnd,wide("open").as_ptr(),path.as_ptr(),null(),null(),SW_SHOWNORMAL);if ret as usize<=32{a.log("Không mở được thư mục.");}}else{a.log("Hãy chọn thư mục hiện có.");}},_=>{}});
 }
 unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
     if custom()&&[WM_NCHITTEST,WM_NCMOUSEMOVE,WM_NCMOUSELEAVE,WM_NCLBUTTONDOWN,WM_NCLBUTTONUP].contains(&msg){let mut out=0;if DwmDefWindowProc(hwnd,msg,w,l,&mut out)!=0{return out;}}
@@ -694,21 +722,23 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
         WM_DPICHANGED=>{let r=&*(l as *const RECT);SetWindowPos(hwnd,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);app_mut(|a|{let f=font(14,false,scale(hwnd));for (_,h) in &a.controls{SendMessageW(*h,WM_SETFONT,f as usize,1);}let old=a.font;a.font=f;DeleteObject(old);let old_log=a.log_font;a.log_font=log_font(scale(hwnd));if !a.log_font.is_null(){SendMessageW(a.control(ID_LOG),WM_SETFONT,a.log_font as usize,1);}if !old_log.is_null(){DeleteObject(old_log);}for (_,font) in std::mem::take(&mut a.label_fonts){DeleteObject(font);}a.scene=None;a.frame=None;a.layout();});return 0;},
         WM_VSCROLL|WM_MOUSEWHEEL=>{app_mut(|a|{let s=scale(hwnd);if msg==WM_MOUSEWHEEL{let delta=((w>>16)as i16 as i32)+a.wheel_remainder;let ticks=delta/120;a.wheel_remainder=delta%120;a.scroll=a.scroll.saturating_sub(ticks*px(60,s));}else{match w as u16 as i32{SB_LINEUP=>a.scroll-=px(40,s),SB_LINEDOWN=>a.scroll+=px(40,s),SB_PAGEUP=>a.scroll-=px(350,s),SB_PAGEDOWN=>a.scroll+=px(350,s),SB_TOP=>a.scroll=0,SB_BOTTOM=>a.scroll=i32::MAX,SB_THUMBTRACK|SB_THUMBPOSITION=>{let mut si:SCROLLINFO=std::mem::zeroed();si.cbSize=std::mem::size_of::<SCROLLINFO>() as u32;si.fMask=SIF_TRACKPOS;if GetScrollInfo(hwnd,SB_VERT,&mut si)!=0{a.scroll=si.nTrackPos;}},_=>{}}}a.layout();});return 0;},
         WM_ERASEBKGND=>return 1,
-        WM_PAINT=>{let mut ps:PAINTSTRUCT=std::mem::zeroed();let dc=BeginPaint(hwnd,&mut ps);if app_mut(|a|a.paint(dc)).is_none(){let mut r:RECT=std::mem::zeroed();GetClientRect(hwnd,&mut r);fill(dc,Rect::new(0,0,r.right,r.bottom),BACK.0);}EndPaint(hwnd,&ps);return 0;},
+        WM_PAINT=>{let mut ps:PAINTSTRUCT=std::mem::zeroed();let dc=BeginPaint(hwnd,&mut ps);let _=app_mut(|a|a.paint(dc));EndPaint(hwnd,&ps);return 0;},
         WM_CTLCOLOREDIT|WM_CTLCOLORSTATIC|WM_CTLCOLORBTN=>{let dc=w as HDC;SetTextColor(dc,rgb(if GetDlgCtrlID(l as HWND)==ID_LOG{MUTED}else{WHITE}));SetBkColor(dc,rgb(FIELD));if let Some(b)=app_mut(|a|a.field){return b as isize;}},
         WM_CONTEXTMENU=>{if w as HWND==app_mut(|a|a.control(REFRESH)).unwrap_or(null_mut()){
-            let enabled=app_mut(|a|!a.busy).unwrap_or(false);
+            let enabled=app_mut(|a|!a.busy&&a.path(ID_FOLDER).is_absolute()).unwrap_or(false);
             let menu=CreatePopupMenu();if !menu.is_null(){
-                AppendMenuW(menu,MF_STRING|if enabled{0}else{MF_GRAYED},VERIFY as usize,wide("KIỂM TRA .lock").as_ptr());
+                let state=MF_STRING|if enabled{0}else{MF_GRAYED};AppendMenuW(menu,state,VERIFY as usize,wide("KIỂM TRA .lock").as_ptr());
+                let conflict=app_mut(|a|a.status=="● CẦN KIỂM TRA"&&!a.busy).unwrap_or(false);
+                if conflict{AppendMenuW(menu,MF_STRING,LOCK as usize,wide("Tiếp tục giao dịch khóa").as_ptr());AppendMenuW(menu,MF_STRING,UNLOCK as usize,wide("Khôi phục / mở khóa giao dịch").as_ptr());}
                 let mut pt=POINT{x:(l as i16)as i32,y:((l>>16)as i16)as i32};if l==-1{GetCursorPos(&mut pt);}
                 let id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,null());
-                DestroyMenu(menu);if id as i32==VERIFY{command(hwnd,VERIFY);}
+                DestroyMenu(menu);if [VERIFY,LOCK,UNLOCK].contains(&(id as i32)){command(hwnd,id as i32);}
             }return 0;
         }},
         WM_DRAWITEM=>{if l!=0{let d=&*(l as *const DRAWITEMSTRUCT);if d.CtlType==ODT_BUTTON{draw_button(d);return 1;}}},
         WM_COMMAND=>{let id=(w&0xffff)as i32;let notification=(w>>16)&0xffff;if id==ID_FOLDER&&notification==EN_CHANGE as usize{app_mut(|a|if !a.busy{set_text(a.control(ID_PW),"");SendMessageW(a.control(ID_PW),EM_EMPTYUNDOBUFFER,0,0);a.show_pw=false;SendMessageW(a.control(ID_PW),EM_SETPASSWORDCHAR,0x2022,0);set_text(a.control(SHOW),"HIỆN");a.saved_label="Đang kiểm tra…".into();a.saved_color=SOFT;a.path_dirty=Some(Instant::now());for id in [OPEN,LOCK,UNLOCK,VERIFY,CHANGE,FORGET]{EnableWindow(a.control(id),0);}InvalidateRect(hwnd,null(),0);});}else if notification==BN_CLICKED as usize{command(hwnd,id);}return 0;},
         WM_TIMER if w==TIMER=>{app_mut(|a|a.tick());return 0;},
-        WM_CLOSE=>{if MODAL.with(|m|m.get()){return 0;}if app_mut(|a|a.busy).unwrap_or(true){themed_message(hwnd,wide("Đang xử lý dữ liệu, hãy chờ thao tác kết thúc.").as_ptr(),wide("FileLock").as_ptr(),MB_OK|MB_ICONINFORMATION);return 0;}if let Some(Err(e))=app_mut(|a|a.save_ui()){themed_message(hwnd,wide(&format!("Không lưu được cấu hình đường dẫn: {e}")).as_ptr(),wide("FileLock").as_ptr(),MB_OK|MB_ICONWARNING);}DestroyWindow(hwnd);return 0;},
+        WM_CLOSE=>{if MODAL.with(|m|m.get()){return 0;}if app_mut(|a|a.busy).unwrap_or(true){themed_message(hwnd,wide("Đang xử lý dữ liệu, hãy chờ thao tác kết thúc.").as_ptr(),wide("FileLock").as_ptr(),MB_OK|MB_ICONINFORMATION);return 0;}if let Some(Err(e))=app_mut(|a|a.save_ui()){if themed_message(hwnd,wide(&format!("Không lưu được cấu hình: {e}\nVẫn thoát?")).as_ptr(),wide("FileLock").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES{return 0;}}DestroyWindow(hwnd);return 0;},
         WM_DESTROY=>{KillTimer(hwnd,TIMER);APP.with(|x|{if let Ok(mut b)=x.try_borrow_mut(){if let Some(mut a)=b.take(){DeleteObject(a.font);if !a.log_font.is_null(){DeleteObject(a.log_font);}for f in a.label_fonts.values(){DeleteObject(*f);}DeleteObject(a.field);}}});PostQuitMessage(0);return 0;},
         _=>{}
     }DefWindowProcW(hwnd,msg,w,l)
@@ -720,5 +750,6 @@ pub fn run(){unsafe{
     // Keep native system transitions; do not toggle DWM animations or alpha.
     let dark=1i32;let hr=DwmSetWindowAttribute(hwnd,20,(&dark as *const i32).cast(),4);if hr<0{DwmSetWindowAttribute(hwnd,19,(&dark as *const i32).cast(),4);}let caption=rgb(BACK.0);DwmSetWindowAttribute(hwnd,35,(&caption as *const u32).cast(),4);
     if custom(){let margins=windows_sys::Win32::UI::Controls::MARGINS{cxLeftWidth:0,cxRightWidth:0,cyTopHeight:px(34,scale(hwnd)),cyBottomHeight:0};if DwmExtendFrameIntoClientArea(hwnd,&margins)<0{CUSTOM.with(|c|c.set(false));}SetWindowPos(hwnd,null_mut(),0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);}
-    let mut a=App::new(hwnd,icon);a.layout();APP.with(|x|*x.borrow_mut()=Some(a));ShowWindow(hwnd,SW_SHOWNORMAL);UpdateWindow(hwnd);SetTimer(hwnd,TIMER,20,None);let mut msg:MSG=std::mem::zeroed();loop{let n=GetMessageW(&mut msg,null_mut(),0,0);if n<=0{break;}if IsDialogMessageW(hwnd,&msg)==0{TranslateMessage(&msg);DispatchMessageW(&msg);}}if co>=0{CoUninitialize();}
+    let mut a=App::new(hwnd,icon);a.layout();APP.with(|x|*x.borrow_mut()=Some(a));ShowWindow(hwnd,SW_SHOWNORMAL);UpdateWindow(hwnd);SetTimer(hwnd,TIMER,20,None);let mut msg:MSG=std::mem::zeroed();loop{let n=GetMessageW(&mut msg,null_mut(),0,0);if n<=0{break;}let enter=msg.message==WM_KEYDOWN&&msg.wParam==VK_RETURN as usize&&app_mut(|a|!a.busy&&msg.hwnd==a.control(ID_PW)&&IsWindowEnabled(a.control(UNLOCK))!=0).unwrap_or(false);
+        if enter{command(hwnd,UNLOCK);}else if IsDialogMessageW(hwnd,&msg)==0{TranslateMessage(&msg);DispatchMessageW(&msg);}}if co>=0{CoUninitialize();}
 }}

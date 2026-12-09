@@ -21,3 +21,5 @@ Hộp thoại xác nhận sử dụng màu FileLock, mặc định Không/Hủy 
 KIỂM TRA .lock vẫn có thể mở qua nhấp chuột phải nút LÀM MỚI TRẠNG THÁI để giữ bố cục chính như bản Python.
 
 Lần đầu khóa hiện hộp thoại tạo mật khẩu; lần khóa sau tự dùng mật khẩu lưu. Mở khóa có thể nhập ở ô chính hoặc cửa sổ mật khẩu. Đổi mật khẩu sử dụng hộp thoại ba ô như bản Python. Chỉ đổi khi thư mục đã mở và không còn giao dịch chưa hoàn thành.
+
+Khi CẦN KIỂM TRA, thao tác thường bị vô hiệu; các thao tác khôi phục giao dịch Rust nằm trong menu chuột phải LÀM MỚI TRẠNG THÁI. Không xóa dữ liệu xung đột.
