@@ -129,3 +129,5 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 ## Chính sách ACL mới nhất
 
 - Theo yêu cầu, tự động chấp thuận ACL cho mọi file/thư mục thuộc giao dịch FileLock, không riêng Chrome Profile. Bỏ phần xác nhận/cảnh báo ACL bổ sung ở popup; chuyển thông tin ACL vào nhật ký và tài liệu. Giữ xác nhận khóa/mở khóa chính, kiểm tra quyền và toàn vẹn. Không tự nâng quyền, không thay đổi ACL của file ngoài phạm vi giao dịch. Chrome vẫn có kiểm tra tiến trình riêng. Chính sách này thay thế ngoại lệ Chrome ở các mục trước.
+
+- Nâng ngân sách handle finalizer từ 8.192 lên 65.536 mục kể cả root, không bỏ giữ handle an toàn. Backup_for_lock kiểm tra số mục trước khi tạo archive/journal; partial resume kiểm tra số mục thực tế còn lại. Tăng SHA-256 worker tối đa 16 theo CPU khả dụng. Thêm unit test biên giới hạn; chưa stress test 65k mục hoặc benchmark. Có thể thất bại an toàn nếu OS hết handle trước giới hạn.

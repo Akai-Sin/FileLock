@@ -181,7 +181,7 @@ impl App{
                 let (archive,mut message)=match id{
                     LOCK=>{
                         if chrome_lock{chrome::ensure_profile_closed_for_lock(&p,&profile)?;}
-                        let v=if finalize&&existing_archive{let a=archive_path(&p);filelock::crypto::authenticate_file(&a,&pwd)?;a}else{folder::backup(&p,&pwd)?};
+                        let v=if finalize&&existing_archive{let a=archive_path(&p);filelock::crypto::authenticate_file(&a,&pwd)?;a}else if finalize{folder::backup_for_lock(&p,&pwd)?}else{folder::backup(&p,&pwd)?};
                         let saved=match password_store::remember(&p,&pwd){
                             Ok(())=>"Đã lưu mật khẩu DPAPI.".into(),
                             Err(e) if finalize=>return Err(std::io::Error::other(format!("Đã tạo archive {}, nhưng không lưu được mật khẩu: {e}. Không xóa nguồn.",v.display()))),

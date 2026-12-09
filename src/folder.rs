@@ -9,6 +9,13 @@ use zeroize::Zeroizing;
 fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
 fn crypt(e:openssl::error::ErrorStack)->io::Error{io::Error::other(e)}
 const MAX_ENTRIES:usize=1_000_000;
+// Full transactions hold each verified object until removal/publication.
+// Bound memory and kernel handles rather than releasing them prematurely.
+const MAX_FINALIZE_HANDLES:usize=65_536;
+fn check_finalize_count(count:usize)->io::Result<()>{
+    if count>MAX_FINALIZE_HANDLES{return Err(invalid("Vượt giới hạn 65.536 mục cho một giao dịch khóa/mở khóa; giữ nguyên dữ liệu."));}
+    Ok(())
+}
 fn check_absolute(p:&Path)->io::Result<()> {
     use std::path::Component;
     if !p.is_absolute()||p.file_name().is_none()||p.components().any(|c|matches!(c,Component::ParentDir)){return Err(invalid("Đường dẫn tuyệt đối không hợp lệ"));}
@@ -54,9 +61,18 @@ fn write_tar<W:Write>(root:&Path,entries:&BTreeMap<String,Entry>,out:W)->io::Res
 }
 /// Creates sibling `folder.lock`, keeping the complete source untouched.
 pub fn backup(folder:&Path,password:&[u8])->io::Result<PathBuf>{
+    backup_inner(folder,password,false)
+}
+/// Full lock preflight: enforce the handle budget before creating a journal
+/// or archive. The finalizer independently checks the actual remaining tree.
+pub fn backup_for_lock(folder:&Path,password:&[u8])->io::Result<PathBuf>{
+    backup_inner(folder,password,true)
+}
+fn backup_inner(folder:&Path,password:&[u8],finalize:bool)->io::Result<PathBuf>{
     check_absolute(folder)?;let parent=folder.parent().ok_or_else(||invalid("Không hỗ trợ thư mục gốc"))?;let _parents=win_fs::pin_parents(parent)?;let _root=win_fs::pin(folder,true)?;win_fs::guard_user_data(folder)?;
     let mut name=folder.file_name().ok_or_else(||invalid("Thiếu tên thư mục"))?.to_os_string();name.push(".lock");let dest=parent.join(name);available(&dest)?;
     let before=scan(folder)?;
+    if finalize{check_finalize_count(before.len())?;}
     // If no published archive exists, preserve an old backup marker and
     // partial encrypted stage, then start a fresh backup from the full source.
     if let Some(old)=Journal::open_completed_candidate(folder,&dest)?{
@@ -275,13 +291,12 @@ pub fn finalize_lock_verified(archive:&Path,password:&[u8])->io::Result<()>{
 fn verified_tree(source:&Path,manifest:&Extracted,remove:bool,allow_subset:bool)->io::Result<Vec<(String,bool,File)>>{
     // Bound OS handles; fail closed for trees larger than this initial engine.
     // All files must remain exclusively open between hashing and deletion.
-    const MAX_HELD:usize=8192;
     let expected_dirs:std::collections::BTreeSet<_>=manifest.dirs.values().cloned().collect();
-    if manifest.files.len()+expected_dirs.len()+1>MAX_HELD{return Err(invalid("Quá nhiều mục cho giao dịch khóa thử nghiệm"));}
+    if !allow_subset{check_finalize_count(manifest.files.len()+expected_dirs.len()+1)?;}
     let mut held:Vec<(String,bool,File)>=Vec::new();
     let mut seen=std::collections::BTreeSet::new();
     fn visit(path:&Path,name:String,held:&mut Vec<(String,bool,File)>,seen:&mut std::collections::BTreeSet<String>,dirs:&std::collections::BTreeSet<String>,files:&BTreeMap<String,[u8;32]>,remove:bool)->io::Result<()>{
-        if held.len()>=MAX_HELD||name.matches('/').count()>128||!seen.insert(name.clone()){return Err(invalid("Cây nguồn vượt giới hạn hoặc bị trùng"));}
+        if held.len()>=MAX_FINALIZE_HANDLES||name.matches('/').count()>128||!seen.insert(name.clone()){return Err(invalid("Cây nguồn vượt giới hạn hoặc bị trùng"));}
         let dir=fs::symlink_metadata(path)?.is_dir();
         let f=if remove{win_fs::pin_for_verified_removal(path,dir)?}else{win_fs::pin(path,dir)?};
         if dir{
@@ -304,7 +319,7 @@ fn verified_tree(source:&Path,manifest:&Extracted,remove:bool,allow_subset:bool)
     }
     // Hash in bounded parallel waves with all original handles held; no
     // additional file openings or deletion occurs in these workers.
-    let workers=std::thread::available_parallelism().map(|n|n.get()).unwrap_or(1).clamp(1,8);
+    let workers=std::thread::available_parallelism().map(|n|n.get()).unwrap_or(1).clamp(1,16);
     let chunk=held.len().div_ceil(workers).max(1);
     let files=&manifest.files;
     std::thread::scope(|scope|->io::Result<()>{
@@ -377,4 +392,15 @@ pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{
     marker.complete()?;
     let _=crate::password_store::forget_acl(&id);
     Ok(())
+}
+
+
+#[cfg(test)]
+mod finalization_limits{
+    use super::*;
+    #[test]fn handle_budget_boundaries(){
+        assert!(check_finalize_count(8193).is_ok());
+        assert!(check_finalize_count(MAX_FINALIZE_HANDLES).is_ok());
+        assert!(check_finalize_count(MAX_FINALIZE_HANDLES+1).is_err());
+    }
 }
