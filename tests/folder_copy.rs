@@ -107,3 +107,16 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     assert!(dest.join("hello.txt").is_file());assert_eq!(fs::read(source.join("leftover")).unwrap(),b"keep");
     assert_eq!(fs::read_to_string(marker).unwrap(),"interrupted finalize-lock");assert!(archive.exists());
 }
+
+
+#[test]fn finalize_unlock_only_removes_verified_archive(){
+    use filelock::folder::{finalize_lock_verified,finalize_unlock_verified};
+    let t=Fixture::new();let src=t.path().join("unlock");fs::create_dir(&src).unwrap();fs::write(src.join("file"),b"content").unwrap();
+    let archive=backup(&src,PW).unwrap();
+    finalize_lock_verified(&archive,PW).unwrap();restore_copy(&archive,PW).unwrap();
+    assert!(finalize_unlock_verified(&archive,b"wrong password").is_err());assert!(archive.exists());
+    fs::write(src.join("file"),b"changed").unwrap();assert!(finalize_unlock_verified(&archive,PW).is_err());assert!(archive.exists());
+    fs::write(src.join("file"),b"content").unwrap();
+    {let _open=fs::File::open(&archive).unwrap();assert!(finalize_unlock_verified(&archive,PW).is_err());assert!(archive.exists());}
+    finalize_unlock_verified(&archive,PW).unwrap();assert!(!archive.exists());assert_eq!(fs::read(src.join("file")).unwrap(),b"content");assert!(!t.path().join("unlock.lock-journal").exists());
+}

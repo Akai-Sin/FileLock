@@ -94,6 +94,13 @@ impl App{
             let prompt="Thư mục đích đã tồn tại. Khôi phục sang một thư mục FileLock-recovered mới, giữ nguyên cả thư mục cũ và tệp .lock?";
             if MessageBoxW(self.hwnd,wide(prompt).as_ptr(),wide("Khôi phục riêng").as_ptr(),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES{return;}
             true
+        }else if id==UNLOCK{
+            let mut marker=p.as_os_str().to_os_string();marker.push("-journal");
+            if std::fs::symlink_metadata(PathBuf::from(marker)).is_ok(){
+                match MessageBoxW(self.hwnd,wide("Có journal thao tác cũ.\nCó: khôi phục sang thư mục riêng.\nKhông: thử lại thư mục gốc.\nHủy: không thao tác.").as_ptr(),wide("Phục hồi giao dịch").as_ptr(),MB_YESNOCANCEL|MB_ICONQUESTION|MB_DEFBUTTON3){
+                    IDYES=>true,IDNO=>false,_=>return
+                }
+            }else{false}
         }else{false};
         self.pending_change=None;let Some(mut pwd)=self.read_password() else{return;};
         if id==LOCK{
