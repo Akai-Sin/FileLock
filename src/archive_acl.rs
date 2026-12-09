@@ -1,6 +1,7 @@
-//! Persistent file-level NTFS protection. Never modifies directory ACLs,
-//! ownership, privileges or services. Owners/admins and DELETE_CHILD may
-//! bypass this protection; it is not an administrator-proof security boundary.
+//! File-level NTFS accidental-deletion protection. Scope: ordinary direct
+//! file operations. Never changes parent ACLs, ownership or privileges.
+//! Not a security boundary against administrators, parent deletion or
+//! APIs that exercise FILE_DELETE_CHILD and ignore readonly.
 use crate::{password_store,win_fs};
 use std::{fs::{File,OpenOptions},io,os::windows::{fs::OpenOptionsExt,io::AsRawHandle},path::Path,ptr::null_mut};
 use windows_sys::Win32::{
@@ -123,16 +124,14 @@ fn attributes(path:&Path,held:&File)->io::Result<File>{
     if identity(&f)?!=identity(held)?{return Err(bad("Nhận dạng archive đã thay đổi"));}
     Ok(f)
 }
-/// A successful probe means the current user has the parent delete-child right.
-/// An access-denied probe is only a statement about this token, not other users.
-pub(crate) fn parent_delete_child(path:&Path)->io::Result<bool>{
-    let p=path.parent().ok_or_else(||bad("Thiếu thư mục cha"))?;
-    let _parents=win_fs::pin_parents(p)?;
-    match OpenOptions::new().access_mode(0x40).share_mode(7).custom_flags(0x02200000).open(p){
-        Ok(_)=>Ok(true),
-        Err(e)if e.kind()==io::ErrorKind::PermissionDenied=>Ok(false),
-        Err(e)=>Err(e)
-    }
+/// Check an already opened file against its own stored protection record.
+/// This checks protection metadata, not the password or ciphertext integrity.
+pub(crate) fn recorded_protection(held:&File)->io::Result<bool>{
+    if !ntfs(held)?{return Ok(false);}
+    let id=identity(held)?;
+    let Some(b)=password_store::load_acl(&id)? else{return Ok(false);};
+    let (_,expected)=decode(&id,&b)?;
+    same(&read_state(held)?,&expected)
 }
 pub(crate) fn protect(path:&Path,held:&File)->io::Result<()>{
     if !ntfs(held)?{return Ok(());} // non-NTFS: session-only protection
@@ -200,10 +199,11 @@ pub(crate) fn unprotect(path:&Path,held:&File)->io::Result<()>{
         use std::os::windows::ffi::OsStrExt;
         let wide:Vec<u16>=p.as_os_str().encode_wide().chain(Some(0)).collect();
         assert_eq!(unsafe{windows_sys::Win32::Storage::FileSystem::DeleteFileW(wide.as_ptr())},0);
-        let bypass=parent_delete_child(&p).unwrap();
-        if bypass{eprintln!("LIMITATION: parent FILE_DELETE_CHILD permits bypass of file-only ACL; not testing destructive removal on the sole fixture");}
-        else{assert!(std::fs::remove_file(&p).is_err());}
-        let f=win_fs::pin_exclusive_read(&p).unwrap();unprotect(&p,&f).unwrap();assert!(same(&old,&read_state(&f).unwrap()).unwrap());drop(f);
+        // Ordinary direct deletion is the contract. Do not attempt
+        // parent-right/readonly-override deletion or administrator bypass.
+        let read=win_fs::pin(&p,false).unwrap();assert!(recorded_protection(&read).unwrap());drop(read);
+        assert!(std::fs::metadata(&p).unwrap().permissions().readonly());
+        let f=win_fs::pin_exclusive_read(&p).unwrap();unprotect(&p,&f).unwrap();assert!(same(&old,&read_state(&f).unwrap()).unwrap());assert!(!recorded_protection(&f).unwrap());drop(f);
         std::fs::remove_file(&p).unwrap();password_store::forget_acl(&id).unwrap();
     }
     #[test]fn protected_acl_normalizes_inherited_marker_only(){
