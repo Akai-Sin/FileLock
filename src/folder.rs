@@ -30,7 +30,7 @@ fn scan(root:&Path)->io::Result<BTreeMap<String,Entry>>{scan_root(root,None)}
 fn scan_root(root:&Path,existing:Option<&File>)->io::Result<BTreeMap<String,Entry>>{
     fn walk(p:&Path,name:String,dir:bool,out:&mut BTreeMap<String,Entry>,sum:&mut u64,existing:Option<&File>)->io::Result<()> {
         if out.len()>=MAX_ENTRIES||name.matches('/').count()>128{return Err(invalid("Quá nhiều tệp"));}
-        let mut held=match existing{Some(f)=>f.try_clone()?,None=>win_fs::pin(p,dir)?};let m=held.metadata()?;let modified=m.modified()?;let size=if dir{0}else{m.len()};
+        let mut held=match existing{Some(f)=>f.try_clone()?,None=>win_fs::pin(p,dir).map_err(|e|if dir{e}else{crate::conflicts::source_error(p,e)})?};let m=held.metadata()?;let modified=m.modified()?;let size=if dir{0}else{m.len()};
         *sum=sum.checked_add(size).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Vượt giới hạn 1 TiB"))?;
         let digest=if dir{None}else{Some(hash_reader(&mut held)?)};
         let after=held.metadata()?;if after.modified()?!=modified||(!dir&&after.len()!=size){return Err(invalid("Nguồn thay đổi trong lúc đọc"));}
@@ -61,18 +61,31 @@ fn write_tar<W:Write>(root:&Path,entries:&BTreeMap<String,Entry>,out:W)->io::Res
 }
 /// Creates sibling `folder.lock`, keeping the complete source untouched.
 pub fn backup(folder:&Path,password:&[u8])->io::Result<PathBuf>{
-    backup_inner(folder,password,false)
+    backup_inner(folder,password,false,None)
 }
 /// Full lock preflight: enforce the handle budget before creating a journal
 /// or archive. The finalizer independently checks the actual remaining tree.
 pub fn backup_for_lock(folder:&Path,password:&[u8])->io::Result<PathBuf>{
-    backup_inner(folder,password,true)
+    backup_inner(folder,password,true,None)
 }
-fn backup_inner(folder:&Path,password:&[u8],finalize:bool)->io::Result<PathBuf>{
+pub fn backup_interactive(folder:&Path,password:&[u8],finalize:bool,ask:&mut dyn FnMut(crate::conflicts::Prompt)->bool,report:&mut dyn FnMut(&str))->io::Result<PathBuf>{
+    backup_inner(folder,password,finalize,Some((ask,report)))
+}
+fn backup_inner(folder:&Path,password:&[u8],finalize:bool,mut interaction:Option<(&mut dyn FnMut(crate::conflicts::Prompt)->bool,&mut dyn FnMut(&str))>)->io::Result<PathBuf>{
     check_absolute(folder)?;
     if folder.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Đổi tên thư mục để không kết thúc bằng .lock; hậu tố này dành cho archive."));}let parent=folder.parent().ok_or_else(||invalid("Không hỗ trợ thư mục gốc"))?;let _parents=win_fs::pin_parents(parent)?;let _root=win_fs::pin(folder,true)?;win_fs::guard_user_data(folder)?;
     let mut name=folder.file_name().ok_or_else(||invalid("Thiếu tên thư mục"))?.to_os_string();name.push(".lock");let dest=parent.join(name);available(&dest)?;
-    let before=scan(folder)?;
+    if let Some((ask,report))=interaction.as_mut(){crate::conflicts::prepare(folder,*ask,*report)?;report("Đang kiểm tra tính toàn vẹn dữ liệu…");}
+    let before=match scan(folder){
+        Ok(v)=>v,
+        Err(e)=>{
+            let path=e.get_ref().and_then(|e|e.downcast_ref::<crate::conflicts::SourceConflict>()).map(|e|e.path.clone());
+            match (path,interaction.as_mut()){
+                (Some(p),Some((ask,report)))=>{report("Phát hiện xung đột truy cập; đang kiểm tra tiến trình…");crate::conflicts::resolve(folder,&p,*ask,*report)?;report("Đang thực hiện lại từ bước kiểm tra dữ liệu…");scan(folder)?},
+                _=>return Err(e)
+            }
+        }
+    };
     if finalize{check_finalize_count(before.len())?;}
     // If no published archive exists, preserve an old backup marker and
     // partial encrypted stage, then start a fresh backup from the full source.
@@ -87,6 +100,7 @@ fn backup_inner(folder:&Path,password:&[u8],finalize:bool)->io::Result<PathBuf>{
         let (expected,mut session)=crypto::encode_with_session(&mut output,password,|sink|write_tar(folder,&before,sink))?;output.sync_all()?;
         if scan(folder)?!=before{return Err(invalid("Thư mục thay đổi; giữ nguyên dữ liệu gốc"));}
         if session.verify(&mut output)?!=expected{return Err(invalid("Bản mã hóa không khớp"));}
+        if interaction.is_some(){crate::conflicts::recheck(folder)?;}
         win_fs::rename_held(&output,&dest)?;
         marker.complete()?;Ok(dest.clone())
     })();result.map_err(|e:io::Error|io::Error::new(e.kind(),format!("{e}; nếu tồn tại, bản mã tạm: {}. Dữ liệu nguồn không bị xóa.",tmp.display())))

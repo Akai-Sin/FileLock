@@ -65,8 +65,8 @@ pub fn launch(profile:&Path,exe:&Path)->io::Result<()> {
     Command::new(&exe).args(args).spawn()?;Ok(())
 }
 
-// Deliberately conservative: all Chrome processes must be closed. Never kill
-// a process or attempt to infer ownership from an inaccessible command line.
+// Legacy overlap helper remains for diagnostics/tests. Lock operations use
+// source-file conflict management; cache cleanup still has a conservative global check.
 /// Determine whether a selected lock target overlaps the configured Chrome
 /// profile. Use real canonical paths when available, with conservative
 /// component-wise Windows case folding. No process termination.

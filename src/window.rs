@@ -149,12 +149,13 @@ unsafe fn draw_ready_frame(hwnd:HWND,dc:HDC){
 fn custom()->bool{CUSTOM.with(|c|c.get())}
 struct SceneCache{dc:HDC,bmp:HBITMAP,old:HGDIOBJ,key:(i32,i32,i32,i32,i32),pixels:*mut u32}
 impl Drop for SceneCache{fn drop(&mut self){unsafe{READY_FRAME.with(|c|if c.get().0==self.dc{c.set((null_mut(),0,0));});SelectObject(self.dc,self.old);DeleteObject(self.bmp);DeleteDC(self.dc);}}}
+enum ConflictEvent{Log(String),Ask(filelock::conflicts::Prompt,mpsc::SyncSender<bool>)}
 struct WorkerResult{message:String,guard:Option<(PathBuf,ArchiveGuard)>,selection:Option<PathBuf>}
-struct App{hwnd:HWND,controls:Vec<(i32,HWND)>,font:HFONT,log_font:HFONT,log_scroll:(i32,i32,i32),last_log_check:Instant,first_frame_ready:bool,label_fonts:BTreeMap<(i32,bool,i32),HFONT>,scene:Option<SceneCache>,frame:Option<SceneCache>,particles:crate::renderer::Particles,header:Option<Vec<u8>>,last_motion:Instant,hover:HWND,wheel_remainder:i32,renderer:Renderer,icon:HICON,scroll:i32,moving:bool,show_pw:bool,busy:bool,active_action:i32,rx:Option<mpsc::Receiver<Result<WorkerResult,String>>>,guards:BTreeMap<PathBuf,ArchiveGuard>,status:String,detail:String,current:String,saved_label:String,saved_color:u32,path_dirty:Option<Instant>,footer:String,logs:Vec<String>,start:Instant,force_gdi:bool}
+struct App{hwnd:HWND,controls:Vec<(i32,HWND)>,font:HFONT,log_font:HFONT,log_scroll:(i32,i32,i32),last_log_check:Instant,first_frame_ready:bool,label_fonts:BTreeMap<(i32,bool,i32),HFONT>,scene:Option<SceneCache>,frame:Option<SceneCache>,particles:crate::renderer::Particles,header:Option<Vec<u8>>,last_motion:Instant,hover:HWND,wheel_remainder:i32,renderer:Renderer,icon:HICON,scroll:i32,moving:bool,show_pw:bool,busy:bool,active_action:i32,rx:Option<mpsc::Receiver<Result<WorkerResult,String>>>,conflict_rx:Option<mpsc::Receiver<ConflictEvent>>,guards:BTreeMap<PathBuf,ArchiveGuard>,status:String,detail:String,current:String,saved_label:String,saved_color:u32,path_dirty:Option<Instant>,footer:String,logs:Vec<String>,start:Instant,force_gdi:bool}
 impl App{
     unsafe fn new(hwnd:HWND,icon:HICON)->Self{
         let font=font(14,false,scale(hwnd));
-        let mut a=Self{hwnd,controls:vec![],font,log_font:null_mut(),log_scroll:(-1,-1,-1),last_log_check:Instant::now(),first_frame_ready:false,label_fonts:BTreeMap::new(),scene:None,frame:None,particles:crate::renderer::Particles::new(),header:crate::renderer::header_rgba(),last_motion:Instant::now(),hover:null_mut(),wheel_remainder:0,renderer:Renderer::new(),icon,scroll:0,moving:false,show_pw:false,busy:false,active_action:0,rx:None,guards:BTreeMap::new(),status:"● CHƯA CHỌN THƯ MỤC".into(),detail:"Chọn đường dẫn thư mục hoặc tệp .lock để kiểm tra.".into(),current:"Chưa chọn đường dẫn".into(),saved_label:"Chưa lưu mật khẩu".into(),saved_color:SOFT,path_dirty:None,footer:"Sẵn sàng".into(),logs:vec![],start:Instant::now(),force_gdi:std::env::args().any(|x|x=="--gdi")};
+        let mut a=Self{hwnd,controls:vec![],font,log_font:null_mut(),log_scroll:(-1,-1,-1),last_log_check:Instant::now(),first_frame_ready:false,label_fonts:BTreeMap::new(),scene:None,frame:None,particles:crate::renderer::Particles::new(),header:crate::renderer::header_rgba(),last_motion:Instant::now(),hover:null_mut(),wheel_remainder:0,renderer:Renderer::new(),icon,scroll:0,moving:false,show_pw:false,busy:false,active_action:0,rx:None,conflict_rx:None,guards:BTreeMap::new(),status:"● CHƯA CHỌN THƯ MỤC".into(),detail:"Chọn đường dẫn thư mục hoặc tệp .lock để kiểm tra.".into(),current:"Chưa chọn đường dẫn".into(),saved_label:"Chưa lưu mật khẩu".into(),saved_color:SOFT,path_dirty:None,footer:"Sẵn sàng".into(),logs:vec![],start:Instant::now(),force_gdi:std::env::args().any(|x|x=="--gdi")};
         for (id,secret) in [(ID_FOLDER,false),(ID_PW,true),(ID_PROFILE,false),(ID_CHROME,false)]{let h=child(hwnd,"EDIT","",WS_TABSTOP|ES_AUTOHSCROLL as u32|if secret{ES_PASSWORD as u32}else{0},id);SendMessageW(h,EM_SETLIMITTEXT,if secret{1024}else{32767},0);a.add(id,h);init_flat_edit(h);}
         let h=child(hwnd,"EDIT","",WS_BORDER|ES_MULTILINE as u32|ES_AUTOVSCROLL as u32|ES_READONLY as u32,ID_LOG);a.add(ID_LOG,h);
         SendMessageW(h,EM_SETMARGINS,3,((px(9,scale(hwnd))as isize)<<16)|px(9,scale(hwnd))as isize);
@@ -332,9 +333,6 @@ impl App{
         let finalize=FINALIZE&&!recovery&&(id==LOCK||id==UNLOCK);
         let auto=finalize&&id==UNLOCK&&AUTO_CHECKED.with(|c|c.get());
         let profile=self.path(ID_PROFILE);let exe=self.path(ID_CHROME);
-        let chrome_lock=if finalize&&id==LOCK{
-            match chrome::lock_profile_overlap(&p,&profile){Ok(v)=>v,Err(e)=>{self.log(&format!("Không xác định được phạm vi Chrome Profile: {e}"));return;}}
-        }else{false};
         if finalize{
             let prompt=if id==LOCK&&existing_archive{"Archive đã tồn tại. Tiếp tục khóa bằng cách xác thực archive và đối chiếu các mục nguồn còn lại. Chỉ xóa mục đã xác minh; nếu không có journal khóa, phải khớp toàn bộ. Tiếp tục?"}else if id==LOCK{"Tạo archive, đối chiếu nội dung rồi xóa các mục nguồn đã xác minh. Có thể cần phục hồi riêng nếu gián đoạn. Tiếp tục?"}else{"Khôi phục và đối chiếu rồi xóa archive đã xác thực. Có bản sao độc lập trước khi tiếp tục?"};
             if (existing_archive||existing_source)&&themed_message(self.hwnd,wide(prompt).as_ptr(),wide("FileLock — xác nhận thao tác").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
@@ -350,7 +348,11 @@ impl App{
         }
         self.busy=true;self.active_action=id;self.refresh();
         self.log(match id{LOCK if finalize=>"Đang tạo archive và đối chiếu nguồn trước khi khóa…",UNLOCK if finalize=>"Đang khôi phục, đối chiếu và hoàn tất mở khóa…",LOCK=>"Đang tạo bản mã hóa; giữ nguyên thư mục nguồn…",UNLOCK=>"Đang xác thực và khôi phục bản sao; giữ nguyên tệp .lock và bản tạm trước đó…",_=>"Đang xác thực AES-256-GCM; không ghi dữ liệu đã giải mã…"});
-        let(tx,rx)=mpsc::channel();self.rx=Some(rx);std::thread::spawn(move||{
+        let(tx,rx)=mpsc::channel();self.rx=Some(rx);
+        let(events,requests)=mpsc::channel();self.conflict_rx=Some(requests);
+        std::thread::spawn(move||{
+            let mut ask=|prompt|{let(reply,answer)=mpsc::sync_channel(1);if events.send(ConflictEvent::Ask(prompt,reply)).is_err(){return false;}answer.recv().unwrap_or(false)};
+            let mut report=|text:&str|{let _=events.send(ConflictEvent::Log(text.into()));};
             let result=(||->std::io::Result<WorkerResult>{
                 if id==VERIFY{
                     let (guard,v)=ArchiveGuard::hold_verified(&p,&pwd)?;
@@ -364,15 +366,13 @@ impl App{
                 }
                 let (archive,mut message)=match id{
                     LOCK=>{
-                        if chrome_lock{chrome::ensure_profile_closed_for_lock(&p,&profile)?;}
-                        let v=if finalize&&existing_archive{let a=archive_path(&p);filelock::crypto::authenticate_file(&a,&pwd)?;a}else if finalize{folder::backup_for_lock(&p,&pwd)?}else{folder::backup(&p,&pwd)?};
+                        let v=if finalize&&existing_archive{let a=archive_path(&p);filelock::crypto::authenticate_file(&a,&pwd)?;a}else{folder::backup_interactive(&p,&pwd,finalize,&mut ask,&mut report)?};
                         let saved=match password_store::remember(&p,&pwd){
                             Ok(())=>"Đã lưu mật khẩu khi khóa.".into(),
                             Err(e) if finalize=>return Err(std::io::Error::other(format!("Đã tạo archive {}, nhưng không lưu được mật khẩu: {e}. Không xóa nguồn.",v.display()))),
                             Err(e)=>format!("Không lưu được mật khẩu: {e}")
                         };
                         if finalize{
-                            if chrome_lock{chrome::ensure_profile_closed_for_lock(&p,&profile)?;}
                             let guard=folder::finalize_lock_guarded(&v,&pwd)?;
                             let message=format!("Đã khóa thư mục: {}. {saved} ACL: tự động xử lý. Đang giữ handle chống ghi/xóa tới khi thoát FileLock.",v.display());
                             return Ok(WorkerResult{message,guard:Some((v.clone(),guard)),selection:Some(v)});
@@ -410,6 +410,15 @@ impl App{
         });
     }
     unsafe fn tick(&mut self){
+        while let Some(event)=self.conflict_rx.as_ref().and_then(|r|r.try_recv().ok()){
+            match event{
+                ConflictEvent::Log(text)=>self.log(&text),
+                ConflictEvent::Ask(prompt,reply)=>{
+                    let accepted=themed_message_action(self.hwnd,wide(&prompt.message).as_ptr(),wide(&prompt.title).as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2,Some(&prompt.button))==IDYES;
+                    let _=reply.send(accepted);
+                }
+            }
+        }
         if !self.busy&&self.path_dirty.is_some_and(|t|t.elapsed().as_millis()>=75){self.refresh();self.reattach_protection();}
         let finished=match self.rx.as_ref().map(|r|r.try_recv()){
             Some(Ok(v))=>Some(v),
@@ -417,7 +426,7 @@ impl App{
             _=>None
         };
         if let Some(v)=finished{
-            self.rx=None;self.busy=false;let action=std::mem::take(&mut self.active_action);
+            self.rx=None;self.conflict_rx=None;self.busy=false;let action=std::mem::take(&mut self.active_action);
             match v{
                 Ok(v)=>{
                     if let Some((p,g))=v.guard{self.guards.insert(p,g);}
@@ -427,7 +436,9 @@ impl App{
                     if action==CACHE{themed_message(self.hwnd,wide(&v.message).as_ptr(),wide("Dọn cache hoàn tất").as_ptr(),MB_OK|MB_ICONINFORMATION);}
                 },
                 Err(e)=>{
-                    self.refresh();self.reattach_protection();self.log(&format!("Lỗi: {e}"));
+                    self.refresh();self.reattach_protection();
+                    if e=="Đã hủy do xung đột truy cập."{self.log("Đã hủy khóa do xung đột truy cập.");return;}
+                    self.log(&format!("Lỗi: {e}"));
                     let title=match action{LOCK=>"Không thể khóa",UNLOCK=>"Không thể mở khóa",CHANGE=>"Không thể hoàn tất đổi mật khẩu",LAUNCH=>"Không thể mở Chrome Profile",CACHE=>"Dừng dọn cache",_=>"Lỗi FileLock"};
                     let body=if action==LOCK||action==UNLOCK{format!("{e}\n\nNếu còn bản .lock-recovery hoặc cả thư mục và tệp mã hóa, hãy giữ lại tất cả để kiểm tra.")}else if action==CACHE{format!("{e}\n\nMột phần cache có thể đã được dọn trước khi dừng.")}else{e};
                     themed_message(self.hwnd,wide(&body).as_ptr(),wide(title).as_ptr(),MB_OK|MB_ICONERROR);
@@ -536,7 +547,7 @@ unsafe extern "system" fn log_bar_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRE
 // A standard Win32 modal dialog with a FileLock palette and native controls.
 // Dialog manager owns the modal loop, owner disabling and keyboard navigation.
 // Confirmation semantics are identical to the replaced MessageBox calls.
-struct DialogState{body:Vec<u16>,title:String,flags:u32,font:HFONT,brush:HBRUSH,initialized:bool,scroll_body:bool}
+struct DialogState{body:Vec<u16>,title:String,action:Option<String>,flags:u32,font:HFONT,brush:HBRUSH,initialized:bool,scroll_body:bool}
 fn dialog_choices(flags:u32)->(&'static[(i32,&'static str)],i32){
     match flags&0xf{
         3=>(&[(IDYES,"Có"),(IDNO,"Không"),(IDCANCEL,"HỦY")],IDCANCEL),
@@ -576,7 +587,7 @@ unsafe extern "system" fn themed_dialog_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM
         for (idx,&(id,label)) in choices.iter().enumerate(){
             let (x,width)=match choices.len(){1=>(366,74),2=>if idx==0{(218,124)}else{(352,88)},_=>(116+idx as i32*108,98)};
             let label=if id==IDYES&&choices.len()==2{
-                if st.title.starts_with("Xóa mật khẩu"){"XÓA"}else if st.title.starts_with("Dọn cache"){"DỌN CACHE"}else{"OK"}
+                if let Some(action)=st.action.as_deref(){action}else if st.title.starts_with("Xóa mật khẩu"){"XÓA"}else if st.title.starts_with("Dọn cache"){"DỌN CACHE"}else{"OK"}
             }else{label};
             let h=child(hwnd,"BUTTON",label,WS_TABSTOP|BS_OWNERDRAW as u32,id);
             if h.is_null(){EndDialog(hwnd,-1);return 1;}
@@ -639,6 +650,9 @@ unsafe extern "system" fn themed_dialog_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM
     0
 }
 unsafe fn themed_message(owner:HWND,body:*const u16,title:*const u16,flags:u32)->i32{
+    themed_message_action(owner,body,title,flags,None)
+}
+unsafe fn themed_message_action(owner:HWND,body:*const u16,title:*const u16,flags:u32,action:Option<&str>)->i32{
     let (_,safe)=dialog_choices(flags);
     if MODAL.with(|m|m.replace(true)){return safe;}
     struct ModalReset;
@@ -649,7 +663,7 @@ unsafe fn themed_message(owner:HWND,body:*const u16,title:*const u16,flags:u32)-
         if p.is_null(){return vec![0];}
         let mut n=0usize;while *p.add(n)!=0{n+=1;}std::slice::from_raw_parts(p,n+1).to_vec()
     }
-    let title_text=copy_wide(title);let mut st=DialogState{body:copy_wide(body),title:String::from_utf16_lossy(&title_text[..title_text.len().saturating_sub(1)]),flags,font:null_mut(),brush:null_mut(),initialized:false,scroll_body:false};
+    let title_text=copy_wide(title);let mut st=DialogState{body:copy_wide(body),title:String::from_utf16_lossy(&title_text[..title_text.len().saturating_sub(1)]),action:action.map(str::to_owned),flags,font:null_mut(),brush:null_mut(),initialized:false,scroll_body:false};
     let title_words=wide("FileLock");
     // Standard DLGTEMPLATE: DWORD style/exstyle, WORD item count,
     // signed DLU geometry, no menu, default dialog class, title string.
@@ -660,7 +674,7 @@ unsafe fn themed_message(owner:HWND,body:*const u16,title:*const u16,flags:u32)-
     let aligned:Vec<u32>=words.chunks(2).map(|p|p[0]as u32|((p.get(1).copied().unwrap_or(0)as u32)<<16)).collect();
     let result=DialogBoxIndirectParamW(GetModuleHandleW(null()),aligned.as_ptr().cast(),owner,Some(themed_dialog_proc),(&mut st as *mut DialogState)as isize);
     if !st.font.is_null(){DeleteObject(st.font);}if !st.brush.is_null(){DeleteObject(st.brush);}
-    if result==-1&&!st.initialized{return MessageBoxW(owner,body,title,flags);}
+    if result==-1&&!st.initialized&&action.is_none(){return MessageBoxW(owner,body,title,flags);}
     let (choices,safe)=dialog_choices(flags);
     let result=result as i32;
     if choices.iter().any(|(id,_)|*id==result){result}else{safe}

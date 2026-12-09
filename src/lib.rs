@@ -18,3 +18,5 @@ pub mod archive_path;
 
 #[cfg(windows)] mod archive_acl;
 
+
+#[cfg(windows)] pub mod conflicts;
