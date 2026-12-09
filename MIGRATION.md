@@ -175,3 +175,5 @@ Theo yêu cầu, chống xóa nhầm trực tiếp .lock bằng thao tác bình 
 - Themed modal confirmations: standard native dialog manager, FileLock dark palette and rounded buttons, scrollable message text, safe default No/Cancel, Escape/title-bar close cancel, explicit affirmative button notification required. Retain original decision branches, backup warnings and operation confirmations; if dialog initialization fails use original native MessageBoxW with safe default flags. This does not change crypto/ACL policy. Windows keyboard, accessibility and visual validation pending.
 
 - Fix Windows compiler E0317 in EN_CHANGE callback by discarding InvalidateRect BOOL result; closure now returns (). Prevent parent close during themed modal/reentrant RefCell borrow, retain safe cancel if dialog partially initializes and fails. Reset password visibility/undo on folder selection or edits. No crypto/ACL changes. New CI required.
+
+- CI 48210459066 also identified E0425 (SS_LEFT unavailable in imported windows-sys modules). Use documented default STATIC style 0, retaining left alignment. Pending new CI.

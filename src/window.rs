@@ -333,7 +333,8 @@ unsafe extern "system" fn themed_dialog_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM
         let mut rc:RECT=std::mem::zeroed();GetClientRect(hwnd,&mut rc);
         let pad=px(20,scale);let bh=px(37,scale);let gap=px(10,scale);
         let heading=if st.flags&0xf0==MB_ICONWARNING{"Lưu ý an toàn"}else if st.flags&0xf0==MB_ICONQUESTION{"Xác nhận thao tác"}else{"FileLock"};
-        let heading_hwnd=child(hwnd,"STATIC",heading,SS_LEFT as u32,301);
+        // SS_LEFT is the default STATIC style (0x0000); avoid a feature-gated constant.
+        let heading_hwnd=child(hwnd,"STATIC",heading,0,301);
         let body_hwnd=CreateWindowExW(0,wide("EDIT").as_ptr(),st.body.as_ptr(),WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_VSCROLL|ES_MULTILINE as u32|ES_READONLY as u32|ES_AUTOVSCROLL as u32,pad,px(50,scale),rc.right-2*pad,(rc.bottom-px(50,scale)-bh-2*pad).max(px(36,scale)),hwnd,302usize as HMENU,GetModuleHandleW(null()),null());
         if heading_hwnd.is_null()||body_hwnd.is_null(){EndDialog(hwnd,-1);return 1;}
         MoveWindow(heading_hwnd,pad,pad,rc.right-2*pad,px(27,scale),1);
