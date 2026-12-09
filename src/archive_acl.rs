@@ -129,6 +129,20 @@ pub(crate) fn unprotect(path:&Path,held:&File)->io::Result<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn ntfs_protection_survives_handle_close(){
+        let mut r=[0;16];openssl::rand::rand_bytes(&mut r).unwrap();
+        let p=std::env::temp_dir().join(format!("filelock-acl-{}.lock",r.iter().map(|x|format!("{x:02x}")).collect::<String>()));
+        std::fs::write(&p,include_bytes!("../tests/fixtures/python-v1.lock")).unwrap();
+        let f=win_fs::pin(&p,false).unwrap();
+        if !ntfs(&f).unwrap(){drop(f);std::fs::remove_file(p).unwrap();return;}
+        let id=identity(&f).unwrap();let old=read_state(&f).unwrap();
+        protect(&p,&f).unwrap();drop(f);
+        assert!(std::fs::metadata(&p).unwrap().permissions().readonly());
+        assert!(std::fs::OpenOptions::new().write(true).open(&p).is_err());
+        assert!(std::fs::remove_file(&p).is_err());
+        let f=win_fs::pin_exclusive_read(&p).unwrap();unprotect(&p,&f).unwrap();assert!(same(&old,&read_state(&f).unwrap()).unwrap());drop(f);
+        std::fs::remove_file(&p).unwrap();password_store::forget_acl(&id).unwrap();
+    }
     #[test]fn reversible_record(){
         let old=State{acl:vec![2,0,8,0,0,0,0,0],protected:false,readonly:false};
         let new=with_deny(&old).unwrap();assert_eq!(aces(&new.acl).unwrap(),vec![DENY.as_slice()]);

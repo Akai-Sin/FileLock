@@ -160,3 +160,9 @@ pub fn load_auto_launch()->io::Result<bool>{
 pub fn save_auto_launch(value:bool)->io::Result<()>{
     let s=open()?;let mut b=AUTO_MAGIC.to_vec();b.push(u8::from(value));s.write_blob(&s.root.join("auto-launch.dpapi"),&b)
 }
+
+pub(crate) fn forget_acl(id:&str)->io::Result<()>{
+    let s=open()?;let p=acl_path(&s,id)?;
+    let f=match win_fs::pin_for_verified_removal(&p,false){Ok(f)=>f,Err(e)if e.kind()==io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e)};
+    win_fs::remove_verified_entry(&f,false)?;drop(f);Ok(())
+}

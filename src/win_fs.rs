@@ -87,6 +87,12 @@ pub fn private_dir(path:&Path)->io::Result<File>{
 #[cfg(windows)] pub(crate) fn inspect_file(f:&File)->io::Result<()>{check(&f.metadata()?,false)?;win::inspect(f,false)}
 // Caller must hold and authenticate a separate archive and compare every
 // source entry to its manifest before committing any removal.
+#[cfg(windows)] pub(crate) fn pin_exclusive_read(path:&Path)->io::Result<File>{
+    use std::os::windows::fs::OpenOptionsExt;
+    check(&std::fs::symlink_metadata(path)?,false)?;
+    let f=OpenOptions::new().read(true).share_mode(0).custom_flags(0x00200000).open(path)?;
+    inspect_file(&f)?;Ok(f)
+}
 #[cfg(windows)] pub(crate) fn pin_for_verified_removal(path:&Path,dir:bool)->io::Result<File>{
     use std::os::windows::fs::OpenOptionsExt;
     check(&std::fs::symlink_metadata(path)?,dir)?;

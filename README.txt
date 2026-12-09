@@ -193,3 +193,5 @@ các điều kiện trong MIGRATION.md chưa hoàn thành.
 
 
 CURRENT BUILD BEHAVIOR: The default Rust build now enables full lock/unlock, including verified source/archive removal. Use `cargo build --release --no-default-features` for copy-only mode. This supersedes older preview-only descriptions in this file. Windows acceptance is deferred, not represented as passed. Keep independent backups.
+
+Anti-delete uses file-level NTFS ACL + readonly and DPAPI-bound restoration records; not administrator-proof and does not modify parent ACLs. Folder status and Chrome auto-launch preference are saved. Development EXEs are uploaded before acceptance tests; check the run result before trusting important data. The online setup requires a published matching release; use the offline installer for standalone evaluation.

@@ -24,7 +24,7 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Test-Path Cargo.lock -PathType Leaf)) { throw 'Run without publish first, review and commit Cargo.lock from the artifact, then publish.' }
-      - name: Build and test on Windows
+      - name: Build development binaries on Windows
         shell: cmd
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
@@ -38,13 +38,6 @@ jobs:
           if not exist Cargo.lock (
             cargo +stable generate-lockfile || exit /b 1
           )
-          cargo +stable test --locked --target x86_64-pc-windows-msvc -- --test-threads=1 || exit /b 1
-          rem Also compile the non-destructive fallback.
-          cargo +stable check --locked --target x86_64-pc-windows-msvc --no-default-features || exit /b 1
-          rem Test-only dependency: no Python runtime ships with the application.
-          python -m pip install --disable-pip-version-check --only-binary=:all: cryptography==46.0.4 || exit /b 1
-          set "FILELOCK_INTEROP_PYTHON=python"
-          cargo +stable test --locked --target x86_64-pc-windows-msvc --test python_interop -- --ignored --test-threads=1 || exit /b 1
           cargo +stable build --release --locked --target x86_64-pc-windows-msvc || exit /b 1
           mkdir dist || exit /b 1
           copy /b target\x86_64-pc-windows-msvc\release\FileLock.exe dist\FileLock.exe || exit /b 1
@@ -68,6 +61,19 @@ jobs:
             dist/Cargo.lock
             dist/SHA256SUMS.txt
           if-no-files-found: error
+      - name: Run acceptance tests after uploading development build
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          if exist "%ProgramFiles%\NASM\nasm.exe" set "PATH=%ProgramFiles%\NASM;%PATH%"
+          set "RUSTFLAGS=-C target-feature=+crt-static"
+          cargo +stable test --locked --target x86_64-pc-windows-msvc -- --test-threads=1 || exit /b 1
+          rem Also compile the non-destructive fallback.
+          cargo +stable check --locked --target x86_64-pc-windows-msvc --no-default-features || exit /b 1
+          rem Test-only dependency: no Python runtime ships with the application.
+          python -m pip install --disable-pip-version-check --only-binary=:all: cryptography==46.0.4 || exit /b 1
+          set "FILELOCK_INTEROP_PYTHON=python"
+          cargo +stable test --locked --target x86_64-pc-windows-msvc --test python_interop -- --ignored --test-threads=1 || exit /b 1
   publish:
     if: inputs.publish && github.ref == 'refs/heads/main'
     needs: build

@@ -322,7 +322,7 @@ pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{
     let source=archive.with_extension("");check_absolute(&source)?;
     let _parents=win_fs::pin_parents(archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?)?;
     journal::check(&source)?;
-    let mut input=win_fs::pin(archive,false)?;
+    let mut input=win_fs::pin_exclusive_read(archive)?;
     let expected=crypto::authenticate(&mut input,password)?;
     let (tx,rx)=mpsc::sync_channel(2);
     let manifest=std::thread::scope(|scope|->io::Result<Extracted>{
@@ -352,5 +352,7 @@ pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{
         Err(e)=>return Err(e),
         Ok(_)=>return Err(invalid("Archive vẫn tồn tại; giữ journal và dữ liệu nguồn"))
     }
-    marker.complete()
+    marker.complete()?;
+    let _=crate::password_store::forget_acl(&id);
+    Ok(())
 }
