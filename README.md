@@ -7,3 +7,5 @@ Features: lock/unlock, recovery, DPAPI password storage, NTFS archive protection
 Development build: keep independent backups, Windows acceptance is not yet complete. See [usage](README.txt) and [migration notes](MIGRATION.md). CI builds `FileLock.zip` with EXEs, installers and checksums. Use offline setup before a matching release exists.
 
 Current high-security format: Argon2id 2 GiB (1 pass, 4 lanes), independent random DEK wrapped with AES-GCM, HKDF-SHA256 epoch keys every 256 frames, locked key buffers. Previous format 02 is also incompatible. Keep old builds until migration is complete. See FORMAT.md.
+
+Password persistence is opt-in per operation, unchecked by default. Existing DPAPI records are not automatically removed; use Delete saved password to remove them explicitly. Other settings and ACL recovery records continue using DPAPI.

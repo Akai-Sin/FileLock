@@ -7,3 +7,5 @@ Sử dụng: chọn thư mục, nhập mật khẩu tối thiểu 8 ký tự và
 Định dạng .lock mới: Argon2id 2 GiB / 1 lượt / 4 lanes; DEK ngẫu nhiên 256 bit; HKDF-SHA256 đổi khóa mỗi 256 khối, AES-256-GCM theo khối tối đa 4 MiB, final frame xác thực, tối đa 1 TiB payload. Không tương thích với định dạng Python hoặc Rust 02 cũ. Mở khóa archive cũ bằng app cũ trước khi chuyển sang Rust. Không đổi đuôi hoặc ghi đè archive cũ. Xem FORMAT.md.
 
 Build: cargo build --release --target x86_64-pc-windows-msvc. CI đóng gói FileLock.zip. Bản mặc định bật khóa/mở khóa thật; --no-default-features chỉ sao lưu/khôi phục bản sao. Chưa nghiệm thu đầy đủ Windows.
+
+Mặc định không lưu mật khẩu; chỉ bật Lưu mật khẩu (DPAPI) khi cần. Hồ sơ mật khẩu đã lưu trước đây không tự xóa; dùng XÓA ĐÃ LƯU. Không dùng lại archive 02 trong app mới.

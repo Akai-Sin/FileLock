@@ -28,21 +28,38 @@ fn crypto(e:openssl::error::ErrorStack)->io::Error{io::Error::other(e)}
 fn auth_error()->io::Error{invalid("Mật khẩu sai hoặc khối dữ liệu bị thay đổi")}
 // Dedicated heap allocation, never move the key bytes after locking.
 // Failure to lock is an error on Windows; no silent security downgrade.
+#[cfg(windows)]
+struct Secret{bytes:std::ptr::NonNull<[u8;32]>}
+#[cfg(not(windows))]
 struct Secret{bytes:Box<[u8;32]>}
 impl Secret{
     fn new()->io::Result<Self>{
-        let mut bytes=Box::new([0u8;32]);
         #[cfg(windows)]{
-            use windows_sys::Win32::System::Memory::VirtualLock;
-            if unsafe{VirtualLock(bytes.as_mut_ptr().cast(),32)}==0{return Err(io::Error::last_os_error());}
+            use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualLock,VirtualFree,MEM_COMMIT,MEM_RESERVE,MEM_RELEASE,PAGE_READWRITE};
+            let p=unsafe{VirtualAlloc(std::ptr::null(),32,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE)};
+            let bytes=std::ptr::NonNull::new(p.cast::<[u8;32]>()).ok_or_else(io::Error::last_os_error)?;
+            if unsafe{VirtualLock(p,32)}==0{let e=io::Error::last_os_error();unsafe{VirtualFree(p,0,MEM_RELEASE);}return Err(e);}
+            Ok(Self{bytes})
         }
-        Ok(Self{bytes})
+        #[cfg(not(windows))]
+        {Ok(Self{bytes:Box::new([0;32])})}
+    }
+    fn get(&self)->&[u8;32]{
+        #[cfg(windows)]{unsafe{self.bytes.as_ref()}}
+        #[cfg(not(windows))]{&self.bytes}
+    }
+    fn get_mut(&mut self)->&mut [u8;32]{
+        #[cfg(windows)]{unsafe{self.bytes.as_mut()}}
+        #[cfg(not(windows))]{&mut self.bytes}
     }
 }
 impl Drop for Secret{
     fn drop(&mut self){
-        self.bytes.as_mut().zeroize();
-        #[cfg(windows)]unsafe{windows_sys::Win32::System::Memory::VirtualUnlock(self.bytes.as_mut_ptr().cast(),32);}
+        self.get_mut().zeroize();
+        #[cfg(windows)]unsafe{
+            use windows_sys::Win32::System::Memory::{VirtualUnlock,VirtualFree,MEM_RELEASE};
+            let p=self.bytes.as_ptr().cast();VirtualUnlock(p,32);VirtualFree(p,0,MEM_RELEASE);
+        }
     }
 }
 fn derive(password:&[u8],salt:&[u8])->io::Result<Secret>{
@@ -56,18 +73,18 @@ fn derive(password:&[u8],salt:&[u8])->io::Result<Secret>{
     memory.try_reserve_exact(KDF_KIB as usize).map_err(|_|io::Error::other("Không đủ RAM cho Argon2id 2 GiB"))?;
     memory.resize(KDF_KIB as usize,Block::default());
     let mut memory=Zeroizing::new(memory);
-    Argon2::new(Algorithm::Argon2id,Version::V0x13,params).hash_password_into_with_memory(password,salt,&mut key.bytes[..],&mut memory[..]).map_err(|_|invalid("Không dẫn xuất được khóa Argon2id"))?;
+    Argon2::new(Algorithm::Argon2id,Version::V0x13,params).hash_password_into_with_memory(password,salt,&mut key.get_mut()[..],&mut memory[..]).map_err(|_|invalid("Không dẫn xuất được khóa Argon2id"))?;
     Ok(key)
 }
 fn wrap_cipher(kek:&Secret)->io::Result<Aes256Gcm>{
-    Aes256Gcm::new_from_slice(&kek.bytes[..]).map_err(|_|invalid("Không tạo được khóa bọc"))
+    Aes256Gcm::new_from_slice(&kek.get()[..]).map_err(|_|invalid("Không tạo được khóa bọc"))
 }
 fn make_header(password:&[u8])->io::Result<([u8;HEADER],Secret)>{
     let mut header=[0;HEADER];header[..10].copy_from_slice(MAGIC);rand_bytes(&mut header[10..PREFIX]).map_err(crypto)?;
-    let mut dek=Secret::new()?;rand_bytes(&mut dek.bytes[..]).map_err(crypto)?;
+    let mut dek=Secret::new()?;rand_bytes(&mut dek.get_mut()[..]).map_err(crypto)?;
     let kek=derive(password,&header[10..42])?;
     let cipher=wrap_cipher(&kek)?;
-    let mut wrapped=Zeroizing::new([0u8;32]);wrapped.copy_from_slice(&dek.bytes[..]);
+    let mut wrapped=Zeroizing::new([0u8;32]);wrapped.copy_from_slice(&dek.get()[..]);
     let tag=cipher.encrypt_in_place_detached(Nonce::from_slice(&header[50..62]),&header[..PREFIX],&mut wrapped[..]).map_err(|_|invalid("Không bọc được khóa dữ liệu"))?;
     header[PREFIX..PREFIX+32].copy_from_slice(&wrapped[..]);header[PREFIX+32..].copy_from_slice(&tag);
     Ok((header,dek))
@@ -75,8 +92,8 @@ fn make_header(password:&[u8])->io::Result<([u8;HEADER],Secret)>{
 fn unwrap_header(password:&[u8],header:&[u8;HEADER])->io::Result<Secret>{
     let kek=derive(password,&header[10..42])?;
     let cipher=wrap_cipher(&kek)?;
-    let mut dek=Secret::new()?;dek.bytes.copy_from_slice(&header[PREFIX..PREFIX+32]);
-    cipher.decrypt_in_place_detached(Nonce::from_slice(&header[50..62]),&header[..PREFIX],&mut dek.bytes[..],Tag::from_slice(&header[PREFIX+32..])).map_err(|_|auth_error())?;
+    let mut dek=Secret::new()?;dek.get_mut().copy_from_slice(&header[PREFIX..PREFIX+32]);
+    cipher.decrypt_in_place_detached(Nonce::from_slice(&header[50..62]),&header[..PREFIX],&mut dek.get_mut()[..],Tag::from_slice(&header[PREFIX+32..])).map_err(|_|auth_error())?;
     Ok(dek)
 }
 struct EpochCipher{dek:Secret,current:Option<(u32,Aes256Gcm)>}
@@ -86,9 +103,9 @@ impl EpochCipher{
         let epoch=index/EPOCH_FRAMES;
         if self.current.as_ref().map(|x|x.0)!=Some(epoch){
             let mut info=b"FileLock-v3-data-epoch!".to_vec();info.extend_from_slice(&epoch.to_be_bytes());
-            let hk=Hkdf::<Sha256>::new(Some(b"FileLock-v3-data"),&self.dek.bytes[..]);
-            let mut key=Secret::new()?;hk.expand(&info,&mut key.bytes[..]).map_err(|_|invalid("Không dẫn xuất được khóa phân đoạn"))?;
-            self.current=Some((epoch,Aes256Gcm::new_from_slice(&key.bytes[..]).map_err(|_|invalid("Không tạo được khóa phân đoạn"))?));
+            let hk=Hkdf::<Sha256>::new(Some(b"FileLock-v3-data"),&self.dek.get()[..]);
+            let mut key=Secret::new()?;hk.expand(&info,&mut key.get_mut()[..]).map_err(|_|invalid("Không dẫn xuất được khóa phân đoạn"))?;
+            self.current=Some((epoch,Aes256Gcm::new_from_slice(&key.get()[..]).map_err(|_|invalid("Không tạo được khóa phân đoạn"))?));
         }
         Ok(&self.current.as_ref().unwrap().1)
     }
