@@ -4,7 +4,7 @@
 //! user+SYSTEM DACL-protected directory, after a full authentication pass.
 use crate::{archive_path::safe_member,crypto::{self,MAX_STREAM},journal::{self,Journal},win_fs};
 use openssl::hash::{Hasher,MessageDigest};
-use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf},sync::mpsc,time::{SystemTime,UNIX_EPOCH}};
+use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf},sync::{mpsc,Arc},time::{SystemTime,UNIX_EPOCH}};
 use zeroize::Zeroizing;
 fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
 fn crypt(e:openssl::error::ErrorStack)->io::Error{io::Error::other(e)}
@@ -24,21 +24,53 @@ fn check_absolute(p:&Path)->io::Result<()> {
 }
 fn available(p:&Path)->io::Result<()> {match fs::symlink_metadata(p){Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e),Ok(_)=>Err(io::Error::new(io::ErrorKind::AlreadyExists,"Đích đã tồn tại; không ghi đè"))}}
 fn random_name(parent:&Path,prefix:&str)->io::Result<PathBuf>{let mut b=[0;16];openssl::rand::rand_bytes(&mut b).map_err(crypt)?;Ok(parent.join(format!("{prefix}{}",b.iter().map(|x|format!("{x:02x}")).collect::<String>()))) }
-fn hash_reader(r:&mut impl Read)->io::Result<[u8;32]>{let mut h=Hasher::new(MessageDigest::sha256()).map_err(crypt)?;let mut b=Zeroizing::new(vec![0;256*1024]);loop{let n=r.read(&mut b)?;if n==0{break;}h.update(&b[..n]).map_err(crypt)?;}let mut a=[0;32];a.copy_from_slice(h.finish().map_err(crypt)?.as_ref());Ok(a)}
+thread_local!{static HASH_BUFFER:std::cell::RefCell<Zeroizing<Vec<u8>>>=std::cell::RefCell::new(Zeroizing::new(vec![0;256*1024]));}
+fn hash_reader(r:&mut impl Read)->io::Result<[u8;32]>{
+    HASH_BUFFER.with(|cell|{
+        let mut b=cell.borrow_mut();let mut h=Hasher::new(MessageDigest::sha256()).map_err(crypt)?;
+        loop{let n=match r.read(&mut b[..]){Ok(n)=>n,Err(e)=>{b[..].fill(0);return Err(e)}};if n==0{break;}
+            let result=h.update(&b[..n]).map_err(crypt);b[..n].fill(0);result?;
+        }let mut a=[0;32];a.copy_from_slice(h.finish().map_err(crypt)?.as_ref());Ok(a)
+    })
+}
 #[derive(Debug,PartialEq,Eq)] struct Entry{dir:bool,size:u64,modified:SystemTime,digest:Option<[u8;32]>}
 fn scan(root:&Path)->io::Result<BTreeMap<String,Entry>>{scan_root(root,None)}
+// Bounded fresh scan waves, with original ancestor directory handles retained
+// until each file has been inspected. No cached digest or path-only validation.
+type ScanJob=(String,PathBuf,Vec<Arc<File>>);
 fn scan_root(root:&Path,existing:Option<&File>)->io::Result<BTreeMap<String,Entry>>{
-    fn walk(p:&Path,name:String,dir:bool,out:&mut BTreeMap<String,Entry>,sum:&mut u64,existing:Option<&File>)->io::Result<()> {
-        if out.len()>=MAX_ENTRIES||name.matches('/').count()>128{return Err(invalid("Quá nhiều tệp"));}
-        let mut held=match existing{Some(f)=>f.try_clone()?,None=>win_fs::pin(p,dir).map_err(|e|if dir{e}else{crate::conflicts::source_error(p,e)})?};let m=held.metadata()?;let modified=m.modified()?;let size=if dir{0}else{m.len()};
-        *sum=sum.checked_add(size).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Vượt giới hạn 1 TiB"))?;
-        let digest=if dir{None}else{Some(hash_reader(&mut held)?)};
-        let after=held.metadata()?;if after.modified()?!=modified||(!dir&&after.len()!=size){return Err(invalid("Nguồn thay đổi trong lúc đọc"));}
-        out.insert(name.clone(),Entry{dir,size,modified,digest});
-        if dir{let mut children=fs::read_dir(p)?.collect::<Result<Vec<_>,_>>()?;children.sort_by_key(|e|e.file_name());for c in children{let part=c.file_name().into_string().map_err(|_|invalid("Tên không phải Unicode"))?;if safe_member(&part)?.len()!=1{return Err(invalid("Tên tệp không hợp lệ"));}let full=if name.is_empty(){part}else{format!("{name}/{part}")};let m=fs::symlink_metadata(c.path())?;walk(&c.path(),full,m.is_dir(),out,sum,None)?;}}
-        Ok(())
+    fn inspect(p:&Path)->io::Result<Entry>{
+        let mut held=win_fs::pin(p,false).map_err(|e|crate::conflicts::source_error(p,e))?;
+        let m=held.metadata()?;let modified=m.modified()?;let size=m.len();
+        let digest=Some(hash_reader(&mut held)?);let after=held.metadata()?;
+        if after.modified()?!=modified||after.len()!=size{return Err(invalid("Nguồn thay đổi trong lúc đọc"));}
+        Ok(Entry{dir:false,size,modified,digest})
     }
-    let mut out=BTreeMap::new();let mut sum=0;walk(root,String::new(),true,&mut out,&mut sum,existing)?;
+    fn flush(jobs:&mut Vec<ScanJob>,out:&mut BTreeMap<String,Entry>,sum:&mut u64)->io::Result<()>{
+        if jobs.is_empty(){return Ok(());}
+        let workers=std::thread::available_parallelism().map(|n|n.get()).unwrap_or(2).clamp(1,8);
+        let chunk=jobs.len().div_ceil(workers).max(1);
+        let results=std::thread::scope(|scope|->io::Result<Vec<(String,Entry)>>{
+            let mut tasks=Vec::new();
+            for batch in jobs.chunks(chunk){tasks.push(scope.spawn(move||->io::Result<Vec<(String,Entry)>>{
+                batch.iter().map(|(name,p,_pins)|Ok((name.clone(),inspect(p)?))).collect()
+            }));}
+            let mut rows=Vec::new();for task in tasks{rows.extend(task.join().map_err(|_|invalid("Worker kiểm tra bị gián đoạn"))??);}Ok(rows)
+        })?;
+        for (name,e) in results{*sum=sum.checked_add(e.size).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Vượt giới hạn 1 TiB"))?;out.insert(name,e);}
+        jobs.clear();Ok(())
+    }
+    fn walk(p:&Path,name:String,dir:bool,out:&mut BTreeMap<String,Entry>,sum:&mut u64,count:&mut usize,existing:Option<&File>,pins:&mut Vec<Arc<File>>,jobs:&mut Vec<ScanJob>)->io::Result<()>{
+        if *count>=MAX_ENTRIES||name.matches('/').count()>128{return Err(invalid("Quá nhiều tệp"));}*count+=1;
+        if !dir{jobs.push((name,p.to_owned(),pins.clone()));if jobs.len()>=256{flush(jobs,out,sum)?;}return Ok(());}
+        let held=Arc::new(match existing{Some(f)=>f.try_clone()?,None=>win_fs::pin(p,true)?});let modified=held.metadata()?.modified()?;
+        out.insert(name.clone(),Entry{dir:true,size:0,modified,digest:None});pins.push(held);
+        let mut children=fs::read_dir(p)?.collect::<Result<Vec<_>,_>>()?;children.sort_by_key(|e|e.file_name());
+        for c in children{let part=c.file_name().into_string().map_err(|_|invalid("Tên không phải Unicode"))?;if safe_member(&part)?.len()!=1{return Err(invalid("Tên tệp không hợp lệ"));}let full=if name.is_empty(){part}else{format!("{name}/{part}")};let path=c.path();let m=fs::symlink_metadata(&path)?;walk(&path,full,m.is_dir(),out,sum,count,None,pins,jobs)?;}
+        pins.pop();Ok(())
+    }
+    let mut out=BTreeMap::new();let mut sum=0;let mut count=0;let mut jobs=Vec::new();let mut pins=Vec::new();
+    walk(root,String::new(),true,&mut out,&mut sum,&mut count,existing,&mut pins,&mut jobs)?;flush(&mut jobs,&mut out,&mut sum)?;
     let mut names=std::collections::BTreeSet::new();for n in out.keys(){if !names.insert(n.to_lowercase()){return Err(invalid("Trùng tên không phân biệt hoa thường"));}}Ok(out)
 }
 struct HashingReader<R>{r:R,h:Hasher}
@@ -61,17 +93,26 @@ fn write_tar<W:Write>(root:&Path,entries:&BTreeMap<String,Entry>,out:W)->io::Res
 }
 /// Creates sibling `folder.lock`, keeping the complete source untouched.
 pub fn backup(folder:&Path,password:&[u8])->io::Result<PathBuf>{
-    backup_inner(folder,password,false,None)
+    backup_inner(folder,password,false,None).map(|v|v.path)
 }
 /// Full lock preflight: enforce the handle budget before creating a journal
 /// or archive. The finalizer independently checks the actual remaining tree.
 pub fn backup_for_lock(folder:&Path,password:&[u8])->io::Result<PathBuf>{
-    backup_inner(folder,password,true,None)
+    backup_inner(folder,password,true,None).map(|v|v.path)
 }
 pub fn backup_interactive(folder:&Path,password:&[u8],finalize:bool,ask:&mut dyn FnMut(crate::conflicts::Prompt)->bool,report:&mut dyn FnMut(&str))->io::Result<PathBuf>{
-    backup_inner(folder,password,finalize,Some((ask,report)))
+    backup_inner(folder,password,finalize,Some((ask,report))).map(|v|v.path)
 }
-fn backup_inner(folder:&Path,password:&[u8],finalize:bool,mut interaction:Option<(&mut dyn FnMut(crate::conflicts::Prompt)->bool,&mut dyn FnMut(&str))>)->io::Result<PathBuf>{
+/// Opaque transaction: reuse the derived key only within this operation.
+pub struct PreparedLock{path:PathBuf,session:crypto::ArchiveSession,expected:crypto::Verified}
+impl PreparedLock{
+    pub fn path(&self)->&Path{&self.path}
+    pub fn finish(self)->io::Result<crate::archive_guard::ArchiveGuard>{finalize_lock_inner(&self.path,&[],Some((self.session,self.expected)))}
+}
+pub fn prepare_lock_interactive(folder:&Path,password:&[u8],ask:&mut dyn FnMut(crate::conflicts::Prompt)->bool,report:&mut dyn FnMut(&str))->io::Result<PreparedLock>{
+    backup_inner(folder,password,true,Some((ask,report)))
+}
+fn backup_inner(folder:&Path,password:&[u8],finalize:bool,mut interaction:Option<(&mut dyn FnMut(crate::conflicts::Prompt)->bool,&mut dyn FnMut(&str))>)->io::Result<PreparedLock>{
     check_absolute(folder)?;
     if folder.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Đổi tên thư mục để không kết thúc bằng .lock; hậu tố này dành cho archive."));}let parent=folder.parent().ok_or_else(||invalid("Không hỗ trợ thư mục gốc"))?;let _parents=win_fs::pin_parents(parent)?;let _root=win_fs::pin(folder,true)?;win_fs::guard_user_data(folder)?;
     let mut name=folder.file_name().ok_or_else(||invalid("Thiếu tên thư mục"))?.to_os_string();name.push(".lock");let dest=parent.join(name);available(&dest)?;
@@ -102,7 +143,7 @@ fn backup_inner(folder:&Path,password:&[u8],finalize:bool,mut interaction:Option
         if session.verify(&mut output)?!=expected{return Err(invalid("Bản mã hóa không khớp"));}
         if interaction.is_some(){crate::conflicts::recheck(folder)?;}
         win_fs::rename_held(&output,&dest)?;
-        marker.complete()?;Ok(dest.clone())
+        marker.complete()?;Ok(PreparedLock{path:dest.clone(),session,expected})
     })();result.map_err(|e:io::Error|io::Error::new(e.kind(),format!("{e}; nếu tồn tại, bản mã tạm: {}. Dữ liệu nguồn không bị xóa.",tmp.display())))
 }
 // Bounded in-memory pipe. No plaintext TAR file is written. Errors on the
@@ -136,8 +177,27 @@ fn parse_pax(b:&[u8])->io::Result<Pax>{
     }Ok(p)
 }
 fn padding<R:Read>(input:&mut R,size:u64)->io::Result<()> {let mut b=[0u8;512];let n=((512-size%512)%512)as usize;input.read_exact(&mut b[..n])?;if b[..n].iter().any(|x|*x!=0){return Err(invalid("TAR padding không hợp lệ"));}Ok(())}
+// Python parity: bounded small-file batches, with per-file durable flushes
+// retained. Large files stream directly; no extra plaintext archive on disk.
+type RestoreJob=(PathBuf,Zeroizing<Vec<u8>>,Option<SystemTime>);
+fn write_restored_file(path:&Path)->io::Result<File>{
+    let mut opts=OpenOptions::new();opts.create_new(true).read(true).write(true);
+    #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;opts.share_mode(1).custom_flags(0x00200000);}
+    opts.open(path)
+}
+fn flush_restore(jobs:&mut Vec<RestoreJob>)->io::Result<()>{
+    if jobs.is_empty(){return Ok(());}
+    let workers=std::thread::available_parallelism().map(|n|n.get()).unwrap_or(2).clamp(1,8);
+    let chunk=jobs.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope|->io::Result<()>{
+        let mut tasks=Vec::new();for batch in jobs.chunks(chunk){tasks.push(scope.spawn(move||->io::Result<()>{
+            for (path,data,mtime) in batch{let mut f=write_restored_file(path)?;f.write_all(data)?;if let Some(t)=mtime{f.set_modified(*t)?;}f.sync_all()?;}Ok(())
+        }));}
+        for task in tasks{task.join().map_err(|_|invalid("Worker khôi phục bị gián đoạn"))??;}Ok(())
+    })?;jobs.clear();Ok(())
+}
 fn extract<R:Read>(input:&mut R,stage:&Path,write_disk:bool)->io::Result<Extracted>{
-    let mut out=Extracted::default();let mut pins=Vec::new();let mut seen=std::collections::BTreeSet::new();let mut sum=0u64;let mut pax:Option<Pax>=None;let mut directory_times=Vec::new();
+    let mut out=Extracted::default();let mut pins=Vec::new();let mut seen=std::collections::BTreeSet::new();let mut sum=0u64;let mut pax:Option<Pax>=None;let mut directory_times=Vec::new();let mut jobs:Vec<RestoreJob>=Vec::new();let mut batch_bytes=0usize;
     loop{let mut raw=[0u8;512];input.read_exact(&mut raw)?;
         if raw.iter().all(|b|*b==0){if pax.is_some(){return Err(invalid("PAX thiếu mục dữ liệu"));}input.read_exact(&mut raw)?;if raw.iter().any(|b|*b!=0){return Err(invalid("TAR thiếu kết thúc"));}let mut tail=Zeroizing::new(vec![0u8;64*1024]);loop{let n=input.read(&mut tail)?;if n==0{break;}if tail[..n].iter().any(|b|*b!=0){return Err(invalid("Dữ liệu thừa sau TAR"));}}break;}
         let header=tar::Header::from_byte_slice(&raw);let sum_header=raw[..148].iter().chain(raw[156..].iter()).map(|x|*x as u32).sum::<u32>()+8*32;
@@ -156,11 +216,17 @@ fn extract<R:Read>(input:&mut R,stage:&Path,write_disk:bool)->io::Result<Extract
         if out.dirs.contains_key(&file_key)||out.dirs.len()+out.files.len()>=MAX_ENTRIES||!out.file_keys.insert(file_key){return Err(invalid("Xung đột tên hoặc quá nhiều mục TAR"));}
         let mut r=HashingReader{r:(&mut *input).take(size),h:Hasher::new(MessageDigest::sha256()).map_err(crypt)?};
         let count=if write_disk{
-            let path=parent.join(parts[parts.len()-1]);let mut opts=OpenOptions::new();opts.create_new(true).read(true).write(true);
-            #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;opts.share_mode(1).custom_flags(0x00200000);}
-            let mut f=opts.open(&path)?;let count=io::copy(&mut r,&mut f)?;
-            if count!=size{return Err(invalid("TAR bị cắt ngắn"));}
-            if let Some(t)=mtime{f.set_modified(t)?;}f.sync_all()?;count
+            let path=parent.join(parts[parts.len()-1]);
+            if size<=256*1024{
+                if jobs.len()>=128||batch_bytes+size as usize>16*1024*1024{flush_restore(&mut jobs)?;batch_bytes=0;}
+                let mut data=Zeroizing::new(Vec::with_capacity(size as usize));let count=r.read_to_end(&mut data)? as u64;
+                if count!=size{return Err(invalid("TAR bị cắt ngắn"));}batch_bytes+=data.len();jobs.push((path,data,mtime));count
+            }else{
+                flush_restore(&mut jobs)?;batch_bytes=0;
+                let mut f=write_restored_file(&path)?;let count=io::copy(&mut r,&mut f)?;
+                if count!=size{return Err(invalid("TAR bị cắt ngắn"));}
+                if let Some(t)=mtime{f.set_modified(t)?;}f.sync_all()?;count
+            }
         }else{
             // Read-only verification: no plaintext archive or staging files.
             let mut b=Zeroizing::new(vec![0u8;256*1024]);let mut count=0u64;
@@ -170,6 +236,7 @@ fn extract<R:Read>(input:&mut R,stage:&Path,write_disk:bool)->io::Result<Extract
         let mut hash=[0;32];hash.copy_from_slice(r.h.finish().map_err(crypt)?.as_ref());drop(r);padding(input,size)?;
         out.files.insert(name,hash);
     }
+    flush_restore(&mut jobs)?;
     // Preserve directory timestamps after their children. The root already has
     // a DELETE-access handle, so let the caller apply root time through it.
     directory_times.sort_by_key(|(p,_)|std::cmp::Reverse(p.components().count()));
@@ -178,7 +245,7 @@ fn extract<R:Read>(input:&mut R,stage:&Path,write_disk:bool)->io::Result<Extract
 }
 /// Restore a new sibling directory; retain the original ciphertext permanently.
 pub fn restore_copy(archive:&Path,password:&[u8])->io::Result<PathBuf>{
-    restore_to(archive,password,archive.with_extension(""),true)
+    restore_to(archive,password,archive.with_extension(""),true).map(|v|v.path)
 }
 /// Recover to a new randomly named sibling, even if the original source is
 /// incomplete or its journal blocks normal restoration. Keep every old copy.
@@ -186,9 +253,15 @@ pub fn restore_recovery_copy(archive:&Path,password:&[u8])->io::Result<PathBuf>{
     check_absolute(archive)?;
     let parent=archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?;
     let dest=random_name(parent,"FileLock-recovered-")?;
-    restore_to(archive,password,dest,false)
+    restore_to(archive,password,dest,false).map(|v|v.path)
 }
-fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool)->io::Result<PathBuf>{
+pub struct PreparedRestore{path:PathBuf,archive:PathBuf,session:crypto::ArchiveSession,expected:crypto::Verified,manifest:Extracted}
+impl PreparedRestore{
+    pub fn path(&self)->&Path{&self.path}
+    pub fn finish(self)->io::Result<()>{finalize_unlock_inner(&self.archive,&[],Some((self.session,self.expected,self.manifest)))}
+}
+pub fn prepare_restore(archive:&Path,password:&[u8])->io::Result<PreparedRestore>{restore_to(archive,password,archive.with_extension(""),true)}
+fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool)->io::Result<PreparedRestore>{
     check_absolute(archive)?;if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}let parent=archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?;let _parents=win_fs::pin_parents(parent)?;let mut input=win_fs::pin(archive,false)?;
     check_absolute(&dest)?;if dest.parent()!=Some(parent){return Err(invalid("Đích phục hồi phải cùng thư mục cha"));}
     available(&dest)?;win_fs::guard_user_data(&dest)?;win_fs::guard_user_data(archive)?;let mut session=crypto::ArchiveSession::open(&mut input,password)?;let expected=session.verify(&mut input)?;
@@ -216,8 +289,8 @@ fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool)->io::Result<
             if decrypted?!=expected{return Err(invalid("Bản mã đã thay đổi"));}Ok(parsed)
         })?;
         let actual=scan_root(&stage,Some(&held))?;let files:BTreeMap<_,_>=actual.iter().filter_map(|(n,e)|e.digest.map(|d|(n.clone(),d))).collect();let dirs:std::collections::BTreeSet<_>=actual.iter().filter(|(n,e)|!n.is_empty()&&e.dir).map(|(n,_)|n.clone()).collect();
-        if files!=extracted.files||dirs!=extracted.dirs.into_values().collect::<std::collections::BTreeSet<_>>(){return Err(invalid("Thư mục khôi phục không khớp"));}
-        if let Some(t)=extracted.root_time{held.set_modified(t)?;}win_fs::rename_held(&held,&dest)?;marker.complete()?;Ok(dest.clone())
+        if files!=extracted.files||dirs!=extracted.dirs.values().cloned().collect::<std::collections::BTreeSet<_>>(){return Err(invalid("Thư mục khôi phục không khớp"));}
+        if let Some(t)=extracted.root_time{held.set_modified(t)?;}win_fs::rename_held(&held,&dest)?;marker.complete()?;Ok(PreparedRestore{path:dest.clone(),archive:archive.to_owned(),session,expected,manifest:extracted})
     })();result.map_err(|e:io::Error|io::Error::new(e.kind(),format!("{e}; nếu tồn tại, vùng khôi phục riêng: {}. Giữ nguyên tệp .lock.",stage.display())))
 }
 
@@ -262,7 +335,8 @@ pub fn finalize_lock_verified(archive:&Path,password:&[u8])->io::Result<()>{
 }
 /// Complete a lock and retain the exact already-authenticated archive handle.
 /// No reopen, additional Argon2id call or interval without a session guard.
-pub fn finalize_lock_guarded(archive:&Path,password:&[u8])->io::Result<crate::archive_guard::ArchiveGuard>{
+pub fn finalize_lock_guarded(archive:&Path,password:&[u8])->io::Result<crate::archive_guard::ArchiveGuard>{finalize_lock_inner(archive,password,None)}
+fn finalize_lock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::ArchiveSession,crypto::Verified)>)->io::Result<crate::archive_guard::ArchiveGuard>{
     check_absolute(archive)?;
     if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}
     let source=archive.with_extension("");check_absolute(&source)?;
@@ -272,17 +346,10 @@ pub fn finalize_lock_guarded(archive:&Path,password:&[u8])->io::Result<crate::ar
     if existing.as_ref().is_some_and(|j|!matches!(j.action(),"finalize-lock"|"backup-copy"|"restore-copy")){return Err(invalid("Journal không phải giao dịch có thể hoàn tất khóa"));}
     let resume=existing.as_ref().is_some_and(|j|j.action()=="finalize-lock");
     let mut input=win_fs::pin(archive,false)?;
-    let mut session=crypto::ArchiveSession::open(&mut input,password)?;let expected=session.verify(&mut input)?;
-    let (tx,rx)=mpsc::sync_channel(2);
-    let manifest=std::thread::scope(|scope|->io::Result<Extracted>{
-        let input_ref=&mut input;
-        let session_ref=&mut session;
-        let producer=scope.spawn(move||session_ref.decrypt(input_ref,&mut Sender(tx)));
-        let mut reader=Receiver{rx,b:Zeroizing::new(Vec::new()),pos:0};
-        let parsed=extract(&mut reader,&source,false);drop(reader);
-        let decoded=producer.join().map_err(|_|invalid("Tiến trình giải mã bị gián đoạn"))?;
-        let parsed=parsed?;if decoded?!=expected{return Err(invalid("Bản mã đã thay đổi"));}Ok(parsed)
-    })?;
+    let (mut session,expected)=match prepared{Some((session,expected))=>(session,Some(expected)),None=>(crypto::ArchiveSession::open(&mut input,password)?,None)};
+    // Read-only TAR manifest pass authenticates every frame and terminal EOF.
+    let (manifest,actual)=read_manifest(&mut input,&mut session,&source)?;
+    if expected.is_some_and(|v|v!=actual){return Err(invalid("Bản mã đã thay đổi"));}
     win_fs::guard_user_data(&source)?;win_fs::guard_user_data(archive)?;
     let mut held=match fs::symlink_metadata(&source){
         Err(e)if e.kind()==io::ErrorKind::NotFound&&resume=>Vec::new(),
@@ -369,10 +436,22 @@ fn verified_tree(source:&Path,manifest:&Extracted,remove:bool,allow_subset:bool)
 }
 
 
+fn read_manifest(input:&mut File,session:&mut crypto::ArchiveSession,source:&Path)->io::Result<(Extracted,crypto::Verified)>{
+    let (tx,rx)=mpsc::sync_channel(2);
+    std::thread::scope(|scope|->io::Result<(Extracted,crypto::Verified)>{
+        let producer=scope.spawn(move||session.decrypt(input,&mut Sender(tx)));
+        let mut reader=Receiver{rx,b:Zeroizing::new(Vec::new()),pos:0};
+        let parsed=extract(&mut reader,source,false);drop(reader);
+        let decoded=producer.join().map_err(|_|invalid("Tiến trình giải mã bị gián đoạn"))?;
+        Ok((parsed?,decoded?))
+    })
+}
+
 /// Unlock finalization after a verified restore. Never deletes
 /// source files. The selected archive is held exclusively until removed;
 /// every restored entry is pinned and hashed before the deletion.
-pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{
+pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{finalize_unlock_inner(archive,password,None)}
+fn finalize_unlock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::ArchiveSession,crypto::Verified,Extracted)>)->io::Result<()>{
     check_absolute(archive)?;
     if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}
     let source=archive.with_extension("");check_absolute(&source)?;
@@ -380,17 +459,15 @@ pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{
     let existing=Journal::open_completed_candidate(&source,archive)?;
     if existing.as_ref().is_some_and(|j|!matches!(j.action(),"finalize-unlock"|"backup-copy"|"restore-copy"|"finalize-lock")){return Err(invalid("Journal không phù hợp để hoàn tất mở khóa"));}
     let mut input=win_fs::pin_exclusive_read(archive)?;
-    let mut session=crypto::ArchiveSession::open(&mut input,password)?;let expected=session.verify(&mut input)?;
-    let (tx,rx)=mpsc::sync_channel(2);
-    let manifest=std::thread::scope(|scope|->io::Result<Extracted>{
-        let input_ref=&mut input;
-        let session_ref=&mut session;
-        let producer=scope.spawn(move||session_ref.decrypt(input_ref,&mut Sender(tx)));
-        let mut reader=Receiver{rx,b:Zeroizing::new(Vec::new()),pos:0};
-        let parsed=extract(&mut reader,&source,false);drop(reader);
-        let decoded=producer.join().map_err(|_|invalid("Tiến trình giải mã bị gián đoạn"))?;
-        let parsed=parsed?;if decoded?!=expected{return Err(invalid("Bản mã đã thay đổi"));}Ok(parsed)
-    })?;
+    let (mut session,expected,manifest)=match prepared{
+        Some((mut session,expected,manifest))=>{
+            // The prior restore published verified plaintext. Reopen and
+            // authenticate again before changing ACLs; keep the same DEK.
+            if session.verify(&mut input)?!=expected{return Err(invalid("Bản mã đã thay đổi"));}
+            (session,expected,manifest)
+        },
+        None=>{let mut session=crypto::ArchiveSession::open(&mut input,password)?;let (manifest,expected)=read_manifest(&mut input,&mut session,&source)?;(session,expected,manifest)}
+    };
     win_fs::guard_user_data(&source)?;win_fs::guard_user_data(archive)?;
     let _held=verified_tree(&source,&manifest,false,false)?;
     let marker=match existing{
