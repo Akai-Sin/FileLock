@@ -21,6 +21,48 @@ pub fn pin_parents(path:&Path)->io::Result<Vec<File>>{
     let mut dirs:Vec<_>=path.ancestors().filter(|p|!p.as_os_str().is_empty()).collect();dirs.reverse();
     dirs.into_iter().map(|p|pin_inner(p,true,false)).collect()
 }
+// Conservative protected-location policy inherited from the Python app.
+// This is an accidental-use safeguard, not a privilege/security boundary.
+#[cfg(windows)]
+pub(crate) fn guard_user_data(path:&Path)->io::Result<()>{
+    use std::{env,fs,path::PathBuf};
+    fn canonical(p:&Path)->io::Result<PathBuf>{
+        match fs::canonicalize(p){
+            Ok(p)=>Ok(p),
+            Err(e)if e.kind()==io::ErrorKind::NotFound=>{
+                let parent=p.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?;
+                let name=p.file_name().ok_or_else(||invalid("Thiếu tên thư mục"))?;
+                Ok(fs::canonicalize(parent)?.join(name))
+            },
+            Err(e)=>Err(e)
+        }
+    }
+    fn normalized(p:&Path)->PathBuf{
+        // canonicalize returns verbatim DOS paths, including actual names
+        // for ordinary aliases. Case folding is deliberately conservative.
+        PathBuf::from(p.as_os_str().to_string_lossy().to_lowercase())
+    }
+    if !path.is_absolute()||path.file_name().is_none(){return Err(invalid("Không thao tác trên toàn bộ ổ đĩa"));}
+    let target=normalized(&canonical(path)?);
+    let mut protected:Vec<(PathBuf,bool)>=Vec::new();
+    for var in ["SystemRoot","ProgramFiles","ProgramFiles(x86)","ProgramW6432","ProgramData"]{
+        if let Some(p)=env::var_os(var){protected.push((PathBuf::from(p),true));}
+    }
+    if let Some(p)=env::var_os("USERPROFILE"){protected.push((PathBuf::from(p),false));}
+    if let Some(p)=env::var_os("LOCALAPPDATA"){
+        let p=PathBuf::from(p);
+        protected.push((p.join("FileLock-Rust-passwords"),true));
+        protected.push((p.join("FileLock"),true));
+    }
+    let exe=env::current_exe()?;
+    if let Some(p)=exe.parent(){protected.push((p.to_path_buf(),true));}
+    for (path,children) in protected{
+        let actual=match canonical(&path){Ok(p)=>normalized(&p),Err(e)if e.kind()==io::ErrorKind::NotFound=>continue,Err(e)=>return Err(e)};
+        if actual.starts_with(&target)||(children&&target.starts_with(&actual)){
+            return Err(invalid("Không thao tác trên thư mục hệ thống, ứng dụng, cấu hình FileLock hoặc toàn bộ hồ sơ Windows"));
+        }
+    }Ok(())
+}
 pub fn rename_held(f:&File,dest:&Path)->io::Result<()> {
     #[cfg(windows)] {win::rename_held(f,dest)}
     #[cfg(not(windows))] {let _=(f,dest);Err(io::Error::new(io::ErrorKind::Unsupported,"Chỉ hỗ trợ publish trên Windows"))}
@@ -137,4 +179,22 @@ pub fn private_dir(path:&Path)->io::Result<File>{
         let mut control=0;let mut revision=0;if owner.is_null()||EqualSid(owner,sid)==0||GetSecurityDescriptorControl(desc.0,&mut control,&mut revision)==0||control&0x1000==0||acl_bytes(expected)?!=acl_bytes(actual)?{return Err(invalid("Không xác nhận được DACL riêng"));}
         Ok(f)
     }}
+}
+
+
+#[cfg(all(test,windows))]
+mod protected_tests{
+    use super::*;
+    #[test]fn rejects_protected_locations(){
+        if let Some(p)=std::env::var_os("SystemRoot"){
+            let p=std::path::PathBuf::from(p);
+            assert!(guard_user_data(&p).is_err());
+            assert!(guard_user_data(&p.join("System32")).is_err());
+        }
+        if let Some(p)=std::env::var_os("USERPROFILE"){
+            assert!(guard_user_data(Path::new(&p)).is_err());
+        }
+        let exe=std::env::current_exe().unwrap();
+        assert!(guard_user_data(exe.parent().unwrap()).is_err());
+    }
 }

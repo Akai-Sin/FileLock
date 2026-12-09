@@ -90,7 +90,7 @@ fn profile_name(n:&str)->bool{
     matches!(n,"Default"|"Guest Profile"|"System Profile")||n.strip_prefix("Profile ").is_some_and(|s|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_digit()))
 }
 fn cache_scope(profile:&Path)->io::Result<(Vec<PathBuf>,Vec<File>)>{
-    let (args,mut pins)=profile_args(profile)?;
+    let (args,mut pins)=profile_args(profile)?;win_fs::guard_user_data(profile)?;
     let mut targets=Vec::new();
     if args.len()==2{
         for n in PROFILE_CACHES{targets.push(profile.join(n));}

@@ -54,7 +54,7 @@ fn write_tar<W:Write>(root:&Path,entries:&BTreeMap<String,Entry>,out:W)->io::Res
 }
 /// Creates sibling `folder.lock`, keeping the complete source untouched.
 pub fn backup(folder:&Path,password:&[u8])->io::Result<PathBuf>{
-    check_absolute(folder)?;let parent=folder.parent().ok_or_else(||invalid("Không hỗ trợ thư mục gốc"))?;let _parents=win_fs::pin_parents(parent)?;let _root=win_fs::pin(folder,true)?;
+    check_absolute(folder)?;let parent=folder.parent().ok_or_else(||invalid("Không hỗ trợ thư mục gốc"))?;let _parents=win_fs::pin_parents(parent)?;let _root=win_fs::pin(folder,true)?;win_fs::guard_user_data(folder)?;
     let mut name=folder.file_name().ok_or_else(||invalid("Thiếu tên thư mục"))?.to_os_string();name.push(".lock");let dest=parent.join(name);available(&dest)?;journal::check(folder)?;
     let before=scan(folder)?;let tmp=random_name(parent,".lock-backup-")?;let marker=Journal::begin(folder,&dest,&tmp,"backup-copy")?;
     let result=(||{
@@ -154,7 +154,7 @@ pub fn restore_recovery_copy(archive:&Path,password:&[u8])->io::Result<PathBuf>{
 fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool)->io::Result<PathBuf>{
     check_absolute(archive)?;if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}let parent=archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?;let _parents=win_fs::pin_parents(parent)?;let mut input=win_fs::pin(archive,false)?;
     check_absolute(&dest)?;if dest.parent()!=Some(parent){return Err(invalid("Đích phục hồi phải cùng thư mục cha"));}
-    available(&dest)?;let expected=crypto::authenticate(&mut input,password)?;
+    available(&dest)?;win_fs::guard_user_data(&dest)?;win_fs::guard_user_data(archive)?;let expected=crypto::authenticate(&mut input,password)?;
     // An interrupted restore can be retried only from authenticated ciphertext
     // and with the final destination still absent. Preserve the old marker and
     // all previous staging data; never reuse untrusted journal paths.
@@ -235,6 +235,7 @@ pub fn finalize_lock_verified(archive:&Path,password:&[u8])->io::Result<()>{
         let decoded=producer.join().map_err(|_|invalid("Tiến trình giải mã bị gián đoạn"))?;
         let parsed=parsed?;if decoded?!=expected{return Err(invalid("Bản mã đã thay đổi"));}Ok(parsed)
     })?;
+    win_fs::guard_user_data(&source)?;win_fs::guard_user_data(archive)?;
     let mut held=verified_tree(&source,&manifest,true)?;
     // Ensure archive remains authenticated and held, and create a durable
     // marker before the first irreversible removal. No path-based recursive
@@ -312,6 +313,7 @@ pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{
         let decoded=producer.join().map_err(|_|invalid("Tiến trình giải mã bị gián đoạn"))?;
         let parsed=parsed?;if decoded?!=expected{return Err(invalid("Bản mã đã thay đổi"));}Ok(parsed)
     })?;
+    win_fs::guard_user_data(&source)?;win_fs::guard_user_data(archive)?;
     let _held=verified_tree(&source,&manifest,false)?;
     let marker=Journal::begin(&source,archive,archive,"finalize-unlock")?;
     win_fs::remove_verified_entry(&input,false)?;
