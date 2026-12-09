@@ -125,3 +125,7 @@ Nguồn chuẩn: `legacy/FileLock-legacy.zip` (bản Tkinter + WinUI đang có).
 - Resume backup khi chưa publish archive: giữ nguyên stage mã hóa và đổi tên journal cũ vào lịch sử. Khi hai bản tồn tại với journal backup/restore, chỉ chuyển sang finalizer sau khi kiểm tra đầy đủ; partial lock chỉ tiếp tục từ journal finalize-lock. Unlock từ journal finalize-lock yêu cầu toàn bộ nguồn khớp, không cho phép subset. Bỏ handle bảo vệ của đường dẫn alias khi mở khóa. Cập nhật cảnh báo bộ cài theo chức năng hiện tại. Chưa xác minh runtime Windows.
 
 - Khôi phục hành vi Chrome Profile: nhận diện giao nhau bằng component đường dẫn, yêu cầu đóng toàn bộ Chrome trước backup và trước finalizer, không kill. Xác nhận ACL riêng được tự chấp thuận riêng cho Chrome Profile (không hiện cảnh báo ACL bổ sung); thao tác khóa vẫn có xác nhận chính. Với thư mục khác, thông báo rõ không bảo toàn ACL tùy chỉnh/quyền chia sẻ/toàn bộ metadata NTFS. Đây không phải cơ chế khóa tiến trình Chrome trong suốt giao dịch; tiến trình có thể khởi động lại, các handle vẫn phải kiểm tra xung đột.
+
+## Chính sách ACL mới nhất
+
+- Theo yêu cầu, tự động chấp thuận ACL cho mọi file/thư mục thuộc giao dịch FileLock, không riêng Chrome Profile. Bỏ phần xác nhận/cảnh báo ACL bổ sung ở popup; chuyển thông tin ACL vào nhật ký và tài liệu. Giữ xác nhận khóa/mở khóa chính, kiểm tra quyền và toàn vẹn. Không tự nâng quyền, không thay đổi ACL của file ngoài phạm vi giao dịch. Chrome vẫn có kiểm tra tiến trình riêng. Chính sách này thay thế ngoại lệ Chrome ở các mục trước.

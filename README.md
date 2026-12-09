@@ -9,3 +9,5 @@ Development build: functionality is enabled for evaluation; not independently ve
 - Previous Python source: `legacy/FileLock-legacy.zip`.
 
 Development binaries are uploaded before acceptance tests run, so a failed test does not hide a successfully built artifact. Manual release publication still requires successful tests and a reviewed lockfile.
+
+ACL consent is automatic for all data selected for FileLock lock/unlock, including Chrome profiles. Operation confirmation and access checks remain. Restored folders use private ACLs; custom original NTFS ACLs are not preserved. No elevation or unrelated ACL changes are attempted.

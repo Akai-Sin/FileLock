@@ -153,10 +153,10 @@ impl App{
         }else{false};
         if finalize{
             let prompt=if id==LOCK&&existing_archive{"Archive đã tồn tại. Tiếp tục khóa bằng cách xác thực archive và đối chiếu các mục nguồn còn lại. Chỉ xóa mục đã xác minh; nếu không có journal khóa, phải khớp toàn bộ. Tiếp tục?"}else if id==LOCK{"Tạo archive, đối chiếu nội dung rồi xóa các mục nguồn đã xác minh. Có thể cần phục hồi riêng nếu gián đoạn. Tiếp tục?"}else{"Khôi phục và đối chiếu rồi xóa archive đã xác thực. Có bản sao độc lập trước khi tiếp tục?"};
-            let prompt=if id==LOCK&&!chrome_lock{
-                format!("{prompt}\n\nBản khôi phục dùng quyền riêng của tài khoản hiện tại và SYSTEM; không giữ ACL tùy chỉnh, quyền chia sẻ hoặc toàn bộ metadata NTFS.")
-            }else{prompt.to_owned()};
-            if MessageBoxW(self.hwnd,wide(&prompt).as_ptr(),wide("FileLock — xác nhận thao tác").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
+            if MessageBoxW(self.hwnd,wide(prompt).as_ptr(),wide("FileLock — xác nhận thao tác").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
+            // ACL consent is automatic for every selected lock target, not
+            // only Chrome. The explicit operation confirmation remains.
+            self.log("ACL: tự động chấp thuận quyền riêng cho dữ liệu được FileLock xử lý; không khôi phục ACL tùy chỉnh cũ.");
             if id==UNLOCK{
                 // Drop only handles for this archive, including paths selected
                 // earlier through a different spelling of the same file.
@@ -188,7 +188,7 @@ impl App{
                             Err(e)=>format!("Không lưu được mật khẩu: {e}")
                         };
                         if finalize{if chrome_lock{chrome::ensure_profile_closed_for_lock(&p,&profile)?;}folder::finalize_lock_verified(&v,&pwd)?;}
-                        let msg=format!("{}: {}. {saved}{}",if finalize{"Đã khóa thư mục"}else{"Đã tạo bản mã hóa; thư mục nguồn vẫn còn"},v.display(),if chrome_lock{" Chrome Profile: tự chấp thuận ACL riêng; không giữ ACL tùy chỉnh."}else{""});
+                        let msg=format!("{}: {}. {saved}{}",if finalize{"Đã khóa thư mục"}else{"Đã tạo bản mã hóa; thư mục nguồn vẫn còn"},v.display(),if finalize{" ACL: tự động xử lý."}else{""});
                         (v,msg)
                     },
                     UNLOCK=>{
