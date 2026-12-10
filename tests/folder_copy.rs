@@ -273,3 +273,26 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     assert_eq!(fs::read(src.join("old")).unwrap(),b"existing");
     assert_eq!(fs::read(src.join("new")).unwrap(),b"keep this");
 }
+
+#[test]fn streaming_restore_rejects_bad_terminal_tag_without_publication(){
+    let t=Fixture::new();let src=t.path().join("late-corruption");fs::create_dir(&src).unwrap();
+    fs::write(src.join("first"),vec![0x5a;5*1024*1024]).unwrap();
+    fs::write(src.join("second"),b"original").unwrap();
+    let tx=filelock::folder::prepare_lock_interactive(&src,PW,&mut |_|false,&mut |_|{}).unwrap();
+    let archive=tx.path().to_owned();
+    // Non-destructive backup was published; remove the test source only.
+    drop(tx);fs::remove_dir_all(&src).unwrap();
+    let mut bytes=fs::read(&archive).unwrap();let last=bytes.len()-1;bytes[last]^=1;fs::write(&archive,&bytes).unwrap();
+    assert!(filelock::folder::prepare_restore(&archive,PW).is_err());
+    assert!(!src.exists());assert_eq!(fs::read(&archive).unwrap(),bytes);
+    assert!(t.path().join("late-corruption.lock-journal").exists());
+}
+#[test]fn streaming_restore_wrong_password_does_not_create_staging_or_journal(){
+    let t=Fixture::new();let src=t.path().join("wrong-password-stream");fs::create_dir(&src).unwrap();
+    fs::write(src.join("data"),b"original").unwrap();let archive=backup(&src,PW).unwrap();
+    fs::remove_dir_all(&src).unwrap();
+    assert!(filelock::folder::prepare_restore(&archive,b"incorrect password").is_err());
+    assert!(!src.exists());assert!(archive.is_file());
+    assert!(!t.path().join("wrong-password-stream.lock-journal").exists());
+    assert!(!fs::read_dir(t.path()).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".lock-restore-")));
+}
