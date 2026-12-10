@@ -488,16 +488,20 @@ fn verified_tree(source:&Path,manifest:&Extracted,remove:bool,allow_subset:bool,
     if (!allow_subset&&held.len()!=manifest.files.len()+expected_dirs.len()+1)||!held.first().is_some_and(|(_,dir,_)|*dir){
         return Err(invalid("Thiếu mục nguồn so với archive"));
     }
-    // Hash in bounded parallel waves with all original handles held; no
-    // additional file openings or deletion occurs in these workers.
-    let workers=std::thread::available_parallelism().map(|n|n.get()).unwrap_or(1).clamp(1,16);
-    let chunk=held.len().div_ceil(workers).max(1);
+    // Distribute individual pinned files dynamically instead of assigning
+    // contiguous path ranges to workers (large files may cluster by folder).
+    // All original handles remain live throughout hashing and removal.
+    let workers=io_workers().min(held.len().max(1));
     let files=&manifest.files;
+    let queue=std::sync::Mutex::new(held.iter_mut());
     std::thread::scope(|scope|->io::Result<()>{
         let mut tasks=Vec::new();
-        for entries in held.chunks_mut(chunk){
+        for _ in 0..workers{
+            let queue=&queue;
             tasks.push(scope.spawn(move||->io::Result<()>{
-                for (name,dir,f) in entries{
+                loop{
+                    let next={queue.lock().map_err(|_|invalid("Hàng đợi SHA-256 bị gián đoạn"))?.next()};
+                    let Some((name,dir,f))=next else{break;};
                     if *dir{continue;}
                     let before=f.metadata()?;let hash=hash_reader(f)?;let after=f.metadata()?;
                     if before.len()!=after.len()||before.modified()?!=after.modified()?||files.get(name.as_str())!=Some(&hash){
@@ -512,6 +516,7 @@ fn verified_tree(source:&Path,manifest:&Extracted,remove:bool,allow_subset:bool,
             if result.is_ok(){result=r;}
         }result
     })?;
+    drop(queue);
     Ok(held)
 }
 
