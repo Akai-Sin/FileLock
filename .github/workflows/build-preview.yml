@@ -143,6 +143,10 @@ jobs:
           rem Exercise the production fallback without requiring a separate user.
           set "FILELOCK_FORCE_FILE_FLUSH=1"
           cargo +stable test --release --locked --target x86_64-pc-windows-msvc --test folder_benchmark -- --ignored --nocapture --test-threads=1 || exit /b 1
+          rem Exercise more than 8192 files, including the bounded handle overflow.
+          set "FILELOCK_BENCH_SCALE=2"
+          cargo +stable test --release --locked --target x86_64-pc-windows-msvc --test folder_benchmark -- --ignored --nocapture --test-threads=1 || exit /b 1
+          set "FILELOCK_BENCH_SCALE="
           set "FILELOCK_FORCE_FILE_FLUSH="
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
