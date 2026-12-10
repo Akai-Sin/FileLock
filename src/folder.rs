@@ -245,9 +245,12 @@ impl RestoreDurability{
         file.sync_all()
     }
     fn finish(&self)->io::Result<&'static str>{
+        self.finish_with(|volume|volume.sync_all())
+    }
+    fn finish_with(&self,flush_volume:impl FnOnce(&File)->io::Result<()>)->io::Result<&'static str>{
         let mut pending=self.pending.lock().map_err(|_|invalid("Hàng đợi flush bị gián đoạn"))?;
         if let Some(volume)=&self.volume{
-            if volume.sync_all().is_ok(){pending.clear();return Ok("Volume NTFS");}
+            if flush_volume(volume).is_ok(){pending.clear();return Ok("Volume NTFS");}
         }
         // Preserve all exact handles on fallback; a failure aborts publication.
         let mut files=std::mem::take(&mut *pending);drop(pending);
@@ -256,7 +259,11 @@ impl RestoreDurability{
         std::thread::scope(|scope|->io::Result<()>{
             let mut tasks=Vec::new();
             for part in files.chunks_mut(chunk){tasks.push(scope.spawn(move||->io::Result<()>{for file in part{file.sync_all()?;}Ok(())}));}
-            for task in tasks{task.join().map_err(|_|invalid("Worker flush bị gián đoạn"))??;}Ok(())
+            let mut result=Ok(());
+            for task in tasks{
+                let r=task.join().map_err(|_|invalid("Worker flush bị gián đoạn")).and_then(|r|r);
+                if result.is_ok(){result=r;}
+            }result
         })?;
         Ok("Từng tệp")
     }
@@ -634,8 +641,9 @@ fn finalize_unlock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::A
     let id=crate::archive_acl::identity(&input)?;
     crate::archive_acl::unprotect(archive,&input)?;
     drop(input);
-    // Reopen for exact-handle deletion and verify identity AND authenticated
-    // content again. Never delete a replacement encountered in the gap.
+    // Reopen for exact-handle deletion and verify identity AND the entire
+    // previously authenticated ciphertext digest (legacy: full authentication).
+    // Never delete a replacement encountered in the gap.
     let mut input=win_fs::pin_for_verified_removal(archive,false)?;
     if crate::archive_acl::identity(&input)?!=id||!session.verify_unchanged(&mut input,&expected)?{
         return Err(invalid("Archive đã thay đổi sau khi bỏ bảo vệ; giữ journal"));
@@ -663,6 +671,22 @@ mod finalization_limits{
         pool.send((existing.clone(),Zeroizing::new(b"replacement".to_vec()),None)).unwrap();
         assert!(pool.join().is_err());assert_eq!(fs::read(&existing).unwrap(),b"original");
         fs::remove_file(existing).unwrap();fs::remove_dir(dir).unwrap();
+    }
+    #[test]fn volume_flush_failure_falls_back_to_each_retained_file(){
+        let dir=random_name(&std::env::temp_dir(),"filelock-flush-test-").unwrap();fs::create_dir(&dir).unwrap();
+        let sentinel=dir.join("sentinel");
+        let volume=File::create(&sentinel).unwrap();
+        let durability=RestoreDurability::new(Some(volume));
+        for i in 0..12{
+            let path=dir.join(format!("file-{i}"));let mut file=write_restored_file(&path).unwrap();
+            file.write_all(b"restore-data").unwrap();durability.commit(file).unwrap();
+        }
+        assert_eq!(durability.pending.lock().unwrap().len(),12);
+        assert_eq!(durability.finish_with(|_|Err(io::Error::other("simulated volume flush failure"))).unwrap(),"Từng tệp");
+        assert!(durability.pending.lock().unwrap().is_empty());
+        drop(durability);
+        for i in 0..12{assert_eq!(fs::read(dir.join(format!("file-{i}"))).unwrap(),b"restore-data");}
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]fn handle_budget_boundaries(){
         assert!(check_finalize_count(8193).is_ok());
