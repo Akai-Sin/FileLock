@@ -9,6 +9,11 @@ fn main() {
     println!("cargo:rustc-link-arg-bin=FileLock={}", out.display());
     if env::var_os("CARGO_FEATURE_NATIVE_INSTALLER").is_some() {
         println!("cargo:rerun-if-changed=dist/FileLock.exe");
-        println!("cargo:rustc-link-arg-bin=FileLock-Setup={}", out.display());
+        println!("cargo:rerun-if-changed=installer/native.rc");
+        println!("cargo:rerun-if-changed=installer/native.manifest");
+        let setup_res = out.with_file_name("FileLockSetup.res");
+        let status = Command::new("rc.exe").arg("/nologo").arg("/fo").arg(&setup_res).arg("installer/native.rc").status().expect("Compile setup resources");
+        assert!(status.success(), "Setup resource compilation failed");
+        println!("cargo:rustc-link-arg-bin=FileLock-Setup={}", setup_res.display());
     }
 }
