@@ -216,15 +216,14 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     assert!(tx.finish().is_err());assert!(archive.exists());assert_eq!(fs::read(src.join("a")).unwrap(),b"changed again");
 }
 
-#[test]fn new_folder_archive_uses_original_python_format(){
-    let t=Fixture::new();let src=t.path().join("python-format");fs::create_dir(&src).unwrap();
+#[test]fn new_folder_archive_uses_native_rust_format(){
+    let t=Fixture::new();let src=t.path().join("native-format");fs::create_dir(&src).unwrap();
     fs::write(src.join("data"),b"original").unwrap();let archive=backup(&src,PW).unwrap();
-    let bytes=fs::read(&archive).unwrap();assert_eq!(&bytes[..10],filelock::crypto::PYTHON_MAGIC);
-    let mut key=[0u8;32];openssl::pkcs5::scrypt(PW,&bytes[10..26],1<<17,8,1,256*1024*1024,&mut key).unwrap();
-    let plain=openssl::symm::decrypt_aead(openssl::symm::Cipher::aes_256_gcm(),&key,Some(&bytes[26..38]),&bytes[..38],&bytes[38..bytes.len()-16],&bytes[bytes.len()-16..]).unwrap();
-    let mut tar=tar::Archive::new(Cursor::new(plain));let mut found=false;
-    for e in tar.entries().unwrap(){let mut e=e.unwrap();if e.path().unwrap().as_ref()==Path::new("data"){let mut data=Vec::new();std::io::Read::read_to_end(&mut e,&mut data).unwrap();assert_eq!(data,b"original");found=true;}}
-    assert!(found);
+    let bytes=fs::read(&archive).unwrap();assert_eq!(&bytes[..10],filelock::crypto::MAGIC);
+    let verified=authenticate_file(&archive,PW).unwrap();assert!(verified.plaintext_bytes>0);
+    let original=src.join("data");assert_eq!(fs::read(&original).unwrap(),b"original");
+    let other=t.path().join("native-copy.lock");fs::write(&other,&bytes).unwrap();
+    let restored=restore_copy(&other,PW).unwrap();assert_eq!(fs::read(restored.join("data")).unwrap(),b"original");
 }
 #[test]fn legacy_recovery_blocks_destructive_operations(){
     let t=Fixture::new();let src=t.path().join("recover");fs::create_dir(&src).unwrap();
