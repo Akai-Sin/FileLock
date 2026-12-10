@@ -140,7 +140,7 @@ pub(crate) fn decrypt_into<R:Read+Seek,W:Write>(input:&mut R,password:&[u8],outp
 }
 // Private transaction-scoped DEK. No global cache, no password persistence,
 // no public API accepting a pre-derived key in place of a password.
-struct V3Session{header:[u8;HEADER],cipher:EpochCipher,authenticated_bytes:Option<([u8;32],u64)>}
+struct V3Session{header:[u8;HEADER],cipher:EpochCipher,authenticated_bytes:Option<([u8;32],u64,[u8;32],u64)>}
 fn read_header<R:Read+Seek>(input:&mut R)->io::Result<([u8;HEADER],u64)>{
     let total=input.seek(SeekFrom::End(0))?;
     input.seek(SeekFrom::Start(0))?;
@@ -183,7 +183,7 @@ impl V3Session{
             if pos!=total{return Err(invalid("Có dữ liệu thừa sau khối kết thúc"));}
             let verified=digest(hash,size)?;
             let mut raw_digest=[0;32];raw_digest.copy_from_slice(raw_hash.finish().map_err(crypto)?.as_ref());
-            self.authenticated_bytes=Some((raw_digest,total));return Ok(verified);
+            self.authenticated_bytes=Some((raw_digest,total,verified.tar_sha256,verified.plaintext_bytes));return Ok(verified);
         }
         hash.update(&buffer[..n]).map_err(crypto)?;output.write_all(&buffer[..n])?;
         buffer[..n].zeroize();index+=1;
@@ -262,7 +262,8 @@ impl ArchiveSession{
     // A failed or incomplete pass cannot authorize this shortcut.
     pub(crate) fn verify_unchanged<R:Read+Seek>(&mut self,input:&mut R,expected:&Verified)->io::Result<bool>{
         if let SessionKind::V3(s)=&self.kind{
-            if let Some((expected_hash,expected_len))=s.authenticated_bytes{
+            if let Some((expected_hash,expected_len,plain_hash,plain_len))=s.authenticated_bytes{
+                if expected.tar_sha256!=plain_hash||expected.plaintext_bytes!=plain_len{return Ok(false);}
                 if input.seek(SeekFrom::End(0))?!=expected_len{return Ok(false);}
                 input.seek(SeekFrom::Start(0))?;
                 let mut h=Hasher::new(MessageDigest::sha256()).map_err(crypto)?;
