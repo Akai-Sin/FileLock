@@ -19,16 +19,16 @@ if errorlevel 1 (
 )
 where rc.exe >nul 2>&1 || (echo Windows SDK resource compiler missing. & goto :fail)
 where link.exe >nul 2>&1 || (echo MSVC linker missing. & goto :fail)
-echo This packages the Rust PREVIEW EXE. No additional installer compiler is required.
+echo This packages the native self-contained Rust setup.
 choice /c YN /n /m "Package the executable from your successful local build? [Y/N] "
 if errorlevel 2 goto :fail
 set "STAGE=dist\.setup-build-%RANDOM%-%RANDOM%"
 mkdir "%STAGE%" || goto :fail
-rc.exe /nologo /fo "%STAGE%\setup.res" assets\FileLock.rc || goto :stagefail
-rustc --edition=2021 --target x86_64-pc-windows-msvc -C opt-level=3 -C lto=thin -C strip=symbols -C "link-arg=%STAGE%\setup.res" installer\setup.rs -o "%STAGE%\FileLock-Setup.exe" || goto :stagefail
+set "RUSTFLAGS=-C target-feature=+crt-static"
+cargo +stable build --release --locked --target x86_64-pc-windows-msvc --features native-installer --bin FileLock-Setup || goto :stagefail
+copy /b "target\x86_64-pc-windows-msvc\release\FileLock-Setup.exe" "%STAGE%\FileLock-Setup.exe" || goto :stagefail
 if exist "dist\FileLock-Setup.exe" goto :stagefail
 move /-Y "%STAGE%\FileLock-Setup.exe" "dist\FileLock-Setup.exe" <nul || goto :stagefail
-del "%STAGE%\setup.res" >nul 2>&1
 rd "%STAGE%" >nul 2>&1
 echo Installer created: dist\FileLock-Setup.exe
 certutil -hashfile "dist\FileLock-Setup.exe" SHA256
