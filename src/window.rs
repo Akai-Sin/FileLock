@@ -21,7 +21,10 @@ unsafe fn set_text(h:HWND,s:&str){SetWindowTextW(h,wide(s).as_ptr());}
 // Windows may choose a different default mask depending on the edit theme.
 const PASSWORD_MASK:usize=b'*' as usize;
 unsafe fn set_password_visibility(h:HWND,visible:bool){
+    let mut start=0u32;let mut end=0u32;
+    SendMessageW(h,EM_GETSEL,(&mut start as *mut u32)as usize,(&mut end as *mut u32)as isize);
     SendMessageW(h,EM_SETPASSWORDCHAR,if visible{0}else{PASSWORD_MASK},0);
+    SendMessageW(h,EM_SETSEL,start as usize,end as isize);
     // Invalidate the entire editor, including its previously painted mask,
     // when the glyph width changes. Native EDIT retains text and selection.
     RedrawWindow(h,null(),null_mut(),RDW_INVALIDATE|RDW_ERASE|RDW_UPDATENOW);
@@ -416,7 +419,7 @@ impl App{
                         let mut prepared=None;
                         let v=if recovery{folder::restore_recovery_copy(&p,&pwd)?}
                             else if finalize&&existing_source{filelock::crypto::authenticate_file(&p,&pwd)?;p.with_extension("")}
-                            else if finalize{let tx=folder::prepare_restore(&p,&pwd)?;let path=tx.path().to_path_buf();prepared=Some(tx);path}
+                            else if finalize{let tx=folder::prepare_restore_interactive(&p,&pwd,&mut report)?;let path=tx.path().to_path_buf();prepared=Some(tx);path}
                             else{folder::restore_copy(&p,&pwd)?};
                         // A recovered copy uses its own folder password record. Never
                         // overwrite the original path's record during a separate recovery.
