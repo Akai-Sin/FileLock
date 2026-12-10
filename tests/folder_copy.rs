@@ -251,3 +251,26 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     assert!(fs::remove_file(&archive).is_err());assert!(fs::OpenOptions::new().write(true).open(&archive).is_err());
     tx.finish().unwrap();assert!(!archive.exists());assert_eq!(fs::read(src.join("data")).unwrap(),b"original");
 }
+
+#[test]fn fast_lock_detects_same_length_same_timestamp_source_change(){
+    let t=Fixture::new();let src=t.path().join("same-metadata");fs::create_dir(&src).unwrap();
+    let file=src.join("data");fs::write(&file,b"original").unwrap();let old=fs::metadata(&file).unwrap().modified().unwrap();
+    let tx=filelock::folder::prepare_lock_interactive(&src,PW,&mut |_|false,&mut |_|{}).unwrap();
+    let archive=tx.path().to_owned();
+    fs::write(&file,b"modified").unwrap();
+    fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(old).unwrap();
+    assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(),old);
+    assert!(tx.finish().is_err());assert!(archive.exists());
+    assert_eq!(fs::read(&file).unwrap(),b"modified");
+    assert!(!t.path().join("same-metadata.lock-recovery").exists());
+}
+#[test]fn fast_lock_detects_new_file_after_preparation(){
+    let t=Fixture::new();let src=t.path().join("new-entry");fs::create_dir(&src).unwrap();
+    fs::write(src.join("old"),b"existing").unwrap();
+    let tx=filelock::folder::prepare_lock_interactive(&src,PW,&mut |_|false,&mut |_|{}).unwrap();
+    let archive=tx.path().to_owned();
+    fs::write(src.join("new"),b"keep this").unwrap();
+    assert!(tx.finish().is_err());assert!(archive.exists());
+    assert_eq!(fs::read(src.join("old")).unwrap(),b"existing");
+    assert_eq!(fs::read(src.join("new")).unwrap(),b"keep this");
+}
