@@ -97,15 +97,15 @@ fn write_tar<W:Write>(root:&Path,entries:&BTreeMap<String,Entry>,out:W)->io::Res
 }
 /// Creates sibling `folder.lock`, keeping the complete source untouched.
 pub fn backup(folder:&Path,password:&[u8])->io::Result<PathBuf>{
-    backup_inner(folder,password,false,None).map(|v|v.path)
+    backup_inner(folder,password,false,false,None).map(|v|v.path)
 }
 /// Full lock preflight: enforce the handle budget before creating a journal
 /// or archive. The finalizer independently checks the actual remaining tree.
 pub fn backup_for_lock(folder:&Path,password:&[u8])->io::Result<PathBuf>{
-    backup_inner(folder,password,true,None).map(|v|v.path)
+    backup_inner(folder,password,true,false,None).map(|v|v.path)
 }
 pub fn backup_interactive(folder:&Path,password:&[u8],finalize:bool,ask:&mut dyn FnMut(crate::conflicts::Prompt)->bool,report:&mut dyn FnMut(&str))->io::Result<PathBuf>{
-    backup_inner(folder,password,finalize,Some((ask,report))).map(|v|v.path)
+    backup_inner(folder,password,finalize,false,Some((ask,report))).map(|v|v.path)
 }
 /// Opaque transaction: reuse the derived key only within this operation.
 pub struct PreparedLock{path:PathBuf,session:crypto::ArchiveSession,expected:crypto::Verified,manifest:Extracted}
@@ -114,9 +114,9 @@ impl PreparedLock{
     pub fn finish(self)->io::Result<crate::archive_guard::ArchiveGuard>{finalize_lock_inner(&self.path,&[],Some((self.session,self.expected,self.manifest)))}
 }
 pub fn prepare_lock_interactive(folder:&Path,password:&[u8],ask:&mut dyn FnMut(crate::conflicts::Prompt)->bool,report:&mut dyn FnMut(&str))->io::Result<PreparedLock>{
-    backup_inner(folder,password,true,Some((ask,report)))
+    backup_inner(folder,password,true,true,Some((ask,report)))
 }
-fn backup_inner(folder:&Path,password:&[u8],finalize:bool,mut interaction:Option<(&mut dyn FnMut(crate::conflicts::Prompt)->bool,&mut dyn FnMut(&str))>)->io::Result<PreparedLock>{
+fn backup_inner(folder:&Path,password:&[u8],finalize:bool,defer_verify:bool,mut interaction:Option<(&mut dyn FnMut(crate::conflicts::Prompt)->bool,&mut dyn FnMut(&str))>)->io::Result<PreparedLock>{
     check_absolute(folder)?;
     if folder.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Đổi tên thư mục để không kết thúc bằng .lock; hậu tố này dành cho archive."));}let parent=folder.parent().ok_or_else(||invalid("Không hỗ trợ thư mục gốc"))?;let _parents=win_fs::pin_parents(parent)?;let _root=win_fs::pin(folder,true)?;win_fs::guard_user_data(folder)?;
     let mut name=folder.file_name().ok_or_else(||invalid("Thiếu tên thư mục"))?.to_os_string();name.push(".lock");let dest=parent.join(name);available(&dest)?;reject_legacy_recovery(folder)?;
@@ -152,7 +152,8 @@ fn backup_inner(folder:&Path,password:&[u8],finalize:bool,mut interaction:Option
         if let Some((_,report))=interaction.as_mut(){report("Đang mã hóa AES-256-GCM (định dạng Python)…");}
         let (expected,mut session)=crypto::encode_python_with_session(&mut output,password,|sink|write_tar(folder,&before,sink))?;output.sync_all()?;
         if scan(folder)?!=before{return Err(invalid("Thư mục thay đổi; giữ nguyên dữ liệu gốc"));}
-        if session.verify(&mut output)?!=expected{return Err(invalid("Bản mã hóa không khớp"));}
+        // Full prepared lock authenticates once on the final held archive before any removal; standalone copies still verify before publication.
+        if !defer_verify&&session.verify(&mut output)?!=expected{return Err(invalid("Bản mã hóa không khớp"));}
         if interaction.is_some(){crate::conflicts::recheck(folder)?;}
         win_fs::rename_held(&output,&dest)?;
         marker.complete()?;Ok(PreparedLock{path:dest.clone(),session,expected,manifest})
@@ -267,10 +268,10 @@ pub fn restore_recovery_copy(archive:&Path,password:&[u8])->io::Result<PathBuf>{
     let dest=random_name(parent,"FileLock-recovered-")?;
     restore_to(archive,password,dest,false).map(|v|v.path)
 }
-pub struct PreparedRestore{path:PathBuf,archive:PathBuf,session:crypto::ArchiveSession,expected:crypto::Verified,manifest:Extracted}
+pub struct PreparedRestore{path:PathBuf,archive:PathBuf,session:crypto::ArchiveSession,expected:crypto::Verified,manifest:Extracted,input:File,parents:Vec<File>}
 impl PreparedRestore{
     pub fn path(&self)->&Path{&self.path}
-    pub fn finish(self)->io::Result<()>{finalize_unlock_inner(&self.archive,&[],Some((self.session,self.expected,self.manifest)))}
+    pub fn finish(self)->io::Result<()>{finalize_unlock_inner(&self.archive,&[],Some((self.session,self.expected,self.manifest,self.input,self.parents)))}
 }
 pub fn prepare_restore(archive:&Path,password:&[u8])->io::Result<PreparedRestore>{restore_to(archive,password,archive.with_extension(""),true)}
 fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool)->io::Result<PreparedRestore>{
@@ -302,7 +303,7 @@ fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool)->io::Result<
         })?;
         let actual=scan_root(&stage,Some(&held))?;let files:BTreeMap<_,_>=actual.iter().filter_map(|(n,e)|e.digest.map(|d|(n.clone(),d))).collect();let dirs:std::collections::BTreeSet<_>=actual.iter().filter(|(n,e)|!n.is_empty()&&e.dir).map(|(n,_)|n.clone()).collect();
         if files!=extracted.files||dirs!=extracted.dirs.values().cloned().collect::<std::collections::BTreeSet<_>>(){return Err(invalid("Thư mục khôi phục không khớp"));}
-        if let Some(t)=extracted.root_time{held.set_modified(t)?;}win_fs::rename_held(&held,&dest)?;marker.complete()?;Ok(PreparedRestore{path:dest.clone(),archive:archive.to_owned(),session,expected,manifest:extracted})
+        if let Some(t)=extracted.root_time{held.set_modified(t)?;}win_fs::rename_held(&held,&dest)?;marker.complete()?;Ok(PreparedRestore{path:dest.clone(),archive:archive.to_owned(),session,expected,manifest:extracted,input,parents:_parents})
     })();result.map_err(|e:io::Error|io::Error::new(e.kind(),format!("{e}; nếu tồn tại, vùng khôi phục riêng: {}. Giữ nguyên tệp .lock.",stage.display())))
 }
 
@@ -466,22 +467,20 @@ fn read_manifest(input:&mut File,session:&mut crypto::ArchiveSession,source:&Pat
 /// source files. The selected archive is held exclusively until removed;
 /// every restored entry is pinned and hashed before the deletion.
 pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{finalize_unlock_inner(archive,password,None)}
-fn finalize_unlock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::ArchiveSession,crypto::Verified,Extracted)>)->io::Result<()>{
+fn finalize_unlock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::ArchiveSession,crypto::Verified,Extracted,File,Vec<File>)>)->io::Result<()>{
     check_absolute(archive)?;
     if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}
     let source=archive.with_extension("");check_absolute(&source)?;reject_legacy_recovery(&source)?;
     let _parents=win_fs::pin_parents(archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?)?;
     let existing=Journal::open_completed_candidate(&source,archive)?;
     if existing.as_ref().is_some_and(|j|!matches!(j.action(),"finalize-unlock"|"backup-copy"|"restore-copy"|"finalize-lock")){return Err(invalid("Journal không phù hợp để hoàn tất mở khóa"));}
-    let mut input=win_fs::pin_exclusive_read(archive)?;
-    let (mut session,expected,manifest)=match prepared{
-        Some((mut session,expected,manifest))=>{
-            // The prior restore published verified plaintext. Reopen and
-            // authenticate again before changing ACLs; keep the same DEK.
-            if session.verify(&mut input)?!=expected{return Err(invalid("Bản mã đã thay đổi"));}
-            (session,expected,manifest)
-        },
-        None=>{let mut session=crypto::ArchiveSession::open(&mut input,password)?;let (manifest,expected)=read_manifest(&mut input,&mut session,&source)?;(session,expected,manifest)}
+    // A prepared restore keeps the original read-only, no-write/no-delete
+    // sharing handle and ancestor pins alive continuously. The two successful
+    // authentication passes still refer to the same object; no third full pass
+    // is needed until the ACL/deletion handle transition below.
+    let (input,mut session,expected,manifest,_prepared_parents)=match prepared{
+        Some((session,expected,manifest,input,parents))=>(input,session,expected,manifest,parents),
+        None=>{let mut input=win_fs::pin_exclusive_read(archive)?;let mut session=crypto::ArchiveSession::open(&mut input,password)?;let (manifest,expected)=read_manifest(&mut input,&mut session,&source)?;(input,session,expected,manifest,Vec::new())}
     };
     win_fs::guard_user_data(&source)?;win_fs::guard_user_data(archive)?;
     let _held=verified_tree(&source,&manifest,false,false)?;
