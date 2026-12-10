@@ -45,6 +45,10 @@ fn io_workers()->usize{std::thread::available_parallelism().map(|n|n.get()).unwr
 // on I/O. Allow more in-flight requests than CPU-bound hash workers, while
 // keeping memory, outstanding handles and disk concurrency strictly bounded.
 pub fn restore_writer_count()->usize{io_workers().saturating_mul(4).clamp(4,16)}
+// Flush workers are I/O-bound. Separate file creation from the durability
+// barrier so a slow flush does not starve the decrypt/TAR writer pipeline.
+fn restore_flush_count()->usize{io_workers().saturating_mul(8).clamp(8,32)}
+const MAX_DEFERRED_RESTORE_HANDLES:usize=8192;
 // Bounded fresh scan waves, with original ancestor directory handles retained
 // until each file has been inspected. No cached digest or path-only validation.
 type ScanJob=(String,PathBuf,Vec<Arc<File>>);
@@ -228,7 +232,7 @@ fn write_restored_file(path:&Path)->io::Result<File>{
     #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;opts.share_mode(1).custom_flags(0x00200000);}
     opts.open(path)
 }
-// Keep the exact written file handles until a successful volume barrier.
+// Keep the exact written file handles until a successful durability barrier.
 // Cap deferred handles to avoid exhausting system resources. If unavailable
 // or the volume flush fails, synchronize every retained file individually.
 struct RestoreDurability{
@@ -238,9 +242,12 @@ struct RestoreDurability{
 impl RestoreDurability{
     fn new(volume:Option<File>)->Self{Self{volume,pending:std::sync::Mutex::new(Vec::new())}}
     fn commit(&self,file:File)->io::Result<()>{
-        if self.volume.is_some(){
+        // Defer in both modes: buffered writes can be coalesced by NTFS
+        // before explicit flushes. Keep the exact handle; never reopen by
+        // path for durability. Overflow is flushed synchronously.
+        {
             let mut pending=self.pending.lock().map_err(|_|invalid("Hàng đợi flush bị gián đoạn"))?;
-            if pending.len()<8192{pending.push(file);return Ok(());}
+            if pending.len()<MAX_DEFERRED_RESTORE_HANDLES{pending.push(file);return Ok(());}
         }
         file.sync_all()
     }
@@ -253,12 +260,19 @@ impl RestoreDurability{
             if flush_volume(volume).is_ok(){pending.clear();return Ok("Volume NTFS");}
         }
         // Preserve all exact handles on fallback; a failure aborts publication.
-        let mut files=std::mem::take(&mut *pending);drop(pending);
-        let workers=restore_writer_count().min(files.len().max(1));
-        let chunk=files.len().div_ceil(workers).max(1);
+        let files=std::mem::take(&mut *pending);drop(pending);
+        let workers=restore_flush_count().min(files.len().max(1));
+        let next=std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope|->io::Result<()>{
             let mut tasks=Vec::new();
-            for part in files.chunks_mut(chunk){tasks.push(scope.spawn(move||->io::Result<()>{for file in part{file.sync_all()?;}Ok(())}));}
+            let files=&files;let next=&next;
+            for _ in 0..workers{tasks.push(scope.spawn(move||->io::Result<()>{
+                loop{
+                    let index=next.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                    let Some(file)=files.get(index)else{break;};
+                    file.sync_all()?;
+                }Ok(())
+            }));}
             let mut result=Ok(());
             for task in tasks{
                 let r=task.join().map_err(|_|invalid("Worker flush bị gián đoạn")).and_then(|r|r);
@@ -275,8 +289,8 @@ struct RestorePool{
 impl RestorePool{
     fn new(durability:Arc<RestoreDurability>)->Self{
         // At most 64 queued small files (16 MiB), plus up to eight per worker.
-        // Group writes before issuing durable flushes to let the filesystem
-        // coalesce dirty pages. Every individual file is still sync_all'ed.
+        // Group writes before the durability barrier to let the filesystem
+        // coalesce dirty pages. Without a volume barrier every file is sync_all'ed.
         let (tx,rx)=mpsc::sync_channel::<RestoreJob>(64);
         let rx=Arc::new(std::sync::Mutex::new(rx));let mut workers=Vec::new();
         for _ in 0..restore_writer_count(){
@@ -417,7 +431,7 @@ fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool,fast:bool,rep
         let force_file_flush=std::env::var_os("FILELOCK_FORCE_FILE_FLUSH").is_some_and(|v|v=="1");
         let durability=Arc::new(RestoreDurability::new(if stream&&!force_file_flush{win_fs::try_volume_flush_handle(&held)}else{None}));
         report(if durability.volume.is_some(){"Flush: thử gom theo volume NTFS (đã có quyền)."}else if force_file_flush{"Flush: từng tệp (chế độ kiểm thử bắt buộc)."}else{"Flush: từng tệp, không yêu cầu quyền quản trị."});
-        report(&format!("Worker ghi dữ liệu: {}",restore_writer_count()));
+        report(&format!("Worker ghi dữ liệu: {}; worker flush: {}",restore_writer_count(),restore_flush_count()));
         let started=std::time::Instant::now();report("Đang giải mã từng khối, ghi và flush dữ liệu khôi phục…");
         let (tx,rx)=mpsc::sync_channel(2);
         let (extracted,verified)=std::thread::scope(|scope|->io::Result<(Extracted,crypto::Verified)>{
@@ -433,7 +447,10 @@ fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool,fast:bool,rep
             // durable write have succeeded. A failure preserves the ciphertext.
             Ok((parsed,verified))
         })?;
+        report(&format!("Giải mã và tạo tệp: {:.2}s",started.elapsed().as_secs_f64()));
+        let flush_started=std::time::Instant::now();
         let mode=durability.finish()?;
+        report(&format!("Đồng bộ dữ liệu xuống ổ đĩa: {:.2}s ({mode})",flush_started.elapsed().as_secs_f64()));
         report(&format!("Giải mã và ghi dữ liệu: {:.2}s (flush: {mode})",started.elapsed().as_secs_f64()));
         let started=std::time::Instant::now();report("Đang đọc lại và đối chiếu SHA-256…");
         let actual=scan_root(&stage,Some(&held),true)?;let files:BTreeMap<_,_>=actual.iter().filter_map(|(n,e)|e.digest.map(|d|(n.clone(),d))).collect();let dirs:std::collections::BTreeSet<_>=actual.iter().filter(|(n,e)|!n.is_empty()&&e.dir).map(|(n,_)|n.clone()).collect();
@@ -700,6 +717,20 @@ mod finalization_limits{
         assert!(durability.pending.lock().unwrap().is_empty());
         drop(durability);
         for i in 0..12{assert_eq!(fs::read(dir.join(format!("file-{i}"))).unwrap(),b"restore-data");}
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]fn unprivileged_restore_defers_then_flushes_exact_handles(){
+        let dir=random_name(&std::env::temp_dir(),"filelock-nonadmin-flush-").unwrap();fs::create_dir(&dir).unwrap();
+        let durability=RestoreDurability::new(None);
+        for i in 0..64{
+            let path=dir.join(format!("file-{i}"));let mut file=write_restored_file(&path).unwrap();
+            file.write_all(b"restore-data").unwrap();durability.commit(file).unwrap();
+        }
+        assert_eq!(durability.pending.lock().unwrap().len(),64);
+        assert!(fs::remove_file(dir.join("file-0")).is_err());
+        assert_eq!(durability.finish().unwrap(),"Từng tệp");
+        assert!(durability.pending.lock().unwrap().is_empty());
+        for i in 0..64{assert_eq!(fs::read(dir.join(format!("file-{i}"))).unwrap(),b"restore-data");}
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]fn handle_budget_boundaries(){
