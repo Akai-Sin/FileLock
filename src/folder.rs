@@ -583,6 +583,14 @@ fn finalize_unlock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::A
 #[cfg(test)]
 mod finalization_limits{
     use super::*;
+    #[test]fn restore_pool_reports_write_failure_without_overwriting(){
+        let dir=random_name(&std::env::temp_dir(),"filelock-pool-test-").unwrap();fs::create_dir(&dir).unwrap();
+        let existing=dir.join("existing");fs::write(&existing,b"original").unwrap();
+        let mut pool=RestorePool::new();
+        pool.send((existing.clone(),Zeroizing::new(b"replacement".to_vec()),None)).unwrap();
+        assert!(pool.join().is_err());assert_eq!(fs::read(&existing).unwrap(),b"original");
+        fs::remove_file(existing).unwrap();fs::remove_dir(dir).unwrap();
+    }
     #[test]fn handle_budget_boundaries(){
         assert!(check_finalize_count(8193).is_ok());
         assert!(check_finalize_count(MAX_FINALIZE_HANDLES).is_ok());
