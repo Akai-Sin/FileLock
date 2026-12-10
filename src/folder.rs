@@ -136,7 +136,10 @@ pub fn backup_interactive(folder:&Path,password:&[u8],finalize:bool,ask:&mut dyn
 pub struct PreparedLock{path:PathBuf,session:crypto::ArchiveSession,expected:crypto::Verified,manifest:Extracted}
 impl PreparedLock{
     pub fn path(&self)->&Path{&self.path}
-    pub fn finish(self)->io::Result<crate::archive_guard::ArchiveGuard>{finalize_lock_inner(&self.path,&[],Some((self.session,self.expected,self.manifest)))}
+    pub fn finish(self)->io::Result<crate::archive_guard::ArchiveGuard>{self.finish_interactive(&mut |_|{})}
+    pub fn finish_interactive(self,report:&mut dyn FnMut(&str))->io::Result<crate::archive_guard::ArchiveGuard>{
+        finalize_lock_inner(&self.path,&[],Some((self.session,self.expected,self.manifest)),report)
+    }
 }
 pub fn prepare_lock_interactive(folder:&Path,password:&[u8],ask:&mut dyn FnMut(crate::conflicts::Prompt)->bool,report:&mut dyn FnMut(&str))->io::Result<PreparedLock>{
     backup_inner(folder,password,true,true,Some((ask,report)))
@@ -146,6 +149,7 @@ fn backup_inner(folder:&Path,password:&[u8],finalize:bool,defer_verify:bool,mut 
     if folder.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Đổi tên thư mục để không kết thúc bằng .lock; hậu tố này dành cho archive."));}let parent=folder.parent().ok_or_else(||invalid("Không hỗ trợ thư mục gốc"))?;let _parents=win_fs::pin_parents(parent)?;let _root=win_fs::pin(folder,true)?;win_fs::guard_user_data(folder)?;
     let mut name=folder.file_name().ok_or_else(||invalid("Thiếu tên thư mục"))?.to_os_string();name.push(".lock");let dest=parent.join(name);available(&dest)?;reject_legacy_recovery(folder)?;
     if let Some((ask,report))=interaction.as_mut(){crate::conflicts::prepare(folder,*ask,*report)?;report("Đang kiểm tra tính toàn vẹn dữ liệu…");}
+    let started=std::time::Instant::now();
     let mut before=match scan_root(folder,None,!defer_verify){
         Ok(v)=>v,
         Err(e)=>{
@@ -161,6 +165,7 @@ fn backup_inner(folder:&Path,password:&[u8],finalize:bool,defer_verify:bool,mut 
     for e in before.values(){
         bytes=bytes.checked_add(e.size).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Dung lượng vượt 1 TiB của định dạng Rust"))?;
     }
+    if let Some((_,report))=interaction.as_mut(){report(&format!("Kiểm tra nguồn: {:.2}s; {} mục, {:.2} MiB",started.elapsed().as_secs_f64(),before.len(),bytes as f64/1048576.));}
     // If no published archive exists, preserve an old backup marker and
     // partial encrypted stage, then start a fresh backup from the full source.
     if let Some(old)=Journal::open_completed_candidate(folder,&dest)?{
@@ -172,7 +177,10 @@ fn backup_inner(folder:&Path,password:&[u8],finalize:bool,defer_verify:bool,mut 
         #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;opt.access_mode(0xc0010000).share_mode(1).custom_flags(0x00200000);}
         let mut output=opt.open(&tmp)?;
         if let Some((_,report))=interaction.as_mut(){report("Đang mã hóa Rust AES-256-GCM từng khối và tính SHA-256 trong cùng lượt đọc…");}
+        let started=std::time::Instant::now();
         let (expected,mut session)=crypto::encode_with_session(&mut output,password,|sink|write_tar(folder,&mut before,sink))?;output.sync_all()?;
+        if let Some((_,report))=interaction.as_mut(){report(&format!("Mã hóa và ghi archive: {:.2}s",started.elapsed().as_secs_f64()));}
+        let started=std::time::Instant::now();
         // Copy-only operations keep the original full snapshot checks.
         // Full lock will verify every source digest again under deletion
         // handles; a metadata-only second scan detects changes early.
@@ -188,7 +196,7 @@ fn backup_inner(folder:&Path,password:&[u8],finalize:bool,defer_verify:bool,mut 
         if !defer_verify&&session.verify(&mut output)?!=expected{return Err(invalid("Bản mã hóa không khớp"));}
         if interaction.is_some(){crate::conflicts::recheck(folder)?;}
         win_fs::rename_held(&output,&dest)?;
-        marker.complete()?;Ok(PreparedLock{path:dest.clone(),session,expected,manifest})
+        marker.complete()?;if let Some((_,report))=interaction.as_mut(){report(&format!("Kiểm tra nguồn và công bố archive: {:.2}s",started.elapsed().as_secs_f64()));}Ok(PreparedLock{path:dest.clone(),session,expected,manifest})
     })();result.map_err(|e:io::Error|io::Error::new(e.kind(),format!("{e}; nếu tồn tại, bản mã tạm: {}. Dữ liệu nguồn không bị xóa.",tmp.display())))
 }
 // Bounded in-memory pipe. No plaintext TAR file is written. Errors on the
@@ -506,8 +514,8 @@ pub fn finalize_lock_verified(archive:&Path,password:&[u8])->io::Result<()>{
 }
 /// Complete a lock and retain the exact already-authenticated archive handle.
 /// No reopen, additional Argon2id call or interval without a session guard.
-pub fn finalize_lock_guarded(archive:&Path,password:&[u8])->io::Result<crate::archive_guard::ArchiveGuard>{finalize_lock_inner(archive,password,None)}
-fn finalize_lock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::ArchiveSession,crypto::Verified,Extracted)>)->io::Result<crate::archive_guard::ArchiveGuard>{
+pub fn finalize_lock_guarded(archive:&Path,password:&[u8])->io::Result<crate::archive_guard::ArchiveGuard>{finalize_lock_inner(archive,password,None,&mut |_|{})}
+fn finalize_lock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::ArchiveSession,crypto::Verified,Extracted)>,report:&mut dyn FnMut(&str))->io::Result<crate::archive_guard::ArchiveGuard>{
     check_absolute(archive)?;
     if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}
     let source=archive.with_extension("");check_absolute(&source)?;reject_legacy_recovery(&source)?;
@@ -518,6 +526,7 @@ fn finalize_lock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::Arc
     let resume=existing.as_ref().is_some_and(|j|j.action()=="finalize-lock");
     let stage_fresh=prepared.is_some()&&!resume;
     let mut input=win_fs::pin(archive,false)?;
+    let started=std::time::Instant::now();
     let manifest=match prepared{
         // Source snapshot was hashed during TAR production, and the exact TAR
         // digest was saved in memory. Authenticate the published file on its
@@ -525,6 +534,8 @@ fn finalize_lock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::Arc
         Some((mut session,expected,manifest))=>{if session.verify(&mut input)?!=expected{return Err(invalid("Bản mã đã thay đổi"));}manifest},
         None=>{let mut session=crypto::ArchiveSession::open(&mut input,password)?;let (manifest,_)=read_manifest(&mut input,&mut session,&source)?;manifest}
     };
+    report(&format!("Xác thực archive trước khi khóa: {:.2}s",started.elapsed().as_secs_f64()));
+    let started=std::time::Instant::now();
     win_fs::guard_user_data(&source)?;win_fs::guard_user_data(archive)?;
     // Normal lock follows Python: after authentication and durable ACL
     // protection, move the source to a named recovery sibling. No original
@@ -537,7 +548,7 @@ fn finalize_lock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::Arc
         None=>Journal::begin(&source,archive,stage,"finalize-lock")?
     };
     // Preserve the older explicit resume behavior for Rust transactions.
-    let mut held=if stage_fresh{
+    let held=if stage_fresh{
         available(&recovery)?;
         let root=win_fs::pin_for_verified_removal(&source,true)?;
         crate::archive_acl::protect(archive,&input)?;
@@ -559,11 +570,46 @@ fn finalize_lock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::Arc
         };
         crate::archive_acl::protect(archive,&input)?;held
     };
-    held.sort_by(|a,b| b.0.split('/').count().cmp(&a.0.split('/').count()).then_with(||a.1.cmp(&b.1)).then_with(||b.0.len().cmp(&a.0.len())));
-    for (name,dir,f) in held{
-        win_fs::remove_verified_entry(&f,dir).map_err(|e|io::Error::new(e.kind(),format!("Khóa chưa hoàn tất tại {name:?}: {e}; giữ nguyên archive và journal")))?;
+    report(&format!("Đối chiếu nguồn và bảo vệ ACL: {:.2}s",started.elapsed().as_secs_f64()));
+    let started=std::time::Instant::now();
+    // All source entries have been independently hashed under their exact
+    // handles. Delete regular files in parallel; retain every directory
+    // handle until file removal succeeds, then remove children before parents.
+    // No path-based removal, and on error preserve the archive and journal.
+    let (files,mut dirs):(Vec<_>,Vec<_>)=held.into_iter().partition(|(_,dir,_)|!*dir);
+    let workers=io_workers().min(files.len().max(1));
+    let queue=std::sync::Mutex::new(files.into_iter());
+    let stop=std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope|->io::Result<()>{
+        let mut tasks=Vec::new();
+        for _ in 0..workers{
+            let queue=&queue;let stop=&stop;
+            tasks.push(scope.spawn(move||->io::Result<()>{
+                loop{
+                    if stop.load(std::sync::atomic::Ordering::Acquire){break;}
+                    let item={queue.lock().map_err(|_|invalid("Hàng đợi xóa bị gián đoạn"))?.next()};
+                    let Some((name,_,f))=item else{break;};
+                    if let Err(e)=win_fs::remove_verified_entry(&f,false){
+                        stop.store(true,std::sync::atomic::Ordering::Release);
+                        return Err(io::Error::new(e.kind(),format!("Khóa chưa hoàn tất tại {name:?}: {e}; giữ nguyên archive và journal")));
+                    }
+                    drop(f);
+                }Ok(())
+            }));
+        }
+        let mut result=Ok(());
+        for task in tasks{
+            let r=task.join().map_err(|_|invalid("Worker xóa bị gián đoạn")).and_then(|r|r);
+            if result.is_ok(){result=r;}
+        }result
+    })?;
+    drop(queue);
+    dirs.sort_by(|a,b|b.0.matches('/').count().cmp(&a.0.matches('/').count()).then_with(||b.0.len().cmp(&a.0.len())));
+    for (name,_,f) in dirs{
+        win_fs::remove_verified_entry(&f,true).map_err(|e|io::Error::new(e.kind(),format!("Khóa chưa hoàn tất tại {name:?}: {e}; giữ nguyên archive và journal")))?;
         drop(f);
     }
+    report(&format!("Xóa nguồn đã xác minh: {:.2}s",started.elapsed().as_secs_f64()));
     available(stage).map_err(|_|invalid("Thư mục nguồn hoặc .lock-recovery vẫn tồn tại; giữ archive và journal"))?;
     if stage_fresh{available(&source).map_err(|_|invalid("Có thư mục mới tại đường dẫn nguồn; giữ archive và journal"))?;}
     marker.complete()?;
