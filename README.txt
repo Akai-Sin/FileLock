@@ -4,7 +4,7 @@ Cài đặt: chạy FileLock-Setup.exe (Rust Native, ngoại tuyến, không c�
 
 Sử dụng: chọn thư mục, nhập mật khẩu tối thiểu 8 ký tự và xác nhận khóa. Mở khóa bằng cách chọn thư mục hoặc .lock, nhập mật khẩu rồi chọn MỞ KHÓA. Kiểm tra .lock để xác thực hoặc chọn phục hồi riêng khi có xung đột. ACL được xử lý tự động; ACL tùy chỉnh ban đầu không được lưu. Giữ bản sao độc lập. Anti-Delete không chống được mọi quản trị viên.
 
-Định dạng .lock khi khóa mới: Rust revision 03, Argon2id 2 GiB, AES-256-GCM xác thực từng khối, HKDF-SHA256, TAR tối đa 1 TiB. Không tạo revision 01 nữa; giữ trình đọc revision 01 chỉ để phục hồi archive đã tạo bằng bản Rust trước đó. Revision 02 không hỗ trợ. Không phát triển tương thích Python hoặc nhập cấu hình/ACL Python. Xem FORMAT.md. Mở khóa sử dụng tối đa 16 worker ghi tệp nhỏ; vẫn xác thực archive, kiểm tra SHA-256 và flush từng tệp trước khi xóa archive.
+Định dạng .lock khi khóa mới: Rust revision 03, Argon2id 2 GiB, AES-256-GCM xác thực từng khối, HKDF-SHA256, TAR tối đa 1 TiB. Không tạo revision 01 nữa; giữ trình đọc revision 01 chỉ để phục hồi archive đã tạo bằng bản Rust trước đó. Revision 02 không hỗ trợ. Không phát triển tương thích Python hoặc nhập cấu hình/ACL Python. Xem FORMAT.md. Mở khóa sử dụng tối đa 16 worker ghi tệp nhỏ; vẫn xác thực archive, kiểm tra SHA-256 và đồng bộ dữ liệu trước khi xóa archive. Nếu tiến trình đã có quyền flush volume NTFS cục bộ, gom đồng bộ theo volume; nếu không có quyền hoặc flush volume lỗi, dùng flush từng tệp. Không tự yêu cầu quyền quản trị. Nhật ký hiển thị chế độ thực tế.
 
 Build: cargo build --release --target x86_64-pc-windows-msvc. CI đóng gói FileLock.zip. Bản mặc định bật khóa/mở khóa thật; --no-default-features chỉ sao lưu/khôi phục bản sao. Chưa nghiệm thu đầy đủ Windows.
 
