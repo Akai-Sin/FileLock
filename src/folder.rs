@@ -234,17 +234,29 @@ struct RestorePool{
 }
 impl RestorePool{
     fn new()->Self{
-        // At most 64 queued small files (16 MiB), plus one per worker.
+        // At most 64 queued small files (16 MiB), plus up to eight per worker.
+        // Group writes before issuing durable flushes to let the filesystem
+        // coalesce dirty pages. Every individual file is still sync_all'ed.
         let (tx,rx)=mpsc::sync_channel::<RestoreJob>(64);
         let rx=Arc::new(std::sync::Mutex::new(rx));let mut workers=Vec::new();
         for _ in 0..restore_writer_count(){
             let rx=Arc::clone(&rx);
             workers.push(std::thread::spawn(move||->io::Result<()>{
                 loop{
-                    let item={let queue=rx.lock().map_err(|_|invalid("Hàng đợi khôi phục bị gián đoạn"))?;queue.recv()};
-                    let Ok((path,data,mtime))=item else{break;};
-                    let mut f=write_restored_file(&path)?;f.write_all(&data)?;
-                    if let Some(t)=mtime{f.set_modified(t)?;}f.sync_all()?;
+                    let batch={
+                        let queue=rx.lock().map_err(|_|invalid("Hàng đợi khôi phục bị gián đoạn"))?;
+                        let Ok(first)=queue.recv() else{break;};
+                        let mut batch=Vec::with_capacity(8);batch.push(first);
+                        for _ in 1..8{match queue.try_recv(){Ok(job)=>batch.push(job),Err(_)=>break}}
+                        batch
+                    };
+                    let mut written=Vec::with_capacity(batch.len());
+                    for (path,data,mtime) in batch{
+                        let mut f=write_restored_file(&path)?;f.write_all(&data)?;
+                        if let Some(t)=mtime{f.set_modified(t)?;}
+                        written.push(f);
+                    }
+                    for f in written{f.sync_all()?;}
                 }Ok(())
             }));
         }
@@ -309,7 +321,7 @@ fn extract<R:Read>(input:&mut R,stage:&Path,write_disk:bool)->io::Result<Extract
 }
 /// Restore a new sibling directory; retain the original ciphertext permanently.
 pub fn restore_copy(archive:&Path,password:&[u8])->io::Result<PathBuf>{
-    restore_to(archive,password,archive.with_extension(""),true).map(|v|v.path)
+    restore_to(archive,password,archive.with_extension(""),true,false,&mut |_|{}).map(|v|v.path)
 }
 /// Recover to a new randomly named sibling, even if the original source is
 /// incomplete or its journal blocks normal restoration. Keep every old copy.
@@ -317,22 +329,33 @@ pub fn restore_recovery_copy(archive:&Path,password:&[u8])->io::Result<PathBuf>{
     check_absolute(archive)?;
     let parent=archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?;
     let dest=random_name(parent,"FileLock-recovered-")?;
-    restore_to(archive,password,dest,false).map(|v|v.path)
+    restore_to(archive,password,dest,false,false,&mut |_|{}).map(|v|v.path)
 }
 pub struct PreparedRestore{path:PathBuf,archive:PathBuf,session:crypto::ArchiveSession,expected:crypto::Verified,manifest:Extracted,input:File,parents:Vec<File>}
 impl PreparedRestore{
     pub fn path(&self)->&Path{&self.path}
     pub fn finish(self)->io::Result<()>{finalize_unlock_inner(&self.archive,&[],Some((self.session,self.expected,self.manifest,self.input,self.parents)))}
 }
-pub fn prepare_restore(archive:&Path,password:&[u8])->io::Result<PreparedRestore>{restore_to(archive,password,archive.with_extension(""),true)}
-fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool)->io::Result<PreparedRestore>{
+pub fn prepare_restore(archive:&Path,password:&[u8])->io::Result<PreparedRestore>{prepare_restore_interactive(archive,password,&mut |_|{})}
+pub fn prepare_restore_interactive(archive:&Path,password:&[u8],report:&mut dyn FnMut(&str))->io::Result<PreparedRestore>{
+    restore_to(archive,password,archive.with_extension(""),true,true,report)
+}
+fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool,fast:bool,report:&mut dyn FnMut(&str))->io::Result<PreparedRestore>{
     check_absolute(archive)?;if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}let parent=archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?;let _parents=win_fs::pin_parents(parent)?;let mut input=win_fs::pin(archive,false)?;
     check_absolute(&dest)?;if dest.parent()!=Some(parent){return Err(invalid("Đích phục hồi phải cùng thư mục cha"));}
-    available(&dest)?;if retry{reject_legacy_recovery(&dest)?;}win_fs::guard_user_data(&dest)?;win_fs::guard_user_data(archive)?;let mut session=crypto::ArchiveSession::open(&mut input,password)?;let expected=session.verify(&mut input)?;
+    available(&dest)?;if retry{reject_legacy_recovery(&dest)?;}win_fs::guard_user_data(&dest)?;win_fs::guard_user_data(archive)?;
+    let started=std::time::Instant::now();report("Đang xác thực khóa dữ liệu…");
+    let mut session=crypto::ArchiveSession::open(&mut input,password)?;
+    // Native frames authenticate before emitting their plaintext. For a fresh
+    // normal unlock, combine the redundant prepass and private extraction.
+    // Legacy, copy-only and interrupted transactions retain full preverification.
+    let stream=fast&&retry&&session.has_authenticated_frames()&&journal::check(&dest).is_ok();
+    let expected=if stream{None}else{Some(session.verify(&mut input)?)};
+    report(&format!("Xác thực khóa/bước đầu: {:.2}s",started.elapsed().as_secs_f64()));
     // An interrupted restore can be retried only from authenticated ciphertext
     // and with the final destination still absent. Preserve the old marker and
     // all previous staging data; never reuse untrusted journal paths.
-    if retry{
+    if stream{journal::check(&dest)?;}else if retry{
         if let Some(old)=Journal::open_completed_candidate(&dest,archive)?{
             available(&dest)?;
             let history=random_name(parent,".lock-journal-history-")?;
@@ -342,19 +365,28 @@ fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool)->io::Result<
     let stage=random_name(parent,".lock-restore-")?;let marker=Journal::begin(&dest,archive,&stage,"restore-copy")?;
     let result=(||{
         let held=win_fs::private_dir(&stage)?;
+        let started=std::time::Instant::now();report("Đang giải mã từng khối, ghi và flush dữ liệu khôi phục…");
         let (tx,rx)=mpsc::sync_channel(2);
-        let extracted=std::thread::scope(|scope|->io::Result<Extracted>{
+        let (extracted,verified)=std::thread::scope(|scope|->io::Result<(Extracted,crypto::Verified)>{
             let input_ref=&mut input;
             let session_ref=&mut session;
             let producer=scope.spawn(move ||session_ref.decrypt(input_ref,&mut Sender(tx)));
             let mut reader=Receiver{rx,b:Zeroizing::new(Vec::new()),pos:0};
             let parsed=extract(&mut reader,&stage,true);drop(reader);
             let decrypted=producer.join().map_err(|_|invalid("Tiến trình giải mã bị gián đoạn"))?;let parsed=parsed?;
-            if decrypted?!=expected{return Err(invalid("Bản mã đã thay đổi"));}Ok(parsed)
+            let verified=decrypted?;
+            if expected.as_ref().is_some_and(|v|v!=&verified){return Err(invalid("Bản mã đã thay đổi"));}
+            // No publish until the authenticated terminal frame/EOF and every
+            // durable write have succeeded. A failure preserves the ciphertext.
+            Ok((parsed,verified))
         })?;
+        report(&format!("Giải mã và ghi dữ liệu: {:.2}s",started.elapsed().as_secs_f64()));
+        let started=std::time::Instant::now();report("Đang đọc lại và đối chiếu SHA-256…");
         let actual=scan_root(&stage,Some(&held),true)?;let files:BTreeMap<_,_>=actual.iter().filter_map(|(n,e)|e.digest.map(|d|(n.clone(),d))).collect();let dirs:std::collections::BTreeSet<_>=actual.iter().filter(|(n,e)|!n.is_empty()&&e.dir).map(|(n,_)|n.clone()).collect();
         if files!=extracted.files||dirs!=extracted.dirs.values().cloned().collect::<std::collections::BTreeSet<_>>(){return Err(invalid("Thư mục khôi phục không khớp"));}
-        if let Some(t)=extracted.root_time{held.set_modified(t)?;}win_fs::rename_held(&held,&dest)?;marker.complete()?;Ok(PreparedRestore{path:dest.clone(),archive:archive.to_owned(),session,expected,manifest:extracted,input,parents:_parents})
+        if let Some(t)=extracted.root_time{held.set_modified(t)?;}win_fs::rename_held(&held,&dest)?;marker.complete()?;
+        report(&format!("Đối chiếu và công bố thư mục: {:.2}s",started.elapsed().as_secs_f64()));
+        Ok(PreparedRestore{path:dest.clone(),archive:archive.to_owned(),session,expected:verified,manifest:extracted,input,parents:_parents})
     })();result.map_err(|e:io::Error|io::Error::new(e.kind(),format!("{e}; nếu tồn tại, vùng khôi phục riêng: {}. Giữ nguyên tệp .lock.",stage.display())))
 }
 
