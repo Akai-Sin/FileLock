@@ -408,7 +408,7 @@ impl App{
                         };
                         if finalize{
                             report("Đang đối chiếu archive và hoàn tất khóa…");
-                            let guard=match prepared{Some(tx)=>tx.finish()?,None=>folder::finalize_lock_guarded(&v,&pwd)?};
+                            let guard=match prepared{Some(tx)=>tx.finish_interactive(&mut report)?,None=>folder::finalize_lock_guarded(&v,&pwd)?};
                             let message=format!("Đã khóa thư mục: {}. {saved} ACL: tự động xử lý. Đang giữ handle chống ghi/xóa tới khi thoát FileLock.",v.display());
                             return Ok(WorkerResult{message,guard:Some((v.clone(),guard)),selection:Some(v)});
                         }
