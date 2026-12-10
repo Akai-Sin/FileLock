@@ -46,7 +46,16 @@ fn complete_folder_transaction(){
     assert!(!src.exists());assert!(archive.is_file());drop(guard);
     let mut magic=[0u8;10];fs::File::open(&archive).unwrap().read_exact(&mut magic).unwrap();assert_eq!(&magic,filelock::crypto::MAGIC);
     println!("LOCK total {:.3}s | prepare {:.3}s | save + finalize {:.3}s",lock.as_secs_f64(),prepared.as_secs_f64(),(lock-prepared).as_secs_f64());
-    let start=Instant::now();let tx=prepare_restore_interactive(&archive,PW,&mut |s|println!("Unlock: {s}")).unwrap();let prepared=start.elapsed();
+    let force_file_flush=std::env::var_os("FILELOCK_FORCE_FILE_FLUSH").is_some_and(|v|v=="1");
+    println!("Benchmark flush policy: {}",if force_file_flush{"forced per-file fallback"}else{"automatic"});
+    let mut used_volume=false;let mut used_fallback=false;
+    let start=Instant::now();let tx=prepare_restore_interactive(&archive,PW,&mut |s|{
+        println!("Unlock: {s}");
+        if s.contains("(flush: Volume NTFS)"){used_volume=true;}
+        if s.contains("(flush: Từng tệp)"){used_fallback=true;}
+    }).unwrap();let prepared=start.elapsed();
+    assert!(used_volume||used_fallback,"missing actual durability mode");
+    if force_file_flush{assert!(used_fallback&&!used_volume,"forced fallback did not run");}
     password_store::remember(&src,PW).unwrap();tx.finish().unwrap();let unlock=start.elapsed();
     println!("UNLOCK total {:.3}s | prepare {:.3}s | save + finalize {:.3}s",unlock.as_secs_f64(),prepared.as_secs_f64(),(unlock-prepared).as_secs_f64());
     assert!(!archive.exists());assert!(src.join("empty-directory").is_dir());
