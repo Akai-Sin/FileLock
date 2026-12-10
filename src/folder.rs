@@ -228,19 +228,52 @@ fn write_restored_file(path:&Path)->io::Result<File>{
     #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;opts.share_mode(1).custom_flags(0x00200000);}
     opts.open(path)
 }
+// Keep the exact written file handles until a successful volume barrier.
+// Cap deferred handles to avoid exhausting system resources. If unavailable
+// or the volume flush fails, synchronize every retained file individually.
+struct RestoreDurability{
+    volume:Option<File>,
+    pending:std::sync::Mutex<Vec<File>>,
+}
+impl RestoreDurability{
+    fn new(volume:Option<File>)->Self{Self{volume,pending:std::sync::Mutex::new(Vec::new())}}
+    fn commit(&self,file:File)->io::Result<()>{
+        if self.volume.is_some(){
+            let mut pending=self.pending.lock().map_err(|_|invalid("Hàng đợi flush bị gián đoạn"))?;
+            if pending.len()<8192{pending.push(file);return Ok(());}
+        }
+        file.sync_all()
+    }
+    fn finish(&self)->io::Result<&'static str>{
+        let mut pending=self.pending.lock().map_err(|_|invalid("Hàng đợi flush bị gián đoạn"))?;
+        if let Some(volume)=&self.volume{
+            if volume.sync_all().is_ok(){pending.clear();return Ok("Volume NTFS");}
+        }
+        // Preserve all exact handles on fallback; a failure aborts publication.
+        let mut files=std::mem::take(&mut *pending);drop(pending);
+        let workers=restore_writer_count().min(files.len().max(1));
+        let chunk=files.len().div_ceil(workers).max(1);
+        std::thread::scope(|scope|->io::Result<()>{
+            let mut tasks=Vec::new();
+            for part in files.chunks_mut(chunk){tasks.push(scope.spawn(move||->io::Result<()>{for file in part{file.sync_all()?;}Ok(())}));}
+            for task in tasks{task.join().map_err(|_|invalid("Worker flush bị gián đoạn"))??;}Ok(())
+        })?;
+        Ok("Từng tệp")
+    }
+}
 struct RestorePool{
     sender:Option<mpsc::SyncSender<RestoreJob>>,
     workers:Vec<std::thread::JoinHandle<io::Result<()>>>,
 }
 impl RestorePool{
-    fn new()->Self{
+    fn new(durability:Arc<RestoreDurability>)->Self{
         // At most 64 queued small files (16 MiB), plus up to eight per worker.
         // Group writes before issuing durable flushes to let the filesystem
         // coalesce dirty pages. Every individual file is still sync_all'ed.
         let (tx,rx)=mpsc::sync_channel::<RestoreJob>(64);
         let rx=Arc::new(std::sync::Mutex::new(rx));let mut workers=Vec::new();
         for _ in 0..restore_writer_count(){
-            let rx=Arc::clone(&rx);
+            let rx=Arc::clone(&rx);let durability=Arc::clone(&durability);
             workers.push(std::thread::spawn(move||->io::Result<()>{
                 loop{
                     let batch={
@@ -256,7 +289,7 @@ impl RestorePool{
                         if let Some(t)=mtime{f.set_modified(t)?;}
                         written.push(f);
                     }
-                    for f in written{f.sync_all()?;}
+                    for f in written{durability.commit(f)?;}
                 }Ok(())
             }));
         }
@@ -274,8 +307,9 @@ impl RestorePool{
     }
 }
 impl Drop for RestorePool{fn drop(&mut self){let _=self.join();}}
-fn extract<R:Read>(input:&mut R,stage:&Path,write_disk:bool)->io::Result<Extracted>{
-    let mut out=Extracted::default();let mut pins=Vec::new();let mut seen=std::collections::BTreeSet::new();let mut sum=0u64;let mut pax:Option<Pax>=None;let mut directory_times=Vec::new();let mut pool=if write_disk{Some(RestorePool::new())}else{None};let mut read_buf=Zeroizing::new(vec![0u8;256*1024]);
+fn extract<R:Read>(input:&mut R,stage:&Path,durability:Option<&Arc<RestoreDurability>>)->io::Result<Extracted>{
+    let write_disk=durability.is_some();
+    let mut out=Extracted::default();let mut pins=Vec::new();let mut seen=std::collections::BTreeSet::new();let mut sum=0u64;let mut pax:Option<Pax>=None;let mut directory_times=Vec::new();let mut pool=durability.map(|d|RestorePool::new(Arc::clone(d)));let mut read_buf=Zeroizing::new(vec![0u8;256*1024]);
     loop{let mut raw=[0u8;512];input.read_exact(&mut raw)?;
         if raw.iter().all(|b|*b==0){if pax.is_some(){return Err(invalid("PAX thiếu mục dữ liệu"));}input.read_exact(&mut raw)?;if raw.iter().any(|b|*b!=0){return Err(invalid("TAR thiếu kết thúc"));}let mut tail=Zeroizing::new(vec![0u8;64*1024]);loop{let n=input.read(&mut tail)?;if n==0{break;}if tail[..n].iter().any(|b|*b!=0){return Err(invalid("Dữ liệu thừa sau TAR"));}}break;}
         let header=tar::Header::from_byte_slice(&raw);let sum_header=raw[..148].iter().chain(raw[156..].iter()).map(|x|*x as u32).sum::<u32>()+8*32;
@@ -301,7 +335,7 @@ fn extract<R:Read>(input:&mut R,stage:&Path,write_disk:bool)->io::Result<Extract
             }else{
                 let mut f=write_restored_file(&path)?;let count=io::copy(&mut r,&mut f)?;
                 if count!=size{return Err(invalid("TAR bị cắt ngắn"));}
-                if let Some(t)=mtime{f.set_modified(t)?;}f.sync_all()?;count
+                if let Some(t)=mtime{f.set_modified(t)?;}durability.ok_or_else(||invalid("Thiếu chế độ flush"))?.commit(f)?;count
             }
         }else{
             // Read-only verification: no plaintext archive or staging files.
@@ -365,6 +399,8 @@ fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool,fast:bool,rep
     let stage=random_name(parent,".lock-restore-")?;let marker=Journal::begin(&dest,archive,&stage,"restore-copy")?;
     let result=(||{
         let held=win_fs::private_dir(&stage)?;
+        let durability=Arc::new(RestoreDurability::new(if stream{win_fs::try_volume_flush_handle(&held)}else{None}));
+        report(if durability.volume.is_some(){"Flush: thử gom theo volume NTFS (đã có quyền)."}else{"Flush: từng tệp, không yêu cầu quyền quản trị."});
         let started=std::time::Instant::now();report("Đang giải mã từng khối, ghi và flush dữ liệu khôi phục…");
         let (tx,rx)=mpsc::sync_channel(2);
         let (extracted,verified)=std::thread::scope(|scope|->io::Result<(Extracted,crypto::Verified)>{
@@ -372,7 +408,7 @@ fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool,fast:bool,rep
             let session_ref=&mut session;
             let producer=scope.spawn(move ||session_ref.decrypt(input_ref,&mut Sender(tx)));
             let mut reader=Receiver{rx,b:Zeroizing::new(Vec::new()),pos:0};
-            let parsed=extract(&mut reader,&stage,true);drop(reader);
+            let parsed=extract(&mut reader,&stage,Some(&durability));drop(reader);
             let decrypted=producer.join().map_err(|_|invalid("Tiến trình giải mã bị gián đoạn"))?;let parsed=parsed?;
             let verified=decrypted?;
             if expected.as_ref().is_some_and(|v|v!=&verified){return Err(invalid("Bản mã đã thay đổi"));}
@@ -380,7 +416,8 @@ fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool,fast:bool,rep
             // durable write have succeeded. A failure preserves the ciphertext.
             Ok((parsed,verified))
         })?;
-        report(&format!("Giải mã và ghi dữ liệu: {:.2}s",started.elapsed().as_secs_f64()));
+        let mode=durability.finish()?;
+        report(&format!("Giải mã và ghi dữ liệu: {:.2}s (flush: {mode})",started.elapsed().as_secs_f64()));
         let started=std::time::Instant::now();report("Đang đọc lại và đối chiếu SHA-256…");
         let actual=scan_root(&stage,Some(&held),true)?;let files:BTreeMap<_,_>=actual.iter().filter_map(|(n,e)|e.digest.map(|d|(n.clone(),d))).collect();let dirs:std::collections::BTreeSet<_>=actual.iter().filter(|(n,e)|!n.is_empty()&&e.dir).map(|(n,_)|n.clone()).collect();
         if files!=extracted.files||dirs!=extracted.dirs.values().cloned().collect::<std::collections::BTreeSet<_>>(){return Err(invalid("Thư mục khôi phục không khớp"));}
@@ -411,7 +448,7 @@ pub fn reconcile_completed(archive:&Path,password:&[u8])->io::Result<bool>{
         let session_ref=&mut session;
         let producer=scope.spawn(move||session_ref.decrypt(input_ref,&mut Sender(tx)));
         let mut reader=Receiver{rx,b:Zeroizing::new(Vec::new()),pos:0};
-        let parsed=extract(&mut reader,&dest,false);drop(reader);
+        let parsed=extract(&mut reader,&dest,None);drop(reader);
         let decoded=producer.join().map_err(|_|invalid("Tiến trình giải mã bị gián đoạn"))?;
         let parsed=parsed?;if decoded?!=expected{return Err(invalid("Bản mã đã thay đổi"));}Ok(parsed)
     })?;
@@ -562,7 +599,7 @@ fn read_manifest(input:&mut File,session:&mut crypto::ArchiveSession,source:&Pat
     std::thread::scope(|scope|->io::Result<(Extracted,crypto::Verified)>{
         let producer=scope.spawn(move||session.decrypt(input,&mut Sender(tx)));
         let mut reader=Receiver{rx,b:Zeroizing::new(Vec::new()),pos:0};
-        let parsed=extract(&mut reader,source,false);drop(reader);
+        let parsed=extract(&mut reader,source,None);drop(reader);
         let decoded=producer.join().map_err(|_|invalid("Tiến trình giải mã bị gián đoạn"))?;
         Ok((parsed?,decoded?))
     })
@@ -600,7 +637,7 @@ fn finalize_unlock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::A
     // Reopen for exact-handle deletion and verify identity AND authenticated
     // content again. Never delete a replacement encountered in the gap.
     let mut input=win_fs::pin_for_verified_removal(archive,false)?;
-    if crate::archive_acl::identity(&input)?!=id||session.verify(&mut input)?!=expected{
+    if crate::archive_acl::identity(&input)?!=id||!session.verify_unchanged(&mut input,&expected)?{
         return Err(invalid("Archive đã thay đổi sau khi bỏ bảo vệ; giữ journal"));
     }
     win_fs::remove_verified_entry(&input,false)?;
@@ -622,7 +659,7 @@ mod finalization_limits{
     #[test]fn restore_pool_reports_write_failure_without_overwriting(){
         let dir=random_name(&std::env::temp_dir(),"filelock-pool-test-").unwrap();fs::create_dir(&dir).unwrap();
         let existing=dir.join("existing");fs::write(&existing,b"original").unwrap();
-        let mut pool=RestorePool::new();
+        let mut pool=RestorePool::new(Arc::new(RestoreDurability::new(None)));
         pool.send((existing.clone(),Zeroizing::new(b"replacement".to_vec()),None)).unwrap();
         assert!(pool.join().is_err());assert_eq!(fs::read(&existing).unwrap(),b"original");
         fs::remove_file(existing).unwrap();fs::remove_dir(dir).unwrap();
