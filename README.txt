@@ -1,6 +1,6 @@
 FileLock — Rust Native
 
-Cài đặt: dùng FileLock-Offline-Setup.exe để cài không cần Rust/Python hoặc Internet. FileLock-Setup.exe tải payload GitHub Release được ghim SHA-256; cần release tương ứng.
+Cài đặt: chạy FileLock-Setup.exe (Rust Native, ngoại tuyến, không cần Python/Rust/PowerShell). Chọn thư mục FileLock, tùy chọn shortcut Desktop và mở ứng dụng. Cập nhật tại thư mục đã đăng ký sau khi thoát FileLock. Gỡ cài đặt từ Windows Settings; giữ mọi dữ liệu cá nhân, mật khẩu và tệp .lock. Bản portable: giải nén FileLock.zip và chạy FileLock.exe.
 
 Sử dụng: chọn thư mục, nhập mật khẩu tối thiểu 8 ký tự và xác nhận khóa. Mở khóa bằng cách chọn thư mục hoặc .lock, nhập mật khẩu rồi chọn MỞ KHÓA. Kiểm tra .lock để xác thực hoặc chọn phục hồi riêng khi có xung đột. ACL được xử lý tự động; ACL tùy chỉnh ban đầu không được lưu. Giữ bản sao độc lập. Anti-Delete không chống được mọi quản trị viên.
 
