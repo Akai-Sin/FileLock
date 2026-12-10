@@ -95,8 +95,35 @@ fn scan_root(root:&Path,existing:Option<&File>,hash_contents:bool)->io::Result<B
 }
 struct HashingReader<R>{r:R,h:Hasher}
 impl<R:Read> Read for HashingReader<R>{fn read(&mut self,b:&mut[u8])->io::Result<usize>{let n=self.r.read(b)?;self.h.update(&b[..n]).map_err(crypt)?;Ok(n)}}
+// TAR's generic copy loop may request small reads. Reuse a bounded
+// zeroizing buffer across files so the underlying file is read in larger
+// chunks without altering the authenticated TAR bytes or snapshot checks.
+struct SourceReadAhead<'a,R>{inner:R,buf:&'a mut [u8],pos:usize,end:usize}
+impl<'a,R:Read> SourceReadAhead<'a,R>{
+    fn new(inner:R,buf:&'a mut [u8])->Self{Self{inner,buf,pos:0,end:0}}
+}
+impl<R:Read> Read for SourceReadAhead<'_,R>{
+    fn read(&mut self,out:&mut [u8])->io::Result<usize>{
+        if out.is_empty(){return Ok(0);}
+        if self.pos==self.end{
+            self.pos=0;self.end=0;
+            if out.len()>=self.buf.len(){return self.inner.read(out);}
+            self.end=match self.inner.read(self.buf){
+                Ok(n)=>n,
+                Err(e)=>{self.buf.zeroize();return Err(e);}
+            };
+        }
+        let n=out.len().min(self.end-self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos+n]);
+        self.buf[self.pos..self.pos+n].zeroize();self.pos+=n;Ok(n)
+    }
+}
+impl<R> Drop for SourceReadAhead<'_,R>{
+    fn drop(&mut self){self.buf[self.pos..self.end].zeroize();}
+}
 fn write_tar<W:Write>(root:&Path,entries:&mut BTreeMap<String,Entry>,out:W)->io::Result<()> {
     let mut tar=tar::Builder::new(out);
+    let mut source_buf=Zeroizing::new(vec![0u8;1024*1024]);
     // Reuse pinned parent chains for adjacent entries in the same directory.
     let mut pinned_parent:Option<(PathBuf,Vec<File>)>=None;
     for (name,e) in entries{
@@ -109,8 +136,8 @@ fn write_tar<W:Write>(root:&Path,entries:&mut BTreeMap<String,Entry>,out:W)->io:
         let tar_name=if name.is_empty(){"."}else{name.as_str()};tar.append_pax_extensions([("path",tar_name.as_bytes()),("mtime",time.as_bytes())])?;
         let mut header=tar::Header::new_gnu();header.set_entry_type(if e.dir{tar::EntryType::Directory}else{tar::EntryType::Regular});header.set_mode(if e.dir{0o700}else{0o600});header.set_uid(0);header.set_gid(0);header.set_size(e.size);header.set_mtime(e.modified.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
         if e.dir{tar.append_data(&mut header,"entry",io::empty())?;}else{
-            let mut r=HashingReader{r:(&mut f).take(e.size),h:Hasher::new(MessageDigest::sha256()).map_err(crypt)?};tar.append_data(&mut header,"entry",&mut r)?;
-            if r.r.limit()!=0{return Err(invalid("Nguồn bị cắt ngắn"));}
+            let mut r=HashingReader{r:SourceReadAhead::new((&mut f).take(e.size),&mut source_buf[..]),h:Hasher::new(MessageDigest::sha256()).map_err(crypt)?};tar.append_data(&mut header,"entry",&mut r)?;
+            if r.r.inner.limit()!=0||r.r.pos!=r.r.end{return Err(invalid("Nguồn bị cắt ngắn"));}
             let mut digest=[0u8;32];digest.copy_from_slice(r.h.finish().map_err(crypt)?.as_ref());drop(r);
             let after=f.metadata()?;if after.len()!=e.size||after.modified()?!=e.modified||e.digest.is_some_and(|d|d!=digest){return Err(invalid("Nội dung nguồn thay đổi"));}
             // Normal full lock obtains the hash from the exact bytes entering
@@ -402,7 +429,8 @@ pub fn restore_recovery_copy(archive:&Path,password:&[u8])->io::Result<PathBuf>{
 pub struct PreparedRestore{path:PathBuf,archive:PathBuf,session:crypto::ArchiveSession,expected:crypto::Verified,manifest:Extracted,input:File,parents:Vec<File>}
 impl PreparedRestore{
     pub fn path(&self)->&Path{&self.path}
-    pub fn finish(self)->io::Result<()>{finalize_unlock_inner(&self.archive,&[],Some((self.session,self.expected,self.manifest,self.input,self.parents)))}
+    pub fn finish(self)->io::Result<()>{self.finish_interactive(&mut |_|{})}
+    pub fn finish_interactive(self,report:&mut dyn FnMut(&str))->io::Result<()>{finalize_unlock_inner(&self.archive,&[],Some((self.session,self.expected,self.manifest,self.input,self.parents)),report)}
 }
 pub fn prepare_restore(archive:&Path,password:&[u8])->io::Result<PreparedRestore>{prepare_restore_interactive(archive,password,&mut |_|{})}
 pub fn prepare_restore_interactive(archive:&Path,password:&[u8],report:&mut dyn FnMut(&str))->io::Result<PreparedRestore>{
@@ -455,7 +483,7 @@ fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool,fast:bool,rep
             // durable write have succeeded. A failure preserves the ciphertext.
             Ok((parsed,verified))
         })?;
-        report(&format!("Giải mã và tạo tệp: {:.2}s",started.elapsed().as_secs_f64()));
+        report(&format!("Giải mã và tạo tệp: {:.2}s; {} tệp, {} thư mục, {:.2} MiB TAR",started.elapsed().as_secs_f64(),extracted.files.len(),extracted.dirs.len(),verified.plaintext_bytes as f64/1048576.));
         let flush_started=std::time::Instant::now();
         let mode=durability.finish()?;
         report(&format!("Đồng bộ dữ liệu xuống ổ đĩa: {:.2}s ({mode})",flush_started.elapsed().as_secs_f64()));
@@ -692,8 +720,8 @@ fn read_manifest(input:&mut File,session:&mut crypto::ArchiveSession,source:&Pat
 /// Unlock finalization after a verified restore. Never deletes
 /// source files. The selected archive is held exclusively until removed;
 /// every restored entry is pinned and hashed before the deletion.
-pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{finalize_unlock_inner(archive,password,None)}
-fn finalize_unlock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::ArchiveSession,crypto::Verified,Extracted,File,Vec<File>)>)->io::Result<()>{
+pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{finalize_unlock_inner(archive,password,None,&mut |_|{})}
+fn finalize_unlock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::ArchiveSession,crypto::Verified,Extracted,File,Vec<File>)>,report:&mut dyn FnMut(&str))->io::Result<()>{
     check_absolute(archive)?;
     if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}
     let source=archive.with_extension("");check_absolute(&source)?;reject_legacy_recovery(&source)?;
@@ -709,7 +737,10 @@ fn finalize_unlock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::A
         None=>{let mut input=win_fs::pin_exclusive_read(archive)?;let mut session=crypto::ArchiveSession::open(&mut input,password)?;let (manifest,expected)=read_manifest(&mut input,&mut session,&source)?;(input,session,expected,manifest,Vec::new())}
     };
     win_fs::guard_user_data(&source)?;win_fs::guard_user_data(archive)?;
+    let started=std::time::Instant::now();
     let _held=verified_tree(&source,&manifest,false,false,None)?;
+    report(&format!("Xác minh dữ liệu trước khi xóa archive: {:.2}s",started.elapsed().as_secs_f64()));
+    let started=std::time::Instant::now();
     let marker=match existing{
         Some(j) if j.action()=="finalize-unlock"=>j,
         Some(j)=>{j.complete()?;Journal::begin(&source,archive,archive,"finalize-unlock")?},
@@ -718,6 +749,8 @@ fn finalize_unlock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::A
     let id=crate::archive_acl::identity(&input)?;
     crate::archive_acl::unprotect(archive,&input)?;
     drop(input);
+    report(&format!("Journal và gỡ ACL: {:.2}s",started.elapsed().as_secs_f64()));
+    let started=std::time::Instant::now();
     // Reopen for exact-handle deletion and verify identity AND the entire
     // previously authenticated ciphertext digest (legacy: full authentication).
     // Never delete a replacement encountered in the gap.
@@ -725,6 +758,8 @@ fn finalize_unlock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::A
     if crate::archive_acl::identity(&input)?!=id||!session.verify_unchanged(&mut input,&expected)?{
         return Err(invalid("Archive đã thay đổi sau khi bỏ bảo vệ; giữ journal"));
     }
+    report(&format!("Kiểm tra lại ciphertext: {:.2}s",started.elapsed().as_secs_f64()));
+    let started=std::time::Instant::now();
     win_fs::remove_verified_entry(&input,false)?;
     drop(input);
     match fs::symlink_metadata(archive){
@@ -734,6 +769,7 @@ fn finalize_unlock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::A
     }
     marker.complete()?;
     let _=crate::password_store::forget_acl(&id);
+    report(&format!("Xóa archive và hoàn tất journal: {:.2}s",started.elapsed().as_secs_f64()));
     Ok(())
 }
 
@@ -778,6 +814,23 @@ mod finalization_limits{
         assert!(durability.pending.lock().unwrap().is_empty());
         for i in 0..64{assert_eq!(fs::read(dir.join(format!("file-{i}"))).unwrap(),b"restore-data");}
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]fn source_read_ahead_preserves_exact_bytes_and_clears_buffer(){
+        let data:Vec<u8>=(0..13777).map(|i|(i%251)as u8).collect();
+        let mut buf=Zeroizing::new(vec![0u8;1024]);
+        let mut output=Vec::new();
+        {
+            let mut r=SourceReadAhead::new(std::io::Cursor::new(&data).take(data.len()as u64),&mut buf[..]);
+            let mut small=[0u8;513];
+            loop{let n=r.read(&mut small).unwrap();if n==0{break;}output.extend_from_slice(&small[..n]);}
+            assert_eq!(r.inner.limit(),0);assert_eq!(r.pos,r.end);
+        }
+        assert_eq!(data,output);assert!(buf.iter().all(|b|*b==0));
+        {
+            let mut r=SourceReadAhead::new(std::io::Cursor::new(&data),&mut buf[..]);
+            let mut small=[0u8;7];r.read_exact(&mut small).unwrap();
+        }
+        assert!(buf.iter().all(|b|*b==0));
     }
     #[test]fn handle_budget_boundaries(){
         assert!(check_finalize_count(8193).is_ok());
