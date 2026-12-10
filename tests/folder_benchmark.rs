@@ -1,7 +1,7 @@
 #![cfg(windows)]
 // Full real-filesystem lock/unlock timings. Only synthetic files are used.
 // Report durations, not a hardware-dependent pass/fail threshold.
-use filelock::{folder::{prepare_lock_interactive,prepare_restore},password_store};
+use filelock::{folder::{prepare_lock_interactive,prepare_restore_interactive},password_store};
 use std::{fs,io::{Write,Read},path::PathBuf,time::Instant};
 const PW:&[u8]=b"FileLock synthetic filesystem benchmark password";
 struct Fixture(PathBuf);
@@ -46,7 +46,7 @@ fn complete_folder_transaction(){
     assert!(!src.exists());assert!(archive.is_file());drop(guard);
     let mut magic=[0u8;10];fs::File::open(&archive).unwrap().read_exact(&mut magic).unwrap();assert_eq!(&magic,filelock::crypto::MAGIC);
     println!("LOCK total {:.3}s | prepare {:.3}s | save + finalize {:.3}s",lock.as_secs_f64(),prepared.as_secs_f64(),(lock-prepared).as_secs_f64());
-    let start=Instant::now();let tx=prepare_restore(&archive,PW).unwrap();let prepared=start.elapsed();
+    let start=Instant::now();let tx=prepare_restore_interactive(&archive,PW,&mut |s|println!("Unlock: {s}")).unwrap();let prepared=start.elapsed();
     password_store::remember(&src,PW).unwrap();tx.finish().unwrap();let unlock=start.elapsed();
     println!("UNLOCK total {:.3}s | prepare {:.3}s | save + finalize {:.3}s",unlock.as_secs_f64(),prepared.as_secs_f64(),(unlock-prepared).as_secs_f64());
     assert!(!archive.exists());assert!(src.join("empty-directory").is_dir());
