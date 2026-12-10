@@ -23,7 +23,8 @@ fn check_absolute(p:&Path)->io::Result<()> {
     for c in p.components(){if let Component::Normal(n)=c{let n=n.to_str().ok_or_else(||invalid("Tên không phải Unicode"))?;if safe_member(n)?.len()!=1{return Err(invalid("Tên đường dẫn không hợp lệ"));}}}Ok(())
 }
 fn available(p:&Path)->io::Result<()> {match fs::symlink_metadata(p){Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e),Ok(_)=>Err(io::Error::new(io::ErrorKind::AlreadyExists,"Đích đã tồn tại; không ghi đè"))}}
-fn reject_legacy_recovery(folder:&Path)->io::Result<()>{let mut name=folder.as_os_str().to_os_string();name.push(".lock-recovery");available(Path::new(&name)).map_err(|e|io::Error::new(e.kind(),format!("Có .lock-recovery hoặc không xác minh được trạng thái: {e}. Giữ mọi bản dữ liệu.")))}
+fn recovery_path(folder:&Path)->PathBuf{let mut name=folder.as_os_str().to_os_string();name.push(".lock-recovery");PathBuf::from(name)}
+fn reject_legacy_recovery(folder:&Path)->io::Result<()>{available(&recovery_path(folder)).map_err(|e|io::Error::new(e.kind(),format!("Có .lock-recovery hoặc không xác minh được trạng thái: {e}. Giữ mọi bản dữ liệu.")))}
 fn random_name(parent:&Path,prefix:&str)->io::Result<PathBuf>{let mut b=[0;16];openssl::rand::rand_bytes(&mut b).map_err(crypt)?;Ok(parent.join(format!("{prefix}{}",b.iter().map(|x|format!("{x:02x}")).collect::<String>()))) }
 thread_local!{static HASH_BUFFER:std::cell::RefCell<Zeroizing<Vec<u8>>>=std::cell::RefCell::new(Zeroizing::new(vec![0;256*1024]));}
 fn hash_reader(r:&mut impl Read)->io::Result<[u8;32]>{
@@ -358,6 +359,7 @@ fn finalize_lock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::Arc
     let existing=Journal::open_completed_candidate(&source,archive)?;
     if existing.as_ref().is_some_and(|j|!matches!(j.action(),"finalize-lock"|"backup-copy"|"restore-copy")){return Err(invalid("Journal không phải giao dịch có thể hoàn tất khóa"));}
     let resume=existing.as_ref().is_some_and(|j|j.action()=="finalize-lock");
+    let stage_fresh=prepared.is_some()&&!resume;
     let mut input=win_fs::pin(archive,false)?;
     let manifest=match prepared{
         // Source snapshot was hashed during TAR production, and the exact TAR
@@ -367,45 +369,61 @@ fn finalize_lock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::Arc
         None=>{let mut session=crypto::ArchiveSession::open(&mut input,password)?;let (manifest,_)=read_manifest(&mut input,&mut session,&source)?;manifest}
     };
     win_fs::guard_user_data(&source)?;win_fs::guard_user_data(archive)?;
-    let mut held=match fs::symlink_metadata(&source){
-        Err(e)if e.kind()==io::ErrorKind::NotFound&&resume=>Vec::new(),
-        Err(e)=>return Err(e),
-        Ok(_)=>verified_tree(&source,&manifest,true,resume)?
-    };
-    // Ensure archive remains authenticated and held, and create a durable
-    // marker before the first irreversible removal. No path-based recursive
-    // deletion: delete only previously authenticated entries by exact handles.
+    // Normal lock follows Python: after authentication and durable ACL
+    // protection, move the source to a named recovery sibling. No original
+    // entry is removed until every entry is pinned and SHA-256 checked.
+    let recovery=recovery_path(&source);
+    let stage=if stage_fresh{&recovery}else{&source};
     let marker=match existing{
         Some(j) if resume=>j,
-        Some(j)=>{j.complete()?;Journal::begin(&source,archive,archive,"finalize-lock")?},
-        None=>Journal::begin(&source,archive,archive,"finalize-lock")?
+        Some(j)=>{j.complete()?;Journal::begin(&source,archive,stage,"finalize-lock")?},
+        None=>Journal::begin(&source,archive,stage,"finalize-lock")?
     };
-    crate::archive_acl::protect(archive,&input)?;
+    // Preserve the older explicit resume behavior for Rust transactions.
+    let mut held=if stage_fresh{
+        available(&recovery)?;
+        let root=win_fs::pin_for_verified_removal(&source,true)?;
+        crate::archive_acl::protect(archive,&input)?;
+        win_fs::rename_held(&root,&recovery)?;
+        match verified_tree(&recovery,&manifest,true,false,Some(&root)){
+            Ok(v)=>{drop(root);v},
+            Err(e)=>{
+                // No deletion has taken place. Restore the original name only
+                // through the same handle, without replacing another folder.
+                if available(&source).is_ok(){let _=win_fs::rename_held(&root,&source);}
+                return Err(io::Error::new(e.kind(),format!("{e}; giữ archive và nguồn hoặc .lock-recovery để kiểm tra")));
+            }
+        }
+    }else{
+        let held=match fs::symlink_metadata(&source){
+            Err(e)if e.kind()==io::ErrorKind::NotFound&&resume=>Vec::new(),
+            Err(e)=>return Err(e),
+            Ok(_)=>verified_tree(&source,&manifest,true,resume,None)?
+        };
+        crate::archive_acl::protect(archive,&input)?;held
+    };
     held.sort_by(|a,b| b.0.split('/').count().cmp(&a.0.split('/').count()).then_with(||a.1.cmp(&b.1)).then_with(||b.0.len().cmp(&a.0.len())));
     for (name,dir,f) in held{
         win_fs::remove_verified_entry(&f,dir).map_err(|e|io::Error::new(e.kind(),format!("Khóa chưa hoàn tất tại {name:?}: {e}; giữ nguyên archive và journal")))?;
         drop(f);
     }
-    match fs::symlink_metadata(&source){
-        Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
-        Err(e)=>return Err(e),
-        Ok(_)=>return Err(invalid("Thư mục nguồn vẫn tồn tại; giữ archive và journal"))
-    }
+    available(stage).map_err(|_|invalid("Thư mục nguồn hoặc .lock-recovery vẫn tồn tại; giữ archive và journal"))?;
+    if stage_fresh{available(&source).map_err(|_|invalid("Có thư mục mới tại đường dẫn nguồn; giữ archive và journal"))?;}
     marker.complete()?;
     Ok(crate::archive_guard::ArchiveGuard::from_finalized(input,_parents))
 }
 
-fn verified_tree(source:&Path,manifest:&Extracted,remove:bool,allow_subset:bool)->io::Result<Vec<(String,bool,File)>>{
+fn verified_tree(source:&Path,manifest:&Extracted,remove:bool,allow_subset:bool,root:Option<&File>)->io::Result<Vec<(String,bool,File)>>{
     // Bound OS handles; fail closed for trees larger than this initial engine.
     // All files must remain exclusively open between hashing and deletion.
     let expected_dirs:std::collections::BTreeSet<_>=manifest.dirs.values().cloned().collect();
     if !allow_subset{check_finalize_count(manifest.files.len()+expected_dirs.len()+1)?;}
     let mut held:Vec<(String,bool,File)>=Vec::new();
     let mut seen=std::collections::BTreeSet::new();
-    fn visit(path:&Path,name:String,held:&mut Vec<(String,bool,File)>,seen:&mut std::collections::BTreeSet<String>,dirs:&std::collections::BTreeSet<String>,files:&BTreeMap<String,[u8;32]>,remove:bool)->io::Result<()>{
+    fn visit(path:&Path,name:String,held:&mut Vec<(String,bool,File)>,seen:&mut std::collections::BTreeSet<String>,dirs:&std::collections::BTreeSet<String>,files:&BTreeMap<String,[u8;32]>,remove:bool,existing:Option<&File>)->io::Result<()>{
         if held.len()>=MAX_FINALIZE_HANDLES||name.matches('/').count()>128||!seen.insert(name.clone()){return Err(invalid("Cây nguồn vượt giới hạn hoặc bị trùng"));}
         let dir=fs::symlink_metadata(path)?.is_dir();
-        let f=if remove{win_fs::pin_for_verified_removal(path,dir)?}else{win_fs::pin(path,dir)?};
+        let f=if let Some(root)=existing{if !dir{return Err(invalid("Thư mục nguồn đã thay đổi"));}root.try_clone()?}else if remove{win_fs::pin_for_verified_removal(path,dir)?}else{win_fs::pin(path,dir)?};
         if dir{
             if !name.is_empty()&&!dirs.contains(&name){return Err(invalid("Có thư mục không nằm trong archive"));}
             held.push((name.clone(),true,f));
@@ -413,14 +431,14 @@ fn verified_tree(source:&Path,manifest:&Extracted,remove:bool,allow_subset:bool)
                 let c=child?;let part=c.file_name().into_string().map_err(|_|invalid("Tên không phải Unicode"))?;
                 if safe_member(&part)?.len()!=1{return Err(invalid("Tên không an toàn"));}
                 let child_name=if name.is_empty(){part}else{format!("{name}/{part}")};
-                visit(&c.path(),child_name,held,seen,dirs,files,remove)?;
+                visit(&c.path(),child_name,held,seen,dirs,files,remove,None)?;
             }
         }else{
             if !files.contains_key(&name){return Err(invalid("Có tệp không nằm trong archive"));}
             held.push((name,false,f));
         }Ok(())
     }
-    visit(source,String::new(),&mut held,&mut seen,&expected_dirs,&manifest.files,remove)?;
+    visit(source,String::new(),&mut held,&mut seen,&expected_dirs,&manifest.files,remove,root)?;
     if (!allow_subset&&held.len()!=manifest.files.len()+expected_dirs.len()+1)||!held.first().is_some_and(|(_,dir,_)|*dir){
         return Err(invalid("Thiếu mục nguồn so với archive"));
     }
@@ -483,7 +501,7 @@ fn finalize_unlock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::A
         None=>{let mut input=win_fs::pin_exclusive_read(archive)?;let mut session=crypto::ArchiveSession::open(&mut input,password)?;let (manifest,expected)=read_manifest(&mut input,&mut session,&source)?;(input,session,expected,manifest,Vec::new())}
     };
     win_fs::guard_user_data(&source)?;win_fs::guard_user_data(archive)?;
-    let _held=verified_tree(&source,&manifest,false,false)?;
+    let _held=verified_tree(&source,&manifest,false,false,None)?;
     let marker=match existing{
         Some(j) if j.action()=="finalize-unlock"=>j,
         Some(j)=>{j.complete()?;Journal::begin(&source,archive,archive,"finalize-unlock")?},
