@@ -1,0 +1,59 @@
+#![cfg(windows)]
+// Full real-filesystem lock/unlock timings. Only synthetic files are used.
+// Report durations, not a hardware-dependent pass/fail threshold.
+use filelock::{folder::{prepare_lock_interactive,prepare_restore},password_store};
+use std::{fs,io::{Write,Read},path::PathBuf,time::Instant};
+const PW:&[u8]=b"FileLock synthetic filesystem benchmark password";
+struct Fixture(PathBuf);
+impl Fixture{
+    fn new()->Self{
+        let mut r=[0u8;16];openssl::rand::rand_bytes(&mut r).unwrap();
+        let root=std::env::temp_dir().join(format!("filelock-perf-{}",r.iter().map(|x|format!("{x:02x}")).collect::<String>()));
+        fs::create_dir(&root).unwrap();Self(root)
+    }
+}
+impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+#[test]
+#[ignore = "explicit filesystem benchmark; synthetic files only"]
+fn complete_folder_transaction(){
+    let t=Fixture::new();let src=t.0.join("SyntheticProfile");fs::create_dir(&src).unwrap();
+    let mut expected=Vec::new();let mut total=0u64;
+    // Cache-style nested directories and 4096 small files with varied sizes.
+    for d in 0..64{
+        let sub=src.join(format!("Cache-{d:02}"));fs::create_dir(&sub).unwrap();
+        for i in 0..64{
+            let rel=PathBuf::from(format!("Cache-{d:02}/file-{i:02}"));
+            let n=1024+((d*997+i*173)%63)*1024;
+            let data=vec![(d+i)as u8;n];fs::write(src.join(&rel),&data).unwrap();
+            expected.push((rel,openssl::sha::sha256(&data)));total+=n as u64;
+        }
+    }
+    // Medium/large profile files; generate on disk in bounded chunks.
+    let mut buf=vec![0u8;1024*1024];
+    for i in 0..4{
+        let rel=PathBuf::from(format!("large-{i}"));let mut f=fs::File::create(src.join(&rel)).unwrap();
+        let mut h=openssl::sha::Sha256::new();
+        for block in 0..64{buf.fill((i*31+block)as u8);f.write_all(&buf).unwrap();h.update(&buf);total+=buf.len()as u64;}
+        f.sync_all().unwrap();expected.push((rel,h.finish()));
+    }
+    fs::create_dir(src.join("empty-directory")).unwrap();
+    println!("Filesystem fixture: {} files, {:.2} MiB; logical CPUs: {:?}",expected.len(),total as f64/1048576.,std::thread::available_parallelism());
+    let start=Instant::now();
+    let tx=prepare_lock_interactive(&src,PW,&mut |_|false,&mut |s|println!("Lock: {s}")).unwrap();
+    let archive=tx.path().to_owned();let prepared=start.elapsed();
+    password_store::remember(&src,PW).unwrap();
+    let guard=tx.finish().unwrap();let lock=start.elapsed();
+    assert!(!src.exists());assert!(archive.is_file());drop(guard);
+    println!("LOCK total {:.3}s | prepare {:.3}s | save + finalize {:.3}s",lock.as_secs_f64(),prepared.as_secs_f64(),(lock-prepared).as_secs_f64());
+    let start=Instant::now();let tx=prepare_restore(&archive,PW).unwrap();let prepared=start.elapsed();
+    password_store::remember(&src,PW).unwrap();tx.finish().unwrap();let unlock=start.elapsed();
+    println!("UNLOCK total {:.3}s | prepare {:.3}s | save + finalize {:.3}s",unlock.as_secs_f64(),prepared.as_secs_f64(),(unlock-prepared).as_secs_f64());
+    assert!(!archive.exists());assert!(src.join("empty-directory").is_dir());
+    for (rel,hash) in expected{
+        let mut file=fs::File::open(src.join(&rel)).unwrap();let mut h=openssl::sha::Sha256::new();
+        loop{let n=file.read(&mut buf).unwrap();if n==0{break;}h.update(&buf[..n]);}
+        assert_eq!(h.finish(),hash,"restored file {rel:?}");
+    }
+    password_store::forget(&src).unwrap();
+    println!("Verified every restored file against its original SHA-256. Fixture generation and independent post-check excluded from timed operations.");
+}
