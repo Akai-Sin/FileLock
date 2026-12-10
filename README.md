@@ -4,7 +4,7 @@ Native Rust Windows folder encryption. New `.lock` archives use the independent 
 
 Features: lock/unlock, recovery, DPAPI password storage, NTFS archive protection, Chrome profile management. Default builds enable full locking. Use `--no-default-features` for copy-only mode.
 
-Development build: keep independent backups, Windows acceptance is not yet complete. See [usage](README.txt) and [migration notes](MIGRATION.md). CI builds `FileLock.zip` with EXEs, installers and checksums. Use offline setup before a matching release exists.
+Development build: keep independent backups, Windows acceptance is not yet complete. See [usage](README.txt) and [migration notes](MIGRATION.md). CI builds `FileLock-Setup.exe` (self-contained native Windows installer), `FileLock.zip` (portable app), and SHA-256 checksums. Setup runs offline without PowerShell or additional runtimes. Install per user, select a FileLock folder, optionally create a desktop shortcut, and uninstall from Windows Settings. Setup refuses to replace unregistered files and never recursively removes folders or personal data. Close FileLock before updating or uninstalling. Old preview installations must be removed separately via their original Windows Settings entry.
 
 Current high-security format: Argon2id 2 GiB (1 pass, 4 lanes), independent random DEK wrapped with AES-GCM, HKDF-SHA256 epoch keys every 256 frames, locked key buffers. Previous format 02 is also incompatible. Keep old builds until migration is complete. See FORMAT.md.
 
