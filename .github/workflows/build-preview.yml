@@ -1,7 +1,7 @@
 name: FileLock Windows preview
 on:
   push:
-    branches: [main, native-setup-validation, python-lock-engine-validation]
+    branches: [main, native-setup-validation, python-lock-engine-validation, native-fast-engine-validation]
     paths: ['.github/workflows/build-preview.yml', 'src/**', 'tests/**', 'installer/**', 'assets/**', 'Cargo.toml', 'Cargo.lock', 'build.rs', 'legacy/**']
   workflow_dispatch:
     inputs:
@@ -132,6 +132,13 @@ jobs:
           cargo +stable test --release --locked --no-fail-fast --target x86_64-pc-windows-msvc -- --test-threads=1 || exit /b 1
           rem Also compile the non-destructive fallback.
           cargo +stable check --locked --target x86_64-pc-windows-msvc --no-default-features || exit /b 1
+      - name: Benchmark complete filesystem transaction
+        if: github.ref == 'refs/heads/native-fast-engine-validation' || inputs.benchmark
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          set "RUSTFLAGS=-C target-feature=+crt-static"
+          cargo +stable test --release --locked --target x86_64-pc-windows-msvc --test folder_benchmark -- --ignored --nocapture --test-threads=1 || exit /b 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: FileLock-Windows-preview
