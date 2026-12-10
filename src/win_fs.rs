@@ -84,6 +84,35 @@ pub fn private_dir(path:&Path)->io::Result<File>{
     inspect_file(f)?;
     win::delete_marker(f)
 }
+// Only an already authorized process can open a local volume for flushing.
+// Resolve the GUID from the held staging directory itself, never a user
+// supplied raw device path. No raw sector reads/writes, locking or dismount.
+#[cfg(windows)]
+pub(crate) fn try_volume_flush_handle(directory:&File)->Option<File>{
+    use std::os::windows::io::{AsRawHandle,FromRawHandle};
+    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Storage::FileSystem::{GetFinalPathNameByHandleW,GetVolumeInformationByHandleW,GetDriveTypeW,CreateFileW}};
+    unsafe{
+        let handle=directory.as_raw_handle();
+        let mut fs_name=[0u16;32];
+        if GetVolumeInformationByHandleW(handle,std::ptr::null_mut(),0,std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut(),fs_name.as_mut_ptr(),fs_name.len()as u32)==0{return None;}
+        let n=fs_name.iter().position(|x|*x==0)?;
+        if !String::from_utf16_lossy(&fs_name[..n]).eq_ignore_ascii_case("NTFS"){return None;}
+        let mut buf=vec![0u16;32768];
+        let n=GetFinalPathNameByHandleW(handle,buf.as_mut_ptr(),buf.len()as u32,1)as usize; // VOLUME_NAME_GUID
+        if n==0||n>=buf.len(){return None;}
+        let path=String::from_utf16(&buf[..n]).ok()?;
+        let tail=path.strip_prefix(r"\\?\Volume{")?;
+        let (guid,_)=tail.split_once("}\\")?;
+        if guid.len()!=36||!guid.bytes().enumerate().all(|(i,c)|if [8,13,18,23].contains(&i){c==b'-'}else{c.is_ascii_hexdigit()}){return None;}
+        let name=format!(r"\\?\Volume{{{guid}}}");
+        let root:Vec<u16>=format!("{name}\\").encode_utf16().chain(Some(0)).collect();
+        if GetDriveTypeW(root.as_ptr())!=3{return None;} // DRIVE_FIXED
+        let dev:Vec<u16>=name.encode_utf16().chain(Some(0)).collect();
+        let h=CreateFileW(dev.as_ptr(),0x40000000,3,std::ptr::null(),3,0,std::ptr::null_mut());
+        if h==INVALID_HANDLE_VALUE||h.is_null(){return None;}
+        Some(File::from_raw_handle(h))
+    }
+}
 #[cfg(windows)] pub(crate) fn inspect_file(f:&File)->io::Result<()>{check(&f.metadata()?,false)?;win::inspect(f,false)}
 // Caller must hold and authenticate a separate archive and compare every
 // source entry to its manifest before committing any removal.
