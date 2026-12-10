@@ -7,4 +7,8 @@ fn main() {
     let result = Command::new("rc.exe").arg("/nologo").arg("/fo").arg(&out).arg("assets/FileLock.rc").status().expect("Install MSVC + Windows SDK and use x64 Native Tools environment (rc.exe)");
     assert!(result.success(), "Resource compilation failed");
     println!("cargo:rustc-link-arg-bin=FileLock={}", out.display());
+    if env::var_os("CARGO_FEATURE_NATIVE_INSTALLER").is_some() {
+        println!("cargo:rerun-if-changed=dist/FileLock.exe");
+        println!("cargo:rustc-link-arg-bin=FileLock-Setup={}", out.display());
+    }
 }
