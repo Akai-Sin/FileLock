@@ -17,6 +17,15 @@ fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(Some(0)).collect()}
 fn px(v:i32,s:f32)->i32{(v as f32*s).round() as i32}
 unsafe fn get_text(h:HWND)->Vec<u16>{let n=GetWindowTextLengthW(h).max(0) as usize;let mut b=vec![0;n+1];let got=GetWindowTextW(h,b.as_mut_ptr(),b.len() as i32).max(0) as usize;b.truncate(got);b}
 unsafe fn set_text(h:HWND,s:&str){SetWindowTextW(h,wide(s).as_ptr());}
+// Explicitly use the same ASCII asterisk in every native password editor.
+// Windows may choose a different default mask depending on the edit theme.
+const PASSWORD_MASK:usize=b'*' as usize;
+unsafe fn set_password_visibility(h:HWND,visible:bool){
+    SendMessageW(h,EM_SETPASSWORDCHAR,if visible{0}else{PASSWORD_MASK},0);
+    // Invalidate the entire editor, including its previously painted mask,
+    // when the glyph width changes. Native EDIT retains text and selection.
+    RedrawWindow(h,null(),null_mut(),RDW_INVALIDATE|RDW_ERASE|RDW_UPDATENOW);
+}
 unsafe fn child(h:HWND,class:&str,text:&str,style:u32,id:i32)->HWND{CreateWindowExW(0,wide(class).as_ptr(),wide(text).as_ptr(),WS_CHILD|WS_VISIBLE|style,0,0,1,1,h,id as usize as HMENU,GetModuleHandleW(null()),null())}
 unsafe fn scale(h:HWND)->f32{let dpi=GetDpiForWindow(h);if dpi==0{1.0}else{dpi as f32/96.}}
 // Tk Entry has one flat highlight border. Draw that border and background
@@ -85,6 +94,25 @@ unsafe fn focus_edit_padding(parent:HWND,edit:HWND,l:LPARAM){
 #[cfg(test)]
 mod center_edit_tests{
     use super::*;
+    #[test]fn native_password_mask_is_consistent(){
+        unsafe{
+            let h=CreateWindowExW(0,wide("EDIT").as_ptr(),wide("").as_ptr(),WS_POPUP|ES_PASSWORD as u32|ES_AUTOHSCROLL as u32,0,0,180,30,null_mut(),null_mut(),GetModuleHandleW(null()),null());
+            assert!(!h.is_null());
+            set_password_visibility(h,false);
+            assert_eq!(SendMessageW(h,EM_GETPASSWORDCHAR,0,0)as usize,PASSWORD_MASK);
+            set_text(h,"Synthetic-test");
+            SendMessageW(h,EM_SETSEL,2,5);
+            let selection=SendMessageW(h,EM_GETSEL,0,0);
+            for visible in [true,false,true,false]{
+                set_password_visibility(h,visible);
+                assert_eq!(SendMessageW(h,EM_GETPASSWORDCHAR,0,0)as usize,if visible{0}else{PASSWORD_MASK});
+                assert_eq!(get_text(h), "Synthetic-test".encode_utf16().collect::<Vec<_>>());
+                assert_eq!(SendMessageW(h,EM_GETSEL,0,0),selection);
+            }
+            set_text(h,"");SendMessageW(h,EM_EMPTYUNDOBUFFER,0,0);
+            DestroyWindow(h);
+        }
+    }
     #[test]fn vertical_padding_is_balanced(){
         assert_eq!(centered_insets(37,20),(8,9));
         assert_eq!(centered_insets(36,20),(8,8));
@@ -156,7 +184,7 @@ impl App{
     unsafe fn new(hwnd:HWND,icon:HICON)->Self{
         let font=font(14,false,scale(hwnd));
         let mut a=Self{hwnd,controls:vec![],font,log_font:null_mut(),log_scroll:(-1,-1,-1),last_log_check:Instant::now(),first_frame_ready:false,label_fonts:BTreeMap::new(),scene:None,frame:None,particles:crate::renderer::Particles::new(),header:crate::renderer::header_rgba(),last_motion:Instant::now(),hover:null_mut(),wheel_remainder:0,renderer:Renderer::new(),icon,scroll:0,moving:false,show_pw:false,busy:false,active_action:0,rx:None,conflict_rx:None,guards:BTreeMap::new(),status:"● CHƯA CHỌN THƯ MỤC".into(),detail:"Chọn đường dẫn thư mục hoặc tệp .lock để kiểm tra.".into(),current:"Chưa chọn đường dẫn".into(),saved_label:"Chưa lưu mật khẩu".into(),saved_color:SOFT,path_dirty:None,footer:"Sẵn sàng".into(),logs:vec![],start:Instant::now(),force_gdi:std::env::args().any(|x|x=="--gdi")};
-        for (id,secret) in [(ID_FOLDER,false),(ID_PW,true),(ID_PROFILE,false),(ID_CHROME,false)]{let h=child(hwnd,"EDIT","",WS_TABSTOP|ES_AUTOHSCROLL as u32|if secret{ES_PASSWORD as u32}else{0},id);SendMessageW(h,EM_SETLIMITTEXT,if secret{1024}else{32767},0);a.add(id,h);init_flat_edit(h);}
+        for (id,secret) in [(ID_FOLDER,false),(ID_PW,true),(ID_PROFILE,false),(ID_CHROME,false)]{let h=child(hwnd,"EDIT","",WS_TABSTOP|ES_AUTOHSCROLL as u32|if secret{ES_PASSWORD as u32}else{0},id);SendMessageW(h,EM_SETLIMITTEXT,if secret{1024}else{32767},0);a.add(id,h);init_flat_edit(h);if secret{set_password_visibility(h,false);}}
         let h=child(hwnd,"EDIT","",WS_BORDER|ES_MULTILINE as u32|ES_AUTOVSCROLL as u32|ES_READONLY as u32,ID_LOG);a.add(ID_LOG,h);
         SendMessageW(h,EM_SETMARGINS,3,((px(9,scale(hwnd))as isize)<<16)|px(9,scale(hwnd))as isize);
         a.log_font=log_font(scale(hwnd));if !a.log_font.is_null(){SendMessageW(h,WM_SETFONT,a.log_font as usize,0);}
@@ -247,7 +275,7 @@ impl App{
         let mut defer=BeginDeferWindowPos(placements.len() as i32+4);for (id,b) in placements.into_iter().chain(main_edit_boxes(l)) {let h=self.control(id);let outer=scaled_rect(b,s,top-self.scroll);let inner=if [ID_FOLDER,ID_PW,ID_PROFILE,ID_CHROME].contains(&id){centered_edit_rect(h,outer)}else{outer};let (xx,yy,ww,hh)=(inner.x,inner.y,inner.w,inner.h);if custom(){ShowWindow(h,if outer.y<top{SW_HIDE}else{SW_SHOWNA});}if !defer.is_null(){defer=DeferWindowPos(defer,h,null_mut(),xx,yy,ww,hh,SWP_NOZORDER|SWP_NOACTIVATE);}else{MoveWindow(h,xx,yy,ww,hh,1);}}if !defer.is_null(){EndDeferWindowPos(defer);}InvalidateRect(self.hwnd,null(),0);
     }
     unsafe fn read_password(&mut self)->Option<Zeroizing<Vec<u8>>>{
-        let h=self.control(ID_PW);let mut raw=Zeroizing::new(get_text(h));let decoded=String::from_utf16(&raw);raw.zeroize();set_text(h,"");SendMessageW(h,EM_EMPTYUNDOBUFFER,0,0);if self.show_pw{self.show_pw=false;SendMessageW(h,EM_SETPASSWORDCHAR,0x2022,0);set_text(self.control(SHOW),"HIỆN");InvalidateRect(h,null(),1);}
+        let h=self.control(ID_PW);let mut raw=Zeroizing::new(get_text(h));let decoded=String::from_utf16(&raw);raw.zeroize();set_text(h,"");SendMessageW(h,EM_EMPTYUNDOBUFFER,0,0);if self.show_pw{self.show_pw=false;set_password_visibility(h,false);set_text(self.control(SHOW),"HIỆN");InvalidateRect(h,null(),1);}
         match decoded{Ok(s)=>Some(Zeroizing::new(s.into_bytes())),Err(_)=>{self.log("Mật khẩu Unicode không hợp lệ.");None}}
     }
     unsafe fn change_password(&mut self){
@@ -724,7 +752,7 @@ unsafe fn password_dialog_proc_inner(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->isize
         for (idx,(_,y)) in st.mode.fields().iter().enumerate(){
             let h=child(hwnd,"EDIT","",WS_TABSTOP|ES_PASSWORD as u32|ES_AUTOHSCROLL as u32,401+idx as i32);
             if h.is_null(){EndDialog(hwnd,0);return 1;}
-            SendMessageW(h,WM_SETFONT,st.font as usize,0);SendMessageW(h,EM_SETLIMITTEXT,1024,0);SendMessageW(h,EM_SETPASSWORDCHAR,0x2022,0);init_flat_edit(h);
+            SendMessageW(h,WM_SETFONT,st.font as usize,0);SendMessageW(h,EM_SETLIMITTEXT,1024,0);set_password_visibility(h,false);init_flat_edit(h);
             let outer=scaled_rect(Rect::new(if change{26}else{28},*y,entry_width,if change{36}else{38}),sc,0);
             let inner=centered_edit_rect(h,outer);MoveWindow(h,inner.x,inner.y,inner.w,inner.h,1);st.entries.push(h);
         }
@@ -777,7 +805,7 @@ unsafe fn password_dialog_proc_inner(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->isize
         },
         WM_COMMAND=>{
             let id=(w&0xffff)as i32;
-            if id==404{st.visible=!st.visible;for &h in &st.entries{SendMessageW(h,EM_SETPASSWORDCHAR,if st.visible{0}else{0x2022},0);InvalidateRect(h,null(),1);}set_text(GetDlgItem(hwnd,404),if st.visible{"ẨN"}else{"HIỆN"});return 1;}
+            if id==404{st.visible=!st.visible;for &h in &st.entries{set_password_visibility(h,st.visible);}set_text(GetDlgItem(hwnd,404),if st.visible{"ẨN"}else{"HIỆN"});return 1;}
             if id==IDCANCEL{clear_password_entries(st);EndDialog(hwnd,0);return 1;}
             if id==IDOK{
                 let mut values=Vec::new();
@@ -952,8 +980,8 @@ unsafe fn combined_picker(owner:HWND,dialog:&windows::Win32::UI::Shell::IFileOpe
 }
 fn app_mut<T>(f:impl FnOnce(&mut App)->T)->Option<T>{APP.with(|a|{let mut b=a.try_borrow_mut().ok()?;b.as_mut().map(f)})}
 unsafe fn command(hwnd:HWND,id:i32){
-    if [BROWSE,BROWSE_ARCHIVE,BROWSE_PROFILE,BROWSE_CHROME].contains(&id){if app_mut(|a|a.busy).unwrap_or(true){return;}let kind=match id{BROWSE=>PickKind::Combined,BROWSE_PROFILE=>PickKind::Folder,BROWSE_ARCHIVE=>PickKind::Archive,_=>PickKind::Chrome};let picked=match pick_native(hwnd,kind){Ok(v)=>v,Err(e)=>{app_mut(|a|a.log(&format!("Không mở được hộp thoại hoặc đường dẫn không hợp lệ: {e}")));return;}};if let Some(path)=picked{app_mut(|a|{let field=match id{BROWSE|BROWSE_ARCHIVE=>ID_FOLDER,BROWSE_PROFILE=>ID_PROFILE,_=>ID_CHROME};let wide:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).chain(Some(0)).collect();SetWindowTextW(a.control(field),wide.as_ptr());if field==ID_FOLDER{set_text(a.control(ID_PW),"");SendMessageW(a.control(ID_PW),EM_EMPTYUNDOBUFFER,0,0);a.show_pw=false;SendMessageW(a.control(ID_PW),EM_SETPASSWORDCHAR,0x2022,0);set_text(a.control(SHOW),"HIỆN");}a.refresh();if field==ID_FOLDER{a.reattach_protection();}});}return;}
-    app_mut(|a|match id{AUTO=>{if !a.busy&&FINALIZE{AUTO_CHECKED.with(|c|c.set(!c.get()));InvalidateRect(a.control(AUTO),null(),0);}},REFRESH=>{a.refresh();a.reattach_protection();},CLEAR=>{a.logs.clear();set_text(a.control(ID_LOG),"");InvalidateRect(hwnd,null(),0);},SHOW=>{a.show_pw=!a.show_pw;SendMessageW(a.control(ID_PW),EM_SETPASSWORDCHAR,if a.show_pw{0}else{0x2022},0);InvalidateRect(a.control(ID_PW),null(),1);set_text(a.control(SHOW),if a.show_pw{"ẨN"}else{"HIỆN"});},CHANGE=>a.change_password(),FORGET=>a.forget_password(),LAUNCH=>a.launch_chrome(),CACHE=>a.clean_cache(),LOCK|UNLOCK|VERIFY=>a.operation(id),OPEN=>{let selected=a.path(ID_FOLDER);let p=if selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!selected.is_dir(){selected.with_extension("")}else{selected};if p.is_dir()&&p.is_absolute(){let path:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain(Some(0)).collect();let ret=ShellExecuteW(hwnd,wide("open").as_ptr(),path.as_ptr(),null(),null(),SW_SHOWNORMAL);if ret as usize<=32{a.log("Không mở được thư mục.");}}else{a.log("Hãy chọn thư mục hiện có.");}},_=>{}});
+    if [BROWSE,BROWSE_ARCHIVE,BROWSE_PROFILE,BROWSE_CHROME].contains(&id){if app_mut(|a|a.busy).unwrap_or(true){return;}let kind=match id{BROWSE=>PickKind::Combined,BROWSE_PROFILE=>PickKind::Folder,BROWSE_ARCHIVE=>PickKind::Archive,_=>PickKind::Chrome};let picked=match pick_native(hwnd,kind){Ok(v)=>v,Err(e)=>{app_mut(|a|a.log(&format!("Không mở được hộp thoại hoặc đường dẫn không hợp lệ: {e}")));return;}};if let Some(path)=picked{app_mut(|a|{let field=match id{BROWSE|BROWSE_ARCHIVE=>ID_FOLDER,BROWSE_PROFILE=>ID_PROFILE,_=>ID_CHROME};let wide:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).chain(Some(0)).collect();SetWindowTextW(a.control(field),wide.as_ptr());if field==ID_FOLDER{set_text(a.control(ID_PW),"");SendMessageW(a.control(ID_PW),EM_EMPTYUNDOBUFFER,0,0);a.show_pw=false;set_password_visibility(a.control(ID_PW),false);set_text(a.control(SHOW),"HIỆN");}a.refresh();if field==ID_FOLDER{a.reattach_protection();}});}return;}
+    app_mut(|a|match id{AUTO=>{if !a.busy&&FINALIZE{AUTO_CHECKED.with(|c|c.set(!c.get()));InvalidateRect(a.control(AUTO),null(),0);}},REFRESH=>{a.refresh();a.reattach_protection();},CLEAR=>{a.logs.clear();set_text(a.control(ID_LOG),"");InvalidateRect(hwnd,null(),0);},SHOW=>{a.show_pw=!a.show_pw;set_password_visibility(a.control(ID_PW),a.show_pw);set_text(a.control(SHOW),if a.show_pw{"ẨN"}else{"HIỆN"});},CHANGE=>a.change_password(),FORGET=>a.forget_password(),LAUNCH=>a.launch_chrome(),CACHE=>a.clean_cache(),LOCK|UNLOCK|VERIFY=>a.operation(id),OPEN=>{let selected=a.path(ID_FOLDER);let p=if selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!selected.is_dir(){selected.with_extension("")}else{selected};if p.is_dir()&&p.is_absolute(){let path:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain(Some(0)).collect();let ret=ShellExecuteW(hwnd,wide("open").as_ptr(),path.as_ptr(),null(),null(),SW_SHOWNORMAL);if ret as usize<=32{a.log("Không mở được thư mục.");}}else{a.log("Hãy chọn thư mục hiện có.");}},_=>{}});
 }
 unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
     if custom()&&[WM_NCHITTEST,WM_NCMOUSEMOVE,WM_NCMOUSELEAVE,WM_NCLBUTTONDOWN,WM_NCLBUTTONUP].contains(&msg){let mut out=0;if DwmDefWindowProc(hwnd,msg,w,l,&mut out)!=0{return out;}}
@@ -964,7 +992,7 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
         WM_ENTERSIZEMOVE=>{app_mut(|a|a.moving=true);return 0;},
         WM_EXITSIZEMOVE=>{app_mut(|a|{a.moving=false;a.last_motion=Instant::now();a.layout();});return 0;},
         WM_SIZE=>{if w!=SIZE_MINIMIZED as usize{app_mut(|a|{a.last_motion=Instant::now();a.layout();});}return 0;},
-        WM_DPICHANGED=>{let r=&*(l as *const RECT);SetWindowPos(hwnd,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);app_mut(|a|{let f=font(14,false,scale(hwnd));for (id,h) in &a.controls{SendMessageW(*h,WM_SETFONT,f as usize,1);if [ID_FOLDER,ID_PW,ID_PROFILE,ID_CHROME].contains(id){init_flat_edit(*h);}}let old=a.font;a.font=f;DeleteObject(old);let old_log=a.log_font;a.log_font=log_font(scale(hwnd));if !a.log_font.is_null(){SendMessageW(a.control(ID_LOG),WM_SETFONT,a.log_font as usize,1);}if !old_log.is_null(){DeleteObject(old_log);}for (_,font) in std::mem::take(&mut a.label_fonts){DeleteObject(font);}a.scene=None;a.frame=None;a.layout();});return 0;},
+        WM_DPICHANGED=>{let r=&*(l as *const RECT);SetWindowPos(hwnd,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);app_mut(|a|{let f=font(14,false,scale(hwnd));for (id,h) in &a.controls{SendMessageW(*h,WM_SETFONT,f as usize,1);if [ID_FOLDER,ID_PW,ID_PROFILE,ID_CHROME].contains(id){init_flat_edit(*h);}if *id==ID_PW{set_password_visibility(*h,a.show_pw);}}let old=a.font;a.font=f;DeleteObject(old);let old_log=a.log_font;a.log_font=log_font(scale(hwnd));if !a.log_font.is_null(){SendMessageW(a.control(ID_LOG),WM_SETFONT,a.log_font as usize,1);}if !old_log.is_null(){DeleteObject(old_log);}for (_,font) in std::mem::take(&mut a.label_fonts){DeleteObject(font);}a.scene=None;a.frame=None;a.layout();});return 0;},
         WM_VSCROLL|WM_MOUSEWHEEL=>{app_mut(|a|{a.last_motion=Instant::now();let s=scale(hwnd);if msg==WM_MOUSEWHEEL{let delta=((w>>16)as i16 as i32)+a.wheel_remainder;let ticks=delta/120;a.wheel_remainder=delta%120;a.scroll=a.scroll.saturating_sub(ticks*px(60,s));}else{match w as u16 as i32{SB_LINEUP=>a.scroll-=px(40,s),SB_LINEDOWN=>a.scroll+=px(40,s),SB_PAGEUP=>a.scroll-=px(350,s),SB_PAGEDOWN=>a.scroll+=px(350,s),SB_TOP=>a.scroll=0,SB_BOTTOM=>a.scroll=i32::MAX,SB_THUMBTRACK|SB_THUMBPOSITION=>{let mut si:SCROLLINFO=std::mem::zeroed();si.cbSize=std::mem::size_of::<SCROLLINFO>() as u32;si.fMask=SIF_TRACKPOS;if GetScrollInfo(hwnd,SB_VERT,&mut si)!=0{a.scroll=si.nTrackPos;}},_=>{}}}a.layout();});return 0;},
         WM_ERASEBKGND=>return 1,
         WM_PAINT=>{let mut ps:PAINTSTRUCT=std::mem::zeroed();let dc=BeginPaint(hwnd,&mut ps);if app_mut(|a|a.paint(dc)).is_none(){draw_ready_frame(hwnd,dc);}EndPaint(hwnd,&ps);return 0;},
@@ -990,7 +1018,7 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             }).flatten();
             if let Some(h)=target{focus_edit_padding(hwnd,h,l);return 0;}
         },
-        WM_COMMAND=>{let id=(w&0xffff)as i32;let notification=(w>>16)&0xffff;if [ID_FOLDER,ID_PW,ID_PROFILE,ID_CHROME].contains(&id)&&(notification==EN_SETFOCUS as usize||notification==EN_KILLFOCUS as usize){InvalidateRect(hwnd,null(),0);return 0;}if id==ID_FOLDER&&notification==EN_CHANGE as usize{app_mut(|a|if !a.busy{set_text(a.control(ID_PW),"");SendMessageW(a.control(ID_PW),EM_EMPTYUNDOBUFFER,0,0);a.show_pw=false;SendMessageW(a.control(ID_PW),EM_SETPASSWORDCHAR,0x2022,0);set_text(a.control(SHOW),"HIỆN");a.saved_label="Đang kiểm tra…".into();a.saved_color=SOFT;a.path_dirty=Some(Instant::now());for id in [OPEN,LOCK,UNLOCK,VERIFY,CHANGE,FORGET]{EnableWindow(a.control(id),0);}InvalidateRect(hwnd,null(),0);});}else if notification==BN_CLICKED as usize{command(hwnd,id);}return 0;},
+        WM_COMMAND=>{let id=(w&0xffff)as i32;let notification=(w>>16)&0xffff;if [ID_FOLDER,ID_PW,ID_PROFILE,ID_CHROME].contains(&id)&&(notification==EN_SETFOCUS as usize||notification==EN_KILLFOCUS as usize){InvalidateRect(hwnd,null(),0);return 0;}if id==ID_FOLDER&&notification==EN_CHANGE as usize{app_mut(|a|if !a.busy{set_text(a.control(ID_PW),"");SendMessageW(a.control(ID_PW),EM_EMPTYUNDOBUFFER,0,0);a.show_pw=false;set_password_visibility(a.control(ID_PW),false);set_text(a.control(SHOW),"HIỆN");a.saved_label="Đang kiểm tra…".into();a.saved_color=SOFT;a.path_dirty=Some(Instant::now());for id in [OPEN,LOCK,UNLOCK,VERIFY,CHANGE,FORGET]{EnableWindow(a.control(id),0);}InvalidateRect(hwnd,null(),0);});}else if notification==BN_CLICKED as usize{command(hwnd,id);}return 0;},
         WM_TIMER if w==TIMER=>{app_mut(|a|a.tick());return 0;},
         WM_CLOSE=>{if MODAL.with(|m|m.get()){return 0;}if app_mut(|a|a.busy).unwrap_or(true){themed_message(hwnd,wide("Đang xử lý dữ liệu, hãy chờ thao tác kết thúc.").as_ptr(),wide("FileLock").as_ptr(),MB_OK|MB_ICONINFORMATION);return 0;}if let Some(Err(e))=app_mut(|a|a.save_ui()){if themed_message(hwnd,wide(&format!("Không lưu được cấu hình: {e}\nVẫn thoát?")).as_ptr(),wide("FileLock").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES{return 0;}}DestroyWindow(hwnd);return 0;},
         WM_DESTROY=>{KillTimer(hwnd,TIMER);APP.with(|x|{if let Ok(mut b)=x.try_borrow_mut(){if let Some(mut a)=b.take(){DeleteObject(a.font);if !a.log_font.is_null(){DeleteObject(a.log_font);}for f in a.label_fonts.values(){DeleteObject(*f);}}}});PostQuitMessage(0);return 0;},
