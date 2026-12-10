@@ -140,7 +140,7 @@ pub(crate) fn decrypt_into<R:Read+Seek,W:Write>(input:&mut R,password:&[u8],outp
 }
 // Private transaction-scoped DEK. No global cache, no password persistence,
 // no public API accepting a pre-derived key in place of a password.
-struct V3Session{header:[u8;HEADER],cipher:EpochCipher}
+struct V3Session{header:[u8;HEADER],cipher:EpochCipher,authenticated_bytes:Option<([u8;32],u64)>}
 fn read_header<R:Read+Seek>(input:&mut R)->io::Result<([u8;HEADER],u64)>{
     let total=input.seek(SeekFrom::End(0))?;
     input.seek(SeekFrom::Start(0))?;
@@ -155,17 +155,19 @@ impl V3Session{
     fn open<R:Read+Seek>(input:&mut R,password:&[u8])->io::Result<Self>{
         let (header,_)=read_header(input)?;
         let cipher=EpochCipher::new(unwrap_header(password,&header)?);
-        Ok(Self{header,cipher})
+        Ok(Self{header,cipher,authenticated_bytes:None})
     }
     pub(crate) fn verify<R:Read+Seek>(&mut self,input:&mut R)->io::Result<Verified>{
         self.decrypt(input,&mut io::sink())
     }
     pub(crate) fn decrypt<R:Read+Seek,W:Write>(&mut self,input:&mut R,output:&mut W)->io::Result<Verified>{
+    self.authenticated_bytes=None;
     let (header,total)=read_header(input)?;
     if header!=self.header{return Err(invalid("Header archive đã thay đổi trong giao dịch"));}
     let cipher=&mut self.cipher;
     let mut buffer=Zeroizing::new(vec![0u8;BLOCK]);
     let mut hash=Hasher::new(MessageDigest::sha256()).map_err(crypto)?;
+    let mut raw_hash=Hasher::new(MessageDigest::sha256()).map_err(crypto)?;raw_hash.update(&header).map_err(crypto)?;
     let(mut size,mut index,mut pos)=(0u64,0u32,HEADER as u64);
     loop{
         if pos.checked_add(FRAME_OVERHEAD as u64).filter(|n|*n<=total).is_none(){return Err(invalid("Thiếu khối kết thúc hoặc archive bị cắt"));}
@@ -174,11 +176,14 @@ impl V3Session{
         pos=pos.checked_add(FRAME_OVERHEAD as u64+n as u64).filter(|p|*p<=total).ok_or_else(||invalid("Khối dữ liệu bị cắt"))?;
         size=size.checked_add(n as u64).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Archive vượt 1 TiB"))?;
         input.read_exact(&mut buffer[..n])?;let mut tag=[0;TAG];input.read_exact(&mut tag)?;
+        raw_hash.update(&raw).map_err(crypto)?;raw_hash.update(&buffer[..n]).map_err(crypto)?;raw_hash.update(&tag).map_err(crypto)?;
         let nonce=nonce(&header,index);let aad=aad(&header,index,len);
         cipher.get(index)?.decrypt_in_place_detached(Nonce::from_slice(&nonce),&aad,&mut buffer[..n],Tag::from_slice(&tag)).map_err(|_|auth_error())?;
         if n==0{
             if pos!=total{return Err(invalid("Có dữ liệu thừa sau khối kết thúc"));}
-            return digest(hash,size);
+            let verified=digest(hash,size)?;
+            let mut raw_digest=[0;32];raw_digest.copy_from_slice(raw_hash.finish().map_err(crypto)?.as_ref());
+            self.authenticated_bytes=Some((raw_digest,total));return Ok(verified);
         }
         hash.update(&buffer[..n]).map_err(crypto)?;output.write_all(&buffer[..n])?;
         buffer[..n].zeroize();index+=1;
@@ -252,6 +257,23 @@ pub(crate) struct ArchiveSession{kind:SessionKind}
 impl ArchiveSession{
     // Only native revision 03 authenticates each frame before releasing bytes.
     pub(crate) fn has_authenticated_frames(&self)->bool{matches!(&self.kind,SessionKind::V3(_))}
+    // Compare the entire ciphertext against the exact bytes of a completed
+    // authenticated pass. Only useful under the final exclusive archive handle.
+    // A failed or incomplete pass cannot authorize this shortcut.
+    pub(crate) fn verify_unchanged<R:Read+Seek>(&mut self,input:&mut R,expected:&Verified)->io::Result<bool>{
+        if let SessionKind::V3(s)=&self.kind{
+            if let Some((expected_hash,expected_len))=s.authenticated_bytes{
+                if input.seek(SeekFrom::End(0))?!=expected_len{return Ok(false);}
+                input.seek(SeekFrom::Start(0))?;
+                let mut h=Hasher::new(MessageDigest::sha256()).map_err(crypto)?;
+                let mut buf=vec![0u8;BLOCK];let mut remain=expected_len;
+                while remain>0{let n=remain.min(BLOCK as u64)as usize;input.read_exact(&mut buf[..n])?;h.update(&buf[..n]).map_err(crypto)?;remain-=n as u64;}
+                if input.read(&mut buf[..1])?!=0{return Ok(false);}
+                return Ok(h.finish().map_err(crypto)?.as_ref()==expected_hash.as_slice());
+            }
+        }
+        Ok(&self.verify(input)?==expected)
+    }
     pub(crate) fn open<R:Read+Seek>(input:&mut R,password:&[u8])->io::Result<Self>{
         input.seek(SeekFrom::Start(0))?;let mut magic=[0;10];input.read_exact(&mut magic)?;
         let kind=if &magic==PYTHON_MAGIC{SessionKind::Python(PythonSession::open(input,password)?)}else{SessionKind::V3(V3Session::open(input,password)?)};
@@ -334,7 +356,7 @@ impl<W:Write> EncryptSink<'_,W>{
     fn finish(mut self)->io::Result<(Verified,ArchiveSession)>{
         self.flush()?;self.frame(0)?;self.output.flush()?;
         let verified=digest(self.hash,self.size)?;
-        Ok((verified,ArchiveSession{kind:SessionKind::V3(V3Session{header:self.header,cipher:self.cipher})}))
+        Ok((verified,ArchiveSession{kind:SessionKind::V3(V3Session{header:self.header,cipher:self.cipher,authenticated_bytes:None})}))
     }
 }
 #[cfg(test)]
@@ -363,6 +385,18 @@ mod batch_tests{
         assert_eq!(session.verify(&mut std::io::Cursor::new(&bytes)).unwrap(),expected);
         let mut out=Vec::new();session.decrypt(&mut std::io::Cursor::new(&bytes),&mut out).unwrap();assert_eq!(out,b"sample");
         bytes[10]^=1;let mut out=Vec::new();assert!(session.decrypt(&mut std::io::Cursor::new(&bytes),&mut out).is_err());assert!(out.is_empty());
+    }
+    #[test]fn unchanged_ciphertext_requires_complete_authenticated_pass(){
+        let pw=b"FileLock-test-password";let mut bytes=Vec::new();
+        let (expected,mut session)=encode_with_session(&mut bytes,pw,|w|w.write_all(b"sample")).unwrap();
+        assert_eq!(session.verify(&mut std::io::Cursor::new(&bytes)).unwrap(),expected);
+        assert!(session.verify_unchanged(&mut std::io::Cursor::new(&bytes),&expected).unwrap());
+        let mut changed=bytes.clone();changed[HEADER+4]^=1;
+        assert!(!session.verify_unchanged(&mut std::io::Cursor::new(&changed),&expected).unwrap());
+        let mut appended=bytes.clone();appended.push(0);
+        assert!(!session.verify_unchanged(&mut std::io::Cursor::new(&appended),&expected).unwrap());
+        assert!(session.verify(&mut std::io::Cursor::new(&changed)).is_err());
+        assert!(session.verify_unchanged(&mut std::io::Cursor::new(&changed),&expected).is_err());
     }
     #[test]fn bad_first_frame_never_outputs_plaintext(){
         let pw=b"FileLock-test-password";let mut b=Vec::new();
