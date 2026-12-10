@@ -4,7 +4,7 @@
 fn main(){eprintln!("Windows only");}
 #[cfg(windows)]
 mod native {
-use std::{ffi::OsStr,fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf,Component},process::Command,sync::mpsc};
+use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf,Component},process::Command,sync::mpsc};
 use sha2::{Digest,Sha256};
 use windows::{core::{HSTRING,GUID,Interface,PCWSTR,w},Win32::{
  Foundation::{HWND,WPARAM,LPARAM,LRESULT,RECT,HINSTANCE},
@@ -58,7 +58,7 @@ fn put(name:&str,v:&str)->R<()>{
 }
 fn get(name:&str)->Option<String>{
     let mut b=vec![0u16;32768];let mut n=(b.len()*2)as u32;
-    unsafe{RegGetValueW(HKEY_CURRENT_USER,&HSTRING::from(KEY),&HSTRING::from(name),RRF_RT_REG_SZ,None,Some(b.as_mut_ptr().cast()),Some(&mut n)).ok()?;}
+    unsafe{RegGetValueW(HKEY_CURRENT_USER,&HSTRING::from(KEY),&HSTRING::from(name),RRF_RT_REG_SZ,None,Some(b.as_mut_ptr().cast()),Some(&mut n)).ok().ok()?;}
     if n<2||n as usize>b.len()*2||n%2!=0{return None;}
     String::from_utf16(&b[..n as usize/2-1]).ok()
 }
