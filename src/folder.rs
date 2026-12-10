@@ -316,7 +316,7 @@ impl RestorePool{
 impl Drop for RestorePool{fn drop(&mut self){let _=self.join();}}
 fn extract<R:Read>(input:&mut R,stage:&Path,durability:Option<&Arc<RestoreDurability>>)->io::Result<Extracted>{
     let write_disk=durability.is_some();
-    let mut out=Extracted::default();let mut pins=Vec::new();let mut seen=std::collections::BTreeSet::new();let mut sum=0u64;let mut pax:Option<Pax>=None;let mut directory_times=Vec::new();let mut pool=durability.map(|d|RestorePool::new(Arc::clone(d)));let mut read_buf=Zeroizing::new(vec![0u8;256*1024]);
+    let mut out=Extracted::default();let mut pins=Vec::new();let mut seen=std::collections::BTreeSet::new();let mut sum=0u64;let mut pax:Option<Pax>=None;let mut directory_times=Vec::new();let mut pool=durability.map(|d|RestorePool::new(Arc::clone(d)));let mut read_buf=Zeroizing::new(vec![0u8;1024*1024]);
     loop{let mut raw=[0u8;512];input.read_exact(&mut raw)?;
         if raw.iter().all(|b|*b==0){if pax.is_some(){return Err(invalid("PAX thiếu mục dữ liệu"));}input.read_exact(&mut raw)?;if raw.iter().any(|b|*b!=0){return Err(invalid("TAR thiếu kết thúc"));}let mut tail=Zeroizing::new(vec![0u8;64*1024]);loop{let n=input.read(&mut tail)?;if n==0{break;}if tail[..n].iter().any(|b|*b!=0){return Err(invalid("Dữ liệu thừa sau TAR"));}}break;}
         let header=tar::Header::from_byte_slice(&raw);let sum_header=raw[..148].iter().chain(raw[156..].iter()).map(|x|*x as u32).sum::<u32>()+8*32;
@@ -340,8 +340,13 @@ fn extract<R:Read>(input:&mut R,stage:&Path,durability:Option<&Arc<RestoreDurabi
                 let mut data=Zeroizing::new(vec![0u8;size as usize]);r.read_exact(&mut data[..])?;
                 pool.as_ref().ok_or_else(||invalid("Thiếu worker khôi phục"))?.send((path,data,mtime))?;size
             }else{
-                let mut f=write_restored_file(&path)?;let count=io::copy(&mut r,&mut f)?;
-                if count!=size{return Err(invalid("TAR bị cắt ngắn"));}
+                let mut f=write_restored_file(&path)?;let mut count=0u64;
+                // Explicit large reusable buffer instead of generic io::copy
+                // small-buffer dispatch for the TAR/pipe wrapper.
+                while count<size{
+                    let n=r.read(&mut read_buf[..])?;if n==0{return Err(invalid("TAR bị cắt ngắn"));}
+                    f.write_all(&read_buf[..n])?;read_buf[..n].zeroize();count+=n as u64;
+                }
                 if let Some(t)=mtime{f.set_modified(t)?;}durability.ok_or_else(||invalid("Thiếu chế độ flush"))?.commit(f)?;count
             }
         }else{
@@ -428,7 +433,11 @@ fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool,fast:bool,rep
         let started=std::time::Instant::now();report("Đang đọc lại và đối chiếu SHA-256…");
         let actual=scan_root(&stage,Some(&held),true)?;let files:BTreeMap<_,_>=actual.iter().filter_map(|(n,e)|e.digest.map(|d|(n.clone(),d))).collect();let dirs:std::collections::BTreeSet<_>=actual.iter().filter(|(n,e)|!n.is_empty()&&e.dir).map(|(n,_)|n.clone()).collect();
         if files!=extracted.files||dirs!=extracted.dirs.values().cloned().collect::<std::collections::BTreeSet<_>>(){return Err(invalid("Thư mục khôi phục không khớp"));}
-        if let Some(t)=extracted.root_time{held.set_modified(t)?;}win_fs::rename_held(&held,&dest)?;marker.complete()?;
+        if let Some(t)=extracted.root_time{held.set_modified(t)?;}win_fs::rename_held(&held,&dest)?;
+        // A successful volume barrier can also persist the final namespace
+        // change. Failure here must retain the original archive and journal.
+        if mode=="Volume NTFS"{if let Some(volume)=&durability.volume{volume.sync_all()?;}}
+        marker.complete()?;
         report(&format!("Đối chiếu và công bố thư mục: {:.2}s",started.elapsed().as_secs_f64()));
         Ok(PreparedRestore{path:dest.clone(),archive:archive.to_owned(),session,expected:verified,manifest:extracted,input,parents:_parents})
     })();result.map_err(|e:io::Error|io::Error::new(e.kind(),format!("{e}; nếu tồn tại, vùng khôi phục riêng: {}. Giữ nguyên tệp .lock.",stage.display())))
