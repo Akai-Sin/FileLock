@@ -1,7 +1,7 @@
 name: FileLock Windows preview
 on:
   push:
-    branches: [main, native-setup-validation, python-lock-engine-validation, native-fast-engine-validation]
+    branches: [main, native-setup-validation, python-lock-engine-validation, native-fast-engine-validation, rust-engine-validation]
     paths: ['.github/workflows/build-preview.yml', 'src/**', 'tests/**', 'installer/**', 'assets/**', 'Cargo.toml', 'Cargo.lock', 'build.rs', 'legacy/**']
   workflow_dispatch:
     inputs:
@@ -133,7 +133,7 @@ jobs:
           rem Also compile the non-destructive fallback.
           cargo +stable check --locked --target x86_64-pc-windows-msvc --no-default-features || exit /b 1
       - name: Benchmark complete filesystem transaction
-        if: github.ref == 'refs/heads/native-fast-engine-validation' || inputs.benchmark
+        if: github.ref == 'refs/heads/native-fast-engine-validation' || github.ref == 'refs/heads/rust-engine-validation' || inputs.benchmark
         shell: cmd
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
