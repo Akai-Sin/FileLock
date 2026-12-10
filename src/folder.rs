@@ -214,27 +214,52 @@ fn parse_pax(b:&[u8])->io::Result<Pax>{
     }Ok(p)
 }
 fn padding<R:Read>(input:&mut R,size:u64)->io::Result<()> {let mut b=[0u8;512];let n=((512-size%512)%512)as usize;input.read_exact(&mut b[..n])?;if b[..n].iter().any(|x|*x!=0){return Err(invalid("TAR padding không hợp lệ"));}Ok(())}
-// Python parity: bounded small-file batches, with per-file durable flushes
-// retained. Large files stream directly; no extra plaintext archive on disk.
+// Persistent bounded writer pool overlaps authenticated TAR parsing with
+// small-file writes and durable per-file flushes. Never spawn per file or
+// accumulate an unbounded plaintext queue. The pool joins before directory
+// pins are released, including on parser or worker failure.
 type RestoreJob=(PathBuf,Zeroizing<Vec<u8>>,Option<SystemTime>);
 fn write_restored_file(path:&Path)->io::Result<File>{
     let mut opts=OpenOptions::new();opts.create_new(true).read(true).write(true);
     #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;opts.share_mode(1).custom_flags(0x00200000);}
     opts.open(path)
 }
-fn flush_restore(jobs:&mut Vec<RestoreJob>)->io::Result<()>{
-    if jobs.is_empty(){return Ok(());}
-    let workers=std::thread::available_parallelism().map(|n|n.get()).unwrap_or(2).clamp(1,8);
-    let chunk=jobs.len().div_ceil(workers).max(1);
-    std::thread::scope(|scope|->io::Result<()>{
-        let mut tasks=Vec::new();for batch in jobs.chunks(chunk){tasks.push(scope.spawn(move||->io::Result<()>{
-            for (path,data,mtime) in batch{let mut f=write_restored_file(path)?;f.write_all(data)?;if let Some(t)=mtime{f.set_modified(*t)?;}f.sync_all()?;}Ok(())
-        }));}
-        for task in tasks{task.join().map_err(|_|invalid("Worker khôi phục bị gián đoạn"))??;}Ok(())
-    })?;jobs.clear();Ok(())
+struct RestorePool{
+    sender:Option<mpsc::SyncSender<RestoreJob>>,
+    workers:Vec<std::thread::JoinHandle<io::Result<()>>>,
 }
+impl RestorePool{
+    fn new()->Self{
+        // At most 64 queued small files (16 MiB), plus one per worker.
+        let (tx,rx)=mpsc::sync_channel::<RestoreJob>(64);
+        let rx=Arc::new(std::sync::Mutex::new(rx));let mut workers=Vec::new();
+        for _ in 0..io_workers(){
+            let rx=Arc::clone(&rx);
+            workers.push(std::thread::spawn(move||->io::Result<()>{
+                loop{
+                    let item={let queue=rx.lock().map_err(|_|invalid("Hàng đợi khôi phục bị gián đoạn"))?;queue.recv()};
+                    let Ok((path,data,mtime))=item else{break;};
+                    let mut f=write_restored_file(&path)?;f.write_all(&data)?;
+                    if let Some(t)=mtime{f.set_modified(t)?;}f.sync_all()?;
+                }Ok(())
+            }));
+        }
+        Self{sender:Some(tx),workers}
+    }
+    fn send(&self,job:RestoreJob)->io::Result<()>{
+        self.sender.as_ref().ok_or_else(||invalid("Hàng đợi đã đóng"))?.send(job).map_err(|_|invalid("Worker khôi phục đã dừng"))
+    }
+    fn join(&mut self)->io::Result<()>{
+        self.sender.take();let mut result=Ok(());
+        for worker in self.workers.drain(..){
+            let r=worker.join().map_err(|_|invalid("Worker khôi phục bị gián đoạn")).and_then(|r|r);
+            if result.is_ok(){result=r;}
+        }result
+    }
+}
+impl Drop for RestorePool{fn drop(&mut self){let _=self.join();}}
 fn extract<R:Read>(input:&mut R,stage:&Path,write_disk:bool)->io::Result<Extracted>{
-    let mut out=Extracted::default();let mut pins=Vec::new();let mut seen=std::collections::BTreeSet::new();let mut sum=0u64;let mut pax:Option<Pax>=None;let mut directory_times=Vec::new();let mut jobs:Vec<RestoreJob>=Vec::new();let mut batch_bytes=0usize;
+    let mut out=Extracted::default();let mut pins=Vec::new();let mut seen=std::collections::BTreeSet::new();let mut sum=0u64;let mut pax:Option<Pax>=None;let mut directory_times=Vec::new();let mut pool=if write_disk{Some(RestorePool::new())}else{None};let mut read_buf=Zeroizing::new(vec![0u8;256*1024]);
     loop{let mut raw=[0u8;512];input.read_exact(&mut raw)?;
         if raw.iter().all(|b|*b==0){if pax.is_some(){return Err(invalid("PAX thiếu mục dữ liệu"));}input.read_exact(&mut raw)?;if raw.iter().any(|b|*b!=0){return Err(invalid("TAR thiếu kết thúc"));}let mut tail=Zeroizing::new(vec![0u8;64*1024]);loop{let n=input.read(&mut tail)?;if n==0{break;}if tail[..n].iter().any(|b|*b!=0){return Err(invalid("Dữ liệu thừa sau TAR"));}}break;}
         let header=tar::Header::from_byte_slice(&raw);let sum_header=raw[..148].iter().chain(raw[156..].iter()).map(|x|*x as u32).sum::<u32>()+8*32;
@@ -255,25 +280,23 @@ fn extract<R:Read>(input:&mut R,stage:&Path,write_disk:bool)->io::Result<Extract
         let count=if write_disk{
             let path=parent.join(parts[parts.len()-1]);
             if size<=256*1024{
-                if jobs.len()>=128||batch_bytes+size as usize>16*1024*1024{flush_restore(&mut jobs)?;batch_bytes=0;}
-                let mut data=Zeroizing::new(Vec::with_capacity(size as usize));let count=r.read_to_end(&mut data)? as u64;
-                if count!=size{return Err(invalid("TAR bị cắt ngắn"));}batch_bytes+=data.len();jobs.push((path,data,mtime));count
+                let mut data=Zeroizing::new(vec![0u8;size as usize]);r.read_exact(&mut data[..])?;
+                pool.as_ref().ok_or_else(||invalid("Thiếu worker khôi phục"))?.send((path,data,mtime))?;size
             }else{
-                flush_restore(&mut jobs)?;batch_bytes=0;
                 let mut f=write_restored_file(&path)?;let count=io::copy(&mut r,&mut f)?;
                 if count!=size{return Err(invalid("TAR bị cắt ngắn"));}
                 if let Some(t)=mtime{f.set_modified(t)?;}f.sync_all()?;count
             }
         }else{
             // Read-only verification: no plaintext archive or staging files.
-            let mut b=Zeroizing::new(vec![0u8;256*1024]);let mut count=0u64;
-            loop{let n=r.read(&mut b)?;if n==0{break;}count+=n as u64;}count
+            let mut count=0u64;
+            loop{let n=r.read(&mut read_buf[..])?;if n==0{break;}count+=n as u64;read_buf[..n].zeroize();}count
         };
         if count!=size{return Err(invalid("TAR bị cắt ngắn"));}
         let mut hash=[0;32];hash.copy_from_slice(r.h.finish().map_err(crypt)?.as_ref());drop(r);padding(input,size)?;
         out.files.insert(name,hash);
     }
-    flush_restore(&mut jobs)?;
+    if let Some(mut pool)=pool.take(){pool.join()?;}
     // Preserve directory timestamps after their children. The root already has
     // a DELETE-access handle, so let the caller apply root time through it.
     directory_times.sort_by_key(|(p,_)|std::cmp::Reverse(p.components().count()));
