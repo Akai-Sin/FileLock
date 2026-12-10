@@ -23,13 +23,13 @@ impl ArchiveGuard{
         let mut f=win_fs::pin(path,false)?;
         if !crate::archive_acl::recorded_protection(&f)?{return Ok(None);}
         let mut magic=[0u8;10];f.read_exact(&mut magic)?;
-        if &magic!=crypto::MAGIC||f.metadata()?.len()<crypto::MIN_ARCHIVE as u64{return Ok(None);}
+        if !crypto::supported_archive_shape(&magic,f.metadata()?.len()){return Ok(None);}
         Ok(Some(Self{_file:f,_parents:parents}))
     }
     pub fn hold(path:&Path)->io::Result<Self>{
         if !path.is_absolute()||!path.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(io::Error::new(io::ErrorKind::InvalidInput,"Yêu cầu tệp .lock tuyệt đối"));}
         let _parents=win_fs::pin_parents(path.parent().ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"Thiếu thư mục cha"))?)?;
-        let mut f=win_fs::pin(path,false)?;let mut magic=[0u8;10];f.read_exact(&mut magic)?;if &magic!=crypto::MAGIC||f.metadata()?.len()<crypto::MIN_ARCHIVE as u64{return Err(io::Error::new(io::ErrorKind::InvalidData,"Không phải bản mã FileLock"));}Ok(Self{_file:f,_parents})
+        let mut f=win_fs::pin(path,false)?;let mut magic=[0u8;10];f.read_exact(&mut magic)?;if !crypto::supported_archive_shape(&magic,f.metadata()?.len()){return Err(io::Error::new(io::ErrorKind::InvalidData,"Không phải bản mã FileLock"));}Ok(Self{_file:f,_parents})
     }
 }
 #[cfg(test)]mod tests{use super::*;use std::{fs,io::Cursor};
