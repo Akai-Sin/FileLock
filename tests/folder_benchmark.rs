@@ -42,7 +42,7 @@ fn complete_folder_transaction(){
     let tx=prepare_lock_interactive(&src,PW,&mut |_|false,&mut |s|println!("Lock: {s}")).unwrap();
     let archive=tx.path().to_owned();let prepared=start.elapsed();
     password_store::remember(&src,PW).unwrap();
-    let guard=tx.finish().unwrap();let lock=start.elapsed();
+    let guard=tx.finish_interactive(&mut |s|println!("Lock: {s}")).unwrap();let lock=start.elapsed();
     assert!(!src.exists());assert!(archive.is_file());drop(guard);
     let mut magic=[0u8;10];fs::File::open(&archive).unwrap().read_exact(&mut magic).unwrap();assert_eq!(&magic,filelock::crypto::MAGIC);
     println!("LOCK total {:.3}s | prepare {:.3}s | save + finalize {:.3}s",lock.as_secs_f64(),prepared.as_secs_f64(),(lock-prepared).as_secs_f64());
