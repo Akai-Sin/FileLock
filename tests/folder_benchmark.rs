@@ -18,8 +18,10 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 fn complete_folder_transaction(){
     let t=Fixture::new();let src=t.0.join("SyntheticProfile");fs::create_dir(&src).unwrap();
     let mut expected=Vec::new();let mut total=0u64;
+    let scale=std::env::var("FILELOCK_BENCH_SCALE").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(1).clamp(1,4);
+    println!("Fixture scale: {scale}x");
     // Cache-style nested directories and 4096 small files with varied sizes.
-    for d in 0..64{
+    for d in 0..(64*scale){
         let sub=src.join(format!("Cache-{d:02}"));fs::create_dir(&sub).unwrap();
         for i in 0..64{
             let rel=PathBuf::from(format!("Cache-{d:02}/file-{i:02}"));
@@ -30,7 +32,7 @@ fn complete_folder_transaction(){
     }
     // Medium/large profile files; generate on disk in bounded chunks.
     let mut buf=vec![0u8;1024*1024];
-    for i in 0..4{
+    for i in 0..(4*scale){
         let rel=PathBuf::from(format!("large-{i}"));let mut f=fs::File::create(src.join(&rel)).unwrap();
         let mut h=openssl::sha::Sha256::new();
         for block in 0..64{buf.fill((i*31+block)as u8);f.write_all(&buf).unwrap();h.update(&buf);total+=buf.len()as u64;}
@@ -56,7 +58,7 @@ fn complete_folder_transaction(){
     }).unwrap();let prepared=start.elapsed();
     assert!(used_volume||used_fallback,"missing actual durability mode");
     if force_file_flush{assert!(used_fallback&&!used_volume,"forced fallback did not run");}
-    password_store::remember(&src,PW).unwrap();tx.finish().unwrap();let unlock=start.elapsed();
+    password_store::remember(&src,PW).unwrap();tx.finish_interactive(&mut |s|println!("Unlock: {s}")).unwrap();let unlock=start.elapsed();
     println!("UNLOCK total {:.3}s | prepare {:.3}s | save + finalize {:.3}s",unlock.as_secs_f64(),prepared.as_secs_f64(),(unlock-prepared).as_secs_f64());
     assert!(!archive.exists());assert!(src.join("empty-directory").is_dir());
     for (rel,hash) in expected{
