@@ -411,8 +411,13 @@ fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool,fast:bool,rep
     let stage=random_name(parent,".lock-restore-")?;let marker=Journal::begin(&dest,archive,&stage,"restore-copy")?;
     let result=(||{
         let held=win_fs::private_dir(&stage)?;
-        let durability=Arc::new(RestoreDurability::new(if stream{win_fs::try_volume_flush_handle(&held)}else{None}));
-        report(if durability.volume.is_some(){"Flush: thử gom theo volume NTFS (đã có quyền)."}else{"Flush: từng tệp, không yêu cầu quyền quản trị."});
+        // Conservative diagnostic override: exercise the same fallback as an
+        // ordinary user without volume access. It can only disable the fast
+        // path, never bypass a durability check or obtain privileges.
+        let force_file_flush=std::env::var_os("FILELOCK_FORCE_FILE_FLUSH").is_some_and(|v|v=="1");
+        let durability=Arc::new(RestoreDurability::new(if stream&&!force_file_flush{win_fs::try_volume_flush_handle(&held)}else{None}));
+        report(if durability.volume.is_some(){"Flush: thử gom theo volume NTFS (đã có quyền)."}else if force_file_flush{"Flush: từng tệp (chế độ kiểm thử bắt buộc)."}else{"Flush: từng tệp, không yêu cầu quyền quản trị."});
+        report(&format!("Worker ghi dữ liệu: {}",restore_writer_count()));
         let started=std::time::Instant::now();report("Đang giải mã từng khối, ghi và flush dữ liệu khôi phục…");
         let (tx,rx)=mpsc::sync_channel(2);
         let (extracted,verified)=std::thread::scope(|scope|->io::Result<(Extracted,crypto::Verified)>{
