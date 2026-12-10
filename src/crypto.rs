@@ -250,6 +250,8 @@ impl PythonSession{
 enum SessionKind{V3(V3Session),Python(PythonSession)}
 pub(crate) struct ArchiveSession{kind:SessionKind}
 impl ArchiveSession{
+    // Only native revision 03 authenticates each frame before releasing bytes.
+    pub(crate) fn has_authenticated_frames(&self)->bool{matches!(&self.kind,SessionKind::V3(_))}
     pub(crate) fn open<R:Read+Seek>(input:&mut R,password:&[u8])->io::Result<Self>{
         input.seek(SeekFrom::Start(0))?;let mut magic=[0;10];input.read_exact(&mut magic)?;
         let kind=if &magic==PYTHON_MAGIC{SessionKind::Python(PythonSession::open(input,password)?)}else{SessionKind::V3(V3Session::open(input,password)?)};
