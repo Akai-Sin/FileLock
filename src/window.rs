@@ -430,7 +430,7 @@ impl App{
                         };
                         if finalize{
                             report("Đang đối chiếu dữ liệu khôi phục và hoàn tất mở khóa…");
-                            match prepared{Some(tx)=>tx.finish()?,None=>folder::finalize_unlock_verified(&p,&pwd)?};
+                            match prepared{Some(tx)=>tx.finish_interactive(&mut report)?,None=>folder::finalize_unlock_verified(&p,&pwd)?};
                             let mut message=format!("Đã mở khóa: {}. {saved}",v.display());
                             if auto{
                                 match chrome::launch_restored(&v,&profile,&exe){
