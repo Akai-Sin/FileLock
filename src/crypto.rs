@@ -1,6 +1,6 @@
-//! Python-compatible revision 01 streaming AES-GCM plus Rust revision 03 decoding.
-//! Revision 01 authenticates the entire stream before any private restoration.
-//! Revision 03 retains independent authenticated frames and mandatory final frame.
+//! Native Rust revision 03 encoding and decoding, with independent authenticated frames.
+//! Revision 01 decoding is retained only for recovery of archives produced by
+//! earlier Rust releases; there is no legacy-format writer in the application.
 use aes_gcm::{aead::{AeadInPlace,KeyInit},Aes256Gcm,Nonce,Tag};
 use argon2::{Argon2,Algorithm,Version,Params,Block};
 use hkdf::Hkdf;
@@ -10,9 +10,9 @@ use std::{io::{self,Read,Seek,SeekFrom,Write},path::Path,fs::OpenOptions};
 use zeroize::{Zeroize,Zeroizing};
 
 pub const MAGIC:&[u8;10]=b"FILELOCK\0\x03";
-pub const PYTHON_MAGIC:&[u8;10]=b"FILELOCK\0\x01";
+const PYTHON_MAGIC:&[u8;10]=b"FILELOCK\0\x01";
 const PYTHON_HEADER:usize=38;
-pub const PYTHON_MAX_STREAM:u64=60*1024*1024*1024;
+const PYTHON_MAX_STREAM:u64=60*1024*1024*1024;
 const OLD_RUST_MAGIC:&[u8;10]=b"FILELOCK\0\x02";
 const PREFIX:usize=62; // magic, salt32, frame nonce prefix8, wrapping nonce12
 pub const HEADER:usize=110; // prefix + wrapped DEK32 + GCM tag16
@@ -261,36 +261,6 @@ impl ArchiveSession{
 pub(crate) fn supported_archive_shape(magic:&[u8;10],len:u64)->bool{
     (magic==MAGIC&&len>=MIN_ARCHIVE as u64)||(magic==PYTHON_MAGIC&&len>=(PYTHON_HEADER+TAG)as u64&&len<=(PYTHON_HEADER+TAG)as u64+PYTHON_MAX_STREAM)
 }
-struct PythonSink<'a,W:Write>{out:&'a mut W,c:openssl::symm::Crypter,h:Hasher,buf:Zeroizing<Vec<u8>>,size:u64,failed:bool}
-impl<W:Write> Write for PythonSink<'_,W>{
-    fn write(&mut self,data:&[u8])->io::Result<usize>{
-        if self.failed{return Err(invalid("Luồng mã hóa đã bị lỗi"));}
-        let n=data.len().min(BLOCK);if n==0{return Ok(0);}
-        let result=(||->io::Result<()>{
-            self.size=self.size.checked_add(n as u64).filter(|s|*s<=PYTHON_MAX_STREAM).ok_or_else(||invalid("Archive Python vượt 60 GiB"))?;
-            self.h.update(&data[..n]).map_err(crypto)?;
-            let got=self.c.update(&data[..n],&mut self.buf[..]).map_err(crypto)?;
-            self.out.write_all(&self.buf[..got])?;Ok(())
-        })();if result.is_err(){self.failed=true;}result.map(|_|n)
-    }
-    fn flush(&mut self)->io::Result<()>{if self.failed{return Err(invalid("Luồng mã hóa đã bị lỗi"));}let r=self.out.flush();if r.is_err(){self.failed=true;}r}
-}
-pub(crate) fn encode_python_with_session<W:Write>(output:&mut W,password:&[u8],produce:impl FnOnce(&mut dyn Write)->io::Result<()>)->io::Result<(Verified,ArchiveSession)>{
-    if std::str::from_utf8(password).map(|s|s.chars().count()).unwrap_or(0)<8||password.len()>4096{return Err(invalid("Mật khẩu mới tối thiểu 8 ký tự, tối đa 4096 byte"));}
-    let mut header=[0;PYTHON_HEADER];header[..10].copy_from_slice(PYTHON_MAGIC);rand_bytes(&mut header[10..]).map_err(crypto)?;
-    let key=python_key(password,&header[10..26])?;
-    let c=python_crypter(&header,&key,openssl::symm::Mode::Encrypt)?;
-    output.write_all(&header)?;
-    let mut sink=PythonSink{out:output,c,h:Hasher::new(MessageDigest::sha256()).map_err(crypto)?,buf:Zeroizing::new(vec![0;BLOCK+16]),size:0,failed:false};
-    // Aggregate small TAR writes to full blocks, as in the Python BufferedWriter.
-    {let mut buffered=io::BufWriter::with_capacity(BLOCK,&mut sink);produce(&mut buffered)?;buffered.flush()?;}
-    if sink.failed{return Err(invalid("Luồng mã hóa đã bị lỗi"));}
-    let n=sink.c.finalize(&mut sink.buf[..]).map_err(crypto)?;sink.out.write_all(&sink.buf[..n])?;
-    let mut tag=[0;TAG];sink.c.get_tag(&mut tag).map_err(crypto)?;sink.out.write_all(&tag)?;sink.out.flush()?;
-    let value=digest(sink.h,sink.size)?;
-    Ok((value,ArchiveSession{kind:SessionKind::Python(PythonSession{header,key,verified:false})}))
-}
-
 pub fn authenticate_file(path: &Path, password: &[u8]) -> io::Result<Verified> {
     // Reject junctions/symlinks. On Windows deny write/delete sharing during
     // authentication and reject reparse-point handles, including the final item.
@@ -417,24 +387,15 @@ mod batch_tests{
     }
 }
 
-#[cfg(test)]mod python_compat_tests{
+#[cfg(test)]mod legacy_recovery_tests{
     use super::*;use std::io::Cursor;
     const PASS:&[u8]="Fixture-mật-khẩu-2026".as_bytes();
-    #[test]fn authenticates_original_python_fixture(){
+    #[test]fn authenticates_legacy_revision_01_fixture(){
         let input=include_bytes!("../tests/fixtures/python-v1.lock");
         let tar=include_bytes!("../tests/fixtures/python-v1.tar");
         let mut out=Vec::new();let v=decrypt_into(&mut Cursor::new(input),PASS,&mut out).unwrap();
         assert_eq!(out.as_slice(),tar);assert_eq!(v.tar_sha256,openssl::sha::sha256(tar));
         let mut damaged=input.to_vec();let last=damaged.len()-1;damaged[last]^=1;
         let mut out=Vec::new();assert!(decrypt_into(&mut Cursor::new(damaged),PASS,&mut out).is_err());assert!(out.is_empty());
-    }
-    #[test]fn writes_python_compatible_archive(){
-        let tar=include_bytes!("../tests/fixtures/python-v1.tar");let mut bytes=Vec::new();
-        let (expected,mut session)=encode_python_with_session(&mut bytes,PASS,|w|w.write_all(tar)).unwrap();
-        assert_eq!(&bytes[..10],PYTHON_MAGIC);assert_eq!(bytes.len(),PYTHON_HEADER+tar.len()+TAG);
-        let mut key=Zeroizing::new([0u8;32]);openssl::pkcs5::scrypt(PASS,&bytes[10..26],1<<17,8,1,256*1024*1024,&mut key[..]).unwrap();
-        let decoded=openssl::symm::decrypt_aead(openssl::symm::Cipher::aes_256_gcm(),&key[..],Some(&bytes[26..38]),&bytes[..38],&bytes[38..bytes.len()-16],&bytes[bytes.len()-16..]).unwrap();
-        assert_eq!(decoded.as_slice(),tar);assert_eq!(session.verify(&mut Cursor::new(&bytes)).unwrap(),expected);
-        assert!(authenticate(&mut Cursor::new(&bytes),b"wrong password").is_err());
     }
 }
