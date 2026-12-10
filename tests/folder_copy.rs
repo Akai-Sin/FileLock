@@ -162,12 +162,14 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 }
 
 
-#[test]fn old_format_rejected_without_creating_restore_data(){
+#[test]fn original_python_format_restores_without_changing_archive(){
     let t=Fixture::new();let p=t.path().join("old.lock");let bytes=include_bytes!("fixtures/python-v1.lock");
     fs::write(&p,bytes).unwrap();
-    assert!(restore_copy(&p,"Fixture-mật-khẩu-2026".as_bytes()).is_err());
+    let dest=restore_copy(&p,"Fixture-mật-khẩu-2026".as_bytes()).unwrap();
     assert_eq!(fs::read(&p).unwrap(),bytes.as_slice());
-    assert!(!p.with_extension("").exists());assert!(!t.path().join("old.lock-journal").exists());
+    assert_eq!(fs::read(dest.join("hello.txt")).unwrap().len(),46);
+    assert_eq!(fs::read(dest.join("Tiếng Việt.txt")).unwrap().len(),19);
+    assert!(!t.path().join("old.lock-journal").exists());
 }
 
 
@@ -212,4 +214,22 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     fs::write(src.join("a"),b"original").unwrap();finalize_lock_verified(&archive,PW).unwrap();
     let tx=prepare_restore(&archive,PW).unwrap();fs::write(src.join("a"),b"changed again").unwrap();
     assert!(tx.finish().is_err());assert!(archive.exists());assert_eq!(fs::read(src.join("a")).unwrap(),b"changed again");
+}
+
+#[test]fn new_folder_archive_uses_original_python_format(){
+    let t=Fixture::new();let src=t.path().join("python-format");fs::create_dir(&src).unwrap();
+    fs::write(src.join("data"),b"original").unwrap();let archive=backup(&src,PW).unwrap();
+    let bytes=fs::read(&archive).unwrap();assert_eq!(&bytes[..10],filelock::crypto::PYTHON_MAGIC);
+    let mut key=[0u8;32];openssl::pkcs5::scrypt(PW,&bytes[10..26],1<<17,8,1,256*1024*1024,&mut key).unwrap();
+    let plain=openssl::symm::decrypt_aead(openssl::symm::Cipher::aes_256_gcm(),&key,Some(&bytes[26..38]),&bytes[..38],&bytes[38..bytes.len()-16],&bytes[bytes.len()-16..]).unwrap();
+    let mut tar=tar::Archive::new(Cursor::new(plain));let mut found=false;
+    for e in tar.entries().unwrap(){let mut e=e.unwrap();if e.path().unwrap().as_ref()==Path::new("data"){let mut data=Vec::new();std::io::Read::read_to_end(&mut e,&mut data).unwrap();assert_eq!(data,b"original");found=true;}}
+    assert!(found);
+}
+#[test]fn legacy_recovery_blocks_destructive_operations(){
+    let t=Fixture::new();let src=t.path().join("recover");fs::create_dir(&src).unwrap();
+    fs::write(src.join("data"),b"source").unwrap();
+    let recovery=t.path().join("recover.lock-recovery");fs::create_dir(&recovery).unwrap();fs::write(recovery.join("keep"),b"recovery").unwrap();
+    assert!(backup(&src,PW).is_err());assert_eq!(fs::read(src.join("data")).unwrap(),b"source");assert_eq!(fs::read(recovery.join("keep")).unwrap(),b"recovery");
+    assert!(!t.path().join("recover.lock").exists());
 }
