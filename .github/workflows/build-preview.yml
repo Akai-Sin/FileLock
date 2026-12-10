@@ -1,7 +1,7 @@
 name: FileLock Windows preview
 on:
   push:
-    branches: [main]
+    branches: [main, native-setup-validation]
     paths: ['.github/workflows/build-preview.yml', 'src/**', 'tests/**', 'installer/**', 'assets/**', 'Cargo.toml', 'Cargo.lock', 'build.rs', 'legacy/**']
   workflow_dispatch:
     inputs:
@@ -68,31 +68,53 @@ jobs:
           if not exist Cargo.lock (
             cargo +stable generate-lockfile || exit /b 1
           )
-          cargo +stable build --release --locked --target x86_64-pc-windows-msvc || exit /b 1
+          cargo +stable build --release --locked --target x86_64-pc-windows-msvc --bin FileLock || exit /b 1
           mkdir dist || exit /b 1
           copy /b target\x86_64-pc-windows-msvc\release\FileLock.exe dist\FileLock.exe || exit /b 1
-          rc.exe /nologo /fo dist\setup.res assets\FileLock.rc || exit /b 1
-          rustc +stable --edition=2021 --target x86_64-pc-windows-msvc -C opt-level=3 -C strip=symbols -C target-feature=+crt-static -C link-arg=dist\setup.res installer\setup.rs -o dist\FileLock-Offline-Setup.exe || exit /b 1
-      - name: Build online setup with pinned payload digest
+          cargo +stable build --release --locked --target x86_64-pc-windows-msvc --features native-installer --bin FileLock-Setup || exit /b 1
+          copy /b target\x86_64-pc-windows-msvc\release\FileLock-Setup.exe dist\FileLock-Setup.exe || exit /b 1
+          cargo +stable test --release --locked --target x86_64-pc-windows-msvc --features native-installer --bin FileLock-Setup || exit /b 1
+      - name: Verify native setup install, update and uninstall
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $env:FILELOCK_RELEASE_TAG = "preview-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          $env:FILELOCK_PAYLOAD_SHA256 = (Get-FileHash dist/FileLock.exe -Algorithm SHA256).Hash
-          rustc +stable --edition=2021 --target x86_64-pc-windows-msvc --cfg online_setup -C opt-level=3 -C strip=symbols -C target-feature=+crt-static -C link-arg=dist/setup.res installer/setup.rs -o dist/FileLock-Setup.exe
-          if ($LASTEXITCODE -ne 0) { throw 'Online installer build failed' }
+          $dir = Join-Path $env:RUNNER_TEMP 'FileLock Setup Test\FileLock'
+          $setup = (Resolve-Path dist/FileLock-Setup.exe).Path
+          function Invoke-Setup([string[]]$a, [int]$expected = 0) {
+            $p = Start-Process -FilePath $setup -ArgumentList $a -PassThru -Wait
+            if ($p.ExitCode -ne $expected) { throw "Unexpected installer exit: $($p.ExitCode)" }
+          }
+          $argsInstall = @('--silent','--no-desktop','--no-launch',('--dir="' + $dir + '"'))
+          Invoke-Setup $argsInstall
+          $app = Join-Path $dir 'FileLock.exe'
+          if ((Get-FileHash $app).Hash -ne (Get-FileHash dist/FileLock.exe).Hash) { throw 'Installed executable mismatch' }
+          if (-not (Test-Path (Join-Path $dir 'FileLock-Uninstall.exe'))) { throw 'Missing native uninstaller' }
+          $data = Join-Path $dir 'personal.lock'
+          Set-Content -LiteralPath $data -Value 'keep this data'
+          $hash = (Get-FileHash $data).Hash
+          Invoke-Setup $argsInstall
+          if ((Get-FileHash $data).Hash -ne $hash) { throw 'Update modified personal data' }
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FileLockNative'
+          if ((Get-ItemProperty $key).InstallLocation -ne $dir) { throw 'Incorrect uninstall registration' }
+          $uninstaller = Join-Path $dir 'FileLock-Uninstall.exe'
+          $p = Start-Process -FilePath $uninstaller -ArgumentList @('--uninstall','--silent') -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'Uninstaller returned failure' }
+          if ((Test-Path $app) -or (Test-Path $uninstaller) -or (Test-Path $key)) { throw 'Uninstall did not remove registered program' }
+          if ((Get-FileHash $data).Hash -ne $hash) { throw 'Uninstall modified personal data' }
+          Invoke-Setup $argsInstall 1
+          if ((Get-FileHash $data).Hash -ne $hash) { throw 'Rejected installation modified personal data' }
           Copy-Item Cargo.lock dist/Cargo.lock
           Get-ChildItem dist/*.exe | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash,$_.Name } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
       - name: Package standalone FileLock.zip
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # Offline setup is self-contained; the online installer needs a matching release.
-          Compress-Archive -LiteralPath @('dist/FileLock.exe','dist/FileLock-Offline-Setup.exe','dist/FileLock-Setup.exe','dist/SHA256SUMS.txt','README.txt','FORMAT.md') -DestinationPath dist/FileLock.zip
+          Compress-Archive -LiteralPath @('dist/FileLock.exe','README.txt','FORMAT.md') -DestinationPath dist/FileLock.zip
+          '{0}  FileLock.zip' -f (Get-FileHash dist/FileLock.zip -Algorithm SHA256).Hash | Add-Content dist/SHA256SUMS.txt -Encoding ascii
           Get-FileHash dist/FileLock.zip -Algorithm SHA256
           $checkDir = Join-Path $env:RUNNER_TEMP "filelock-package-check-$env:GITHUB_RUN_ID"
           Expand-Archive -LiteralPath dist/FileLock.zip -DestinationPath $checkDir
-          $expected = @('FileLock.exe','FileLock-Offline-Setup.exe','FileLock-Setup.exe','SHA256SUMS.txt','README.txt','FORMAT.md')
+          $expected = @('FileLock.exe','README.txt','FORMAT.md')
           $actual = @(Get-ChildItem -LiteralPath $checkDir -File | Select-Object -ExpandProperty Name)
           if (Compare-Object ($expected | Sort-Object) ($actual | Sort-Object)) { throw 'ZIP contents do not match expected package' }
           foreach ($name in $expected) {
@@ -100,16 +122,7 @@ jobs:
             if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath (Join-Path $checkDir $name) -Algorithm SHA256).Hash) { throw "ZIP checksum mismatch: $name" }
           }
           Remove-Item -LiteralPath $checkDir -Recurse -Force
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: FileLock-Windows-preview
-          path: |
-            dist/*.exe
-            dist/FileLock.zip
-            dist/Cargo.lock
-            dist/SHA256SUMS.txt
-          if-no-files-found: error
-      - name: Run acceptance tests after uploading development build
+      - name: Run acceptance tests before uploading artifacts
         shell: cmd
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
@@ -119,6 +132,15 @@ jobs:
           cargo +stable test --release --locked --no-fail-fast --target x86_64-pc-windows-msvc -- --test-threads=1 || exit /b 1
           rem Also compile the non-destructive fallback.
           cargo +stable check --locked --target x86_64-pc-windows-msvc --no-default-features || exit /b 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: FileLock-Windows-preview
+          path: |
+            dist/*.exe
+            dist/FileLock.zip
+            dist/Cargo.lock
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
       - name: Benchmark production crypto
         if: inputs.benchmark
         shell: cmd
@@ -144,5 +166,5 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = "preview-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          gh release create $tag --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --prerelease --latest=false --title 'FileLock Rust Preview' --notes 'Development build with full lock/unlock enabled. Keep independent backups; Windows acceptance and persistent ACL protection may be incomplete. Not a production endorsement.' dist/FileLock.exe dist/FileLock-Setup.exe dist/FileLock-Offline-Setup.exe dist/FileLock.zip dist/SHA256SUMS.txt dist/Cargo.lock
+          gh release create $tag --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --prerelease --latest=false --title 'FileLock Rust Preview' --notes 'Development build with full lock/unlock enabled. Keep independent backups; Windows acceptance and persistent ACL protection may be incomplete. Not a production endorsement.' dist/FileLock.exe dist/FileLock-Setup.exe dist/FileLock.zip dist/SHA256SUMS.txt dist/Cargo.lock
           if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
