@@ -233,3 +233,21 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     assert!(backup(&src,PW).is_err());assert_eq!(fs::read(src.join("data")).unwrap(),b"source");assert_eq!(fs::read(recovery.join("keep")).unwrap(),b"recovery");
     assert!(!t.path().join("recover.lock").exists());
 }
+
+#[test]fn prepared_lock_tampered_archive_keeps_original(){
+    let t=Fixture::new();let src=t.path().join("damaged");fs::create_dir(&src).unwrap();
+    fs::write(src.join("data"),b"keep").unwrap();
+    let tx=filelock::folder::prepare_lock_interactive(&src,PW,&mut |_|false,&mut |_|{}).unwrap();
+    let archive=tx.path().to_owned();let mut bytes=fs::read(&archive).unwrap();let last=bytes.len()-1;bytes[last]^=1;fs::write(&archive,&bytes).unwrap();
+    assert!(tx.finish().is_err());assert_eq!(fs::read(src.join("data")).unwrap(),b"keep");
+    assert_eq!(fs::read(&archive).unwrap(),bytes);assert!(!t.path().join("damaged.lock-recovery").exists());
+}
+#[test]fn prepared_restore_keeps_original_archive_pinned(){
+    let t=Fixture::new();let src=t.path().join("held-restore");fs::create_dir(&src).unwrap();
+    fs::write(src.join("data"),b"original").unwrap();
+    let tx=filelock::folder::prepare_lock_interactive(&src,PW,&mut |_|false,&mut |_|{}).unwrap();let archive=tx.path().to_owned();drop(tx.finish().unwrap());
+    assert!(!t.path().join("held-restore.lock-recovery").exists());
+    let tx=filelock::folder::prepare_restore(&archive,PW).unwrap();
+    assert!(fs::remove_file(&archive).is_err());assert!(fs::OpenOptions::new().write(true).open(&archive).is_err());
+    tx.finish().unwrap();assert!(!archive.exists());assert_eq!(fs::read(src.join("data")).unwrap(),b"original");
+}
