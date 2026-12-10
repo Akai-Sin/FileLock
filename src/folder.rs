@@ -41,6 +41,10 @@ fn same_metadata(a:&BTreeMap<String,Entry>,b:&BTreeMap<String,Entry>)->bool{
     a.len()==b.len()&&a.iter().zip(b.iter()).all(|((an,ae),(bn,be))|an==bn&&ae.dir==be.dir&&ae.size==be.size&&ae.modified==be.modified)
 }
 fn io_workers()->usize{std::thread::available_parallelism().map(|n|n.get()).unwrap_or(2).clamp(1,8)}
+// FlushFileBuffers and small-file creation spend much of their time waiting
+// on I/O. Allow more in-flight requests than CPU-bound hash workers, while
+// keeping memory, outstanding handles and disk concurrency strictly bounded.
+pub fn restore_writer_count()->usize{io_workers().saturating_mul(4).clamp(4,16)}
 // Bounded fresh scan waves, with original ancestor directory handles retained
 // until each file has been inspected. No cached digest or path-only validation.
 type ScanJob=(String,PathBuf,Vec<Arc<File>>);
@@ -151,7 +155,7 @@ fn backup_inner(folder:&Path,password:&[u8],finalize:bool,defer_verify:bool,mut 
     if finalize{check_finalize_count(before.len())?;}
     let mut bytes=0u64;
     for e in before.values(){
-        bytes=bytes.checked_add(e.size).filter(|n|*n<=crypto::PYTHON_MAX_STREAM).ok_or_else(||invalid("Dung lượng vượt 60 GiB của định dạng hiện tại"))?;
+        bytes=bytes.checked_add(e.size).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Dung lượng vượt 1 TiB của định dạng Rust"))?;
     }
     // If no published archive exists, preserve an old backup marker and
     // partial encrypted stage, then start a fresh backup from the full source.
@@ -163,8 +167,8 @@ fn backup_inner(folder:&Path,password:&[u8],finalize:bool,defer_verify:bool,mut 
         let mut opt=OpenOptions::new();opt.create_new(true).read(true).write(true);
         #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;opt.access_mode(0xc0010000).share_mode(1).custom_flags(0x00200000);}
         let mut output=opt.open(&tmp)?;
-        if let Some((_,report))=interaction.as_mut(){report("Đang mã hóa AES-256-GCM và tính SHA-256 trong cùng lượt đọc…");}
-        let (expected,mut session)=crypto::encode_python_with_session(&mut output,password,|sink|write_tar(folder,&mut before,sink))?;output.sync_all()?;
+        if let Some((_,report))=interaction.as_mut(){report("Đang mã hóa Rust AES-256-GCM từng khối và tính SHA-256 trong cùng lượt đọc…");}
+        let (expected,mut session)=crypto::encode_with_session(&mut output,password,|sink|write_tar(folder,&mut before,sink))?;output.sync_all()?;
         // Copy-only operations keep the original full snapshot checks.
         // Full lock will verify every source digest again under deletion
         // handles; a metadata-only second scan detects changes early.
@@ -233,7 +237,7 @@ impl RestorePool{
         // At most 64 queued small files (16 MiB), plus one per worker.
         let (tx,rx)=mpsc::sync_channel::<RestoreJob>(64);
         let rx=Arc::new(std::sync::Mutex::new(rx));let mut workers=Vec::new();
-        for _ in 0..io_workers(){
+        for _ in 0..restore_writer_count(){
             let rx=Arc::clone(&rx);
             workers.push(std::thread::spawn(move||->io::Result<()>{
                 loop{
