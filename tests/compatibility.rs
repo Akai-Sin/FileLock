@@ -21,7 +21,7 @@ fn verify(b:&[u8])->bool{authenticate(&mut Cursor::new(b),PASS).is_ok()}
     let mut duplicated=b[..HEADER].to_vec();duplicated.extend_from_slice(first);duplicated.extend_from_slice(first);duplicated.extend_from_slice(end);assert!(!verify(&duplicated));
 }
 #[test]fn cross_archive_splice(){let a=encrypted(b"same-size");let b=encrypted(b"same-size");assert_ne!(&a[10..HEADER],&b[10..HEADER]);let mut c=a[..HEADER].to_vec();c.extend_from_slice(&b[HEADER..]);assert!(!verify(&c));}
-#[test]fn reject_old_python_format(){let b=include_bytes!("fixtures/python-v1.lock");let e=authenticate(&mut Cursor::new(b),PASS).unwrap_err();assert!(e.to_string().contains("FileLock cũ"));}
+#[test]fn accepts_original_python_format(){let b=include_bytes!("fixtures/python-v1.lock");let tar=include_bytes!("fixtures/python-v1.tar");let v=authenticate(&mut Cursor::new(b),PASS).unwrap();assert_eq!(v.plaintext_bytes,tar.len() as u64);assert_eq!(v.tar_sha256,openssl::sha::sha256(tar));}
 #[test]fn short_password(){assert!(encode_tar(&mut Cursor::new(b"data"),&mut vec![],b"short").is_err());}
 
 #[test]fn reject_previous_rust_revision(){let mut b=vec![0;HEADER+20];b[..10].copy_from_slice(b"FILELOCK\0\x02");assert!(authenticate(&mut Cursor::new(b),PASS).is_err());}
