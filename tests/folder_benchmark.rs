@@ -37,13 +37,14 @@ fn complete_folder_transaction(){
         f.sync_all().unwrap();expected.push((rel,h.finish()));
     }
     fs::create_dir(src.join("empty-directory")).unwrap();
-    println!("Filesystem fixture: {} files, {:.2} MiB; logical CPUs: {:?}",expected.len(),total as f64/1048576.,std::thread::available_parallelism());
+    println!("Filesystem fixture: {} files, {:.2} MiB; logical CPUs: {:?}; restore writers: {}",expected.len(),total as f64/1048576.,std::thread::available_parallelism(),filelock::folder::restore_writer_count());
     let start=Instant::now();
     let tx=prepare_lock_interactive(&src,PW,&mut |_|false,&mut |s|println!("Lock: {s}")).unwrap();
     let archive=tx.path().to_owned();let prepared=start.elapsed();
     password_store::remember(&src,PW).unwrap();
     let guard=tx.finish().unwrap();let lock=start.elapsed();
     assert!(!src.exists());assert!(archive.is_file());drop(guard);
+    let mut magic=[0u8;10];fs::File::open(&archive).unwrap().read_exact(&mut magic).unwrap();assert_eq!(&magic,filelock::crypto::MAGIC);
     println!("LOCK total {:.3}s | prepare {:.3}s | save + finalize {:.3}s",lock.as_secs_f64(),prepared.as_secs_f64(),(lock-prepared).as_secs_f64());
     let start=Instant::now();let tx=prepare_restore(&archive,PW).unwrap();let prepared=start.elapsed();
     password_store::remember(&src,PW).unwrap();tx.finish().unwrap();let unlock=start.elapsed();
