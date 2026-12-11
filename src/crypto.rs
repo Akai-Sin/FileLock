@@ -101,19 +101,47 @@ fn unwrap_header(password:&[u8],header:&[u8;HEADER])->io::Result<Secret>{
     cipher.decrypt_in_place_detached(Nonce::from_slice(&header[50..62]),&header[..PREFIX],&mut dek.get_mut()[..],Tag::from_slice(&header[PREFIX+32..])).map_err(|_|auth_error())?;
     Ok(dek)
 }
-struct EpochCipher{dek:Secret,current:Option<(u32,Aes256Gcm)>}
+struct EpochCipher{dek:Secret,current:Option<(u32,Secret)>}
 impl EpochCipher{
     fn new(dek:Secret)->Self{Self{dek,current:None}}
-    fn get(&mut self,index:u32)->io::Result<&Aes256Gcm>{
+    fn get(&mut self,index:u32)->io::Result<&[u8;32]>{
         let epoch=index/EPOCH_FRAMES;
         if self.current.as_ref().map(|x|x.0)!=Some(epoch){
             let mut info=b"FileLock-v3-data-epoch!".to_vec();info.extend_from_slice(&epoch.to_be_bytes());
             let hk=Hkdf::<Sha256>::new(Some(b"FileLock-v3-data"),&self.dek.get()[..]);
             let mut key=Secret::new()?;hk.expand(&info,&mut key.get_mut()[..]).map_err(|_|invalid("Không dẫn xuất được khóa phân đoạn"))?;
-            self.current=Some((epoch,Aes256Gcm::new_from_slice(&key.get()[..]).map_err(|_|invalid("Không tạo được khóa phân đoạn"))?));
+            self.current=Some((epoch,key));
         }
-        Ok(&self.current.as_ref().unwrap().1)
+        Ok(self.current.as_ref().unwrap().1.get())
     }
+}
+// Use OpenSSL's AES-GCM implementation for data frames, retaining the
+// existing RustCrypto header wrapping and byte-for-byte revision 03 format.
+// Caller supplies a reusable, zeroizing output buffer with spare capacity.
+// Decrypted bytes are not consumed until finalize authenticates the tag.
+fn encrypt_frame(key:&[u8;32],nonce:&[u8;12],aad:&[u8],input:&[u8],output:&mut [u8])->io::Result<[u8;TAG]>{
+    use openssl::symm::{Cipher,Crypter,Mode};
+    if output.len()<input.len()+16{return Err(invalid("Buffer mã hóa không đủ"));}
+    let mut c=Crypter::new(Cipher::aes_256_gcm(),Mode::Encrypt,key,Some(nonce)).map_err(crypto)?;
+    c.pad(false);c.aad_update(aad).map_err(crypto)?;
+    let n=c.update(input,output).map_err(crypto)?;
+    let tail=c.finalize(&mut output[n..]).map_err(crypto)?;
+    if n+tail!=input.len(){return Err(invalid("Kích thước khối mã hóa sai"));}
+    let mut tag=[0;TAG];c.get_tag(&mut tag).map_err(crypto)?;Ok(tag)
+}
+fn decrypt_frame(key:&[u8;32],nonce:&[u8;12],aad:&[u8],input:&[u8],tag:&[u8;TAG],output:&mut [u8])->io::Result<()>{
+    use openssl::symm::{Cipher,Crypter,Mode};
+    if output.len()<input.len()+16{return Err(invalid("Buffer giải mã không đủ"));}
+    let result=(||->io::Result<()>{
+        let mut c=Crypter::new(Cipher::aes_256_gcm(),Mode::Decrypt,key,Some(nonce)).map_err(crypto)?;
+        c.pad(false);c.aad_update(aad).map_err(crypto)?;c.set_tag(tag).map_err(crypto)?;
+        let n=c.update(input,output).map_err(crypto)?;
+        let tail=c.finalize(&mut output[n..]).map_err(|_|auth_error())?;
+        if n+tail!=input.len(){return Err(invalid("Kích thước khối giải mã sai"));}
+        Ok(())
+    })();
+    if result.is_err(){output.zeroize();}
+    result
 }
 fn nonce(header:&[u8;HEADER],index:u32)->[u8;12]{
     let mut b=[0;12];b[..8].copy_from_slice(&header[42..50]);b[8..].copy_from_slice(&index.to_be_bytes());b
@@ -165,7 +193,8 @@ impl V3Session{
     let (header,total)=read_header(input)?;
     if header!=self.header{return Err(invalid("Header archive đã thay đổi trong giao dịch"));}
     let cipher=&mut self.cipher;
-    let mut buffer=Zeroizing::new(vec![0u8;BLOCK]);
+    let mut buffer=vec![0u8;BLOCK];
+    let mut plain=Zeroizing::new(vec![0u8;BLOCK+16]);
     let mut hash=Hasher::new(MessageDigest::sha256()).map_err(crypto)?;
     let mut raw_hash=Hasher::new(MessageDigest::sha256()).map_err(crypto)?;raw_hash.update(&header).map_err(crypto)?;
     let(mut size,mut index,mut pos)=(0u64,0u32,HEADER as u64);
@@ -178,15 +207,15 @@ impl V3Session{
         input.read_exact(&mut buffer[..n])?;let mut tag=[0;TAG];input.read_exact(&mut tag)?;
         raw_hash.update(&raw).map_err(crypto)?;raw_hash.update(&buffer[..n]).map_err(crypto)?;raw_hash.update(&tag).map_err(crypto)?;
         let nonce=nonce(&header,index);let aad=aad(&header,index,len);
-        cipher.get(index)?.decrypt_in_place_detached(Nonce::from_slice(&nonce),&aad,&mut buffer[..n],Tag::from_slice(&tag)).map_err(|_|auth_error())?;
+        decrypt_frame(cipher.get(index)?,&nonce,&aad,&buffer[..n],&tag,&mut plain[..])?;
         if n==0{
             if pos!=total{return Err(invalid("Có dữ liệu thừa sau khối kết thúc"));}
             let verified=digest(hash,size)?;
             let mut raw_digest=[0;32];raw_digest.copy_from_slice(raw_hash.finish().map_err(crypto)?.as_ref());
             self.authenticated_bytes=Some((raw_digest,total,verified.tar_sha256,verified.plaintext_bytes));return Ok(verified);
         }
-        hash.update(&buffer[..n]).map_err(crypto)?;output.write_all(&buffer[..n])?;
-        buffer[..n].zeroize();index+=1;
+        hash.update(&plain[..n]).map_err(crypto)?;output.write_all(&plain[..n])?;
+        plain[..n].zeroize();index+=1;
     }
     }
 }
@@ -315,11 +344,11 @@ pub(crate) fn encode_with<W:Write>(output:&mut W,password:&[u8],produce:impl FnO
 pub(crate) fn encode_with_session<W:Write>(output:&mut W,password:&[u8],produce:impl FnOnce(&mut EncryptSink<'_,W>)->io::Result<()>)->io::Result<(Verified,ArchiveSession)>{
     if std::str::from_utf8(password).map(|s|s.chars().count()).unwrap_or(0)<8||password.len()>4096{return Err(invalid("Mật khẩu mới tối thiểu 8 ký tự, tối đa 4096 byte"));}
     let (header,dek)=make_header(password)?;let cipher=EpochCipher::new(dek);output.write_all(&header)?;
-    let mut sink=EncryptSink{output,cipher,header,buffer:Zeroizing::new(vec![0;BLOCK]),used:0,index:0,size:0,hash:Hasher::new(MessageDigest::sha256()).map_err(crypto)?,failed:false};
+    let mut sink=EncryptSink{output,cipher,header,buffer:Zeroizing::new(vec![0;BLOCK]),encrypted:Zeroizing::new(vec![0;BLOCK+16]),used:0,index:0,size:0,hash:Hasher::new(MessageDigest::sha256()).map_err(crypto)?,failed:false};
     produce(&mut sink)?;sink.finish()
 }
 pub(crate) struct EncryptSink<'a,W:Write>{
-    output:&'a mut W,cipher:EpochCipher,header:[u8;HEADER],buffer:Zeroizing<Vec<u8>>,
+    output:&'a mut W,cipher:EpochCipher,header:[u8;HEADER],buffer:Zeroizing<Vec<u8>>,encrypted:Zeroizing<Vec<u8>>,
     used:usize,index:u32,size:u64,hash:Hasher,failed:bool
 }
 impl<W:Write> Write for EncryptSink<'_,W>{
@@ -345,8 +374,8 @@ impl<W:Write> EncryptSink<'_,W>{
     fn frame(&mut self,n:usize)->io::Result<()>{
         if self.index>MAX_FRAMES||(n!=0&&self.index==MAX_FRAMES){return Err(invalid("Quá nhiều khối dữ liệu"));}
         let len=n as u32;let nonce=nonce(&self.header,self.index);let aad=aad(&self.header,self.index,len);
-        let tag=self.cipher.get(self.index)?.encrypt_in_place_detached(Nonce::from_slice(&nonce),&aad,&mut self.buffer[..n]).map_err(|_|invalid("Không mã hóa được khối"))?;
-        self.output.write_all(&len.to_le_bytes())?;self.output.write_all(&self.buffer[..n])?;self.output.write_all(&tag)?;
+        let tag=encrypt_frame(self.cipher.get(self.index)?,&nonce,&aad,&self.buffer[..n],&mut self.encrypted[..])?;
+        self.output.write_all(&len.to_le_bytes())?;self.output.write_all(&self.encrypted[..n])?;self.output.write_all(&tag)?;
         self.buffer[..n].zeroize();self.index+=1;Ok(())
     }
     fn emit_pending(&mut self)->io::Result<()>{
@@ -363,6 +392,29 @@ impl<W:Write> EncryptSink<'_,W>{
 #[cfg(test)]
 mod batch_tests{
     use super::*;
+    #[test]fn openssl_frames_match_original_rustcrypto_at_epoch_boundaries(){
+        let mut dek=Secret::new().unwrap();dek.get_mut().fill(0x34);
+        let mut epoch=EpochCipher::new(dek);let header=[0x5a;HEADER];
+        for (index,n) in [(0,0),(1,1),(255,17),(256,BLOCK),(257,513),(MAX_FRAMES,0)]{
+            let mut info=b"FileLock-v3-data-epoch!".to_vec();info.extend_from_slice(&(index/EPOCH_FRAMES).to_be_bytes());
+            let hk=Hkdf::<Sha256>::new(Some(b"FileLock-v3-data"),&[0x34;32]);
+            let mut reference_key=Zeroizing::new([0u8;32]);hk.expand(&info,&mut reference_key[..]).unwrap();
+            let key=epoch.get(index).unwrap();assert_eq!(key,&*reference_key);
+            let nonce=nonce(&header,index);let aad=aad(&header,index,n as u32);
+            let source=Zeroizing::new(vec![0x7a;n]);let mut reference=source.clone();
+            let original=Aes256Gcm::new_from_slice(&reference_key[..]).unwrap();
+            let reference_tag=original.encrypt_in_place_detached(Nonce::from_slice(&nonce),&aad,&mut reference[..]).unwrap();
+            let mut encrypted=Zeroizing::new(vec![0;n+16]);
+            let tag=encrypt_frame(key,&nonce,&aad,&source[..],&mut encrypted[..]).unwrap();
+            assert_eq!(&encrypted[..n],&reference[..]);assert_eq!(tag.as_slice(),reference_tag.as_slice());
+            let mut plain=Zeroizing::new(vec![0;n+16]);
+            decrypt_frame(key,&nonce,&aad,&reference[..],&tag,&mut plain[..]).unwrap();assert_eq!(&plain[..n],&source[..]);
+            original.decrypt_in_place_detached(Nonce::from_slice(&nonce),&aad,&mut encrypted[..n],Tag::from_slice(&tag)).unwrap();assert_eq!(&encrypted[..n],&source[..]);
+            let mut bad=tag;bad[0]^=1;
+            assert!(decrypt_frame(key,&nonce,&aad,&reference[..],&bad,&mut plain[..]).is_err());
+            assert!(plain.iter().all(|b|*b==0));
+        }
+    }
     #[test]fn mixed_write_sizes_and_flush_roundtrip(){
         let data=vec![0x5au8;2*BLOCK+12345];
         let mut encrypted=Vec::new();

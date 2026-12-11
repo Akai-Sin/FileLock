@@ -147,6 +147,10 @@ jobs:
           set "FILELOCK_BENCH_SCALE=2"
           cargo +stable test --release --locked --target x86_64-pc-windows-msvc --test folder_benchmark -- --ignored --nocapture --test-threads=1 || exit /b 1
           set "FILELOCK_BENCH_SCALE="
+          rem 4 x 1280 MiB plus small files = approximately 5.5 decimal GB.
+          set "FILELOCK_BENCH_LARGE_MIB=1280"
+          cargo +stable test --release --locked --target x86_64-pc-windows-msvc --test folder_benchmark -- --ignored --nocapture --test-threads=1 || exit /b 1
+          set "FILELOCK_BENCH_LARGE_MIB="
           set "FILELOCK_FORCE_FILE_FLUSH="
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

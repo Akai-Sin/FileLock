@@ -19,7 +19,8 @@ fn complete_folder_transaction(){
     let t=Fixture::new();let src=t.0.join("SyntheticProfile");fs::create_dir(&src).unwrap();
     let mut expected=Vec::new();let mut total=0u64;
     let scale=std::env::var("FILELOCK_BENCH_SCALE").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(1).clamp(1,4);
-    println!("Fixture scale: {scale}x");
+    let large_mib=std::env::var("FILELOCK_BENCH_LARGE_MIB").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(64).clamp(64,1280);
+    println!("Fixture scale: {scale}x; large file: {large_mib} MiB");
     // Cache-style nested directories and 4096 small files with varied sizes.
     for d in 0..(64*scale){
         let sub=src.join(format!("Cache-{d:02}"));fs::create_dir(&sub).unwrap();
@@ -35,7 +36,7 @@ fn complete_folder_transaction(){
     for i in 0..(4*scale){
         let rel=PathBuf::from(format!("large-{i}"));let mut f=fs::File::create(src.join(&rel)).unwrap();
         let mut h=openssl::sha::Sha256::new();
-        for block in 0..64{buf.fill((i*31+block)as u8);f.write_all(&buf).unwrap();h.update(&buf);total+=buf.len()as u64;}
+        for block in 0..large_mib{buf.fill((i*31+block)as u8);f.write_all(&buf).unwrap();h.update(&buf);total+=buf.len()as u64;}
         f.sync_all().unwrap();expected.push((rel,h.finish()));
     }
     fs::create_dir(src.join("empty-directory")).unwrap();
