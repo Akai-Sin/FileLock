@@ -205,7 +205,12 @@ fn backup_inner(folder:&Path,password:&[u8],finalize:bool,defer_verify:bool,mut 
         let mut output=opt.open(&tmp)?;
         if let Some((_,report))=interaction.as_mut(){report("Đang mã hóa Rust AES-256-GCM từng khối và tính SHA-256 trong cùng lượt đọc…");}
         let started=std::time::Instant::now();
-        let (expected,mut session)=crypto::encode_with_session(&mut output,password,|sink|write_tar(folder,&mut before,sink))?;output.sync_all()?;
+        // Overlap pinned source reads/TAR assembly with AES-GCM and archive
+        // writes. The producer must succeed before the result can be published.
+        let (expected,mut session)=encode_folder_pipeline(folder,&mut before,&mut output,password)?;
+        if let Some((_,report))=interaction.as_mut(){report(&format!("Đọc, mã hóa và ghi (chưa flush): {:.2}s",started.elapsed().as_secs_f64()));}
+        let flush_started=std::time::Instant::now();output.sync_all()?;
+        if let Some((_,report))=interaction.as_mut(){report(&format!("Flush archive: {:.2}s",flush_started.elapsed().as_secs_f64()));}
         if let Some((_,report))=interaction.as_mut(){report(&format!("Mã hóa và ghi archive: {:.2}s",started.elapsed().as_secs_f64()));}
         let started=std::time::Instant::now();
         // Copy-only operations keep the original full snapshot checks.
@@ -225,6 +230,50 @@ fn backup_inner(folder:&Path,password:&[u8],finalize:bool,defer_verify:bool,mut 
         win_fs::rename_held(&output,&dest)?;
         marker.complete()?;if let Some((_,report))=interaction.as_mut(){report(&format!("Kiểm tra nguồn và công bố archive: {:.2}s",started.elapsed().as_secs_f64()));}Ok(PreparedLock{path:dest.clone(),session,expected,manifest})
     })();result.map_err(|e:io::Error|io::Error::new(e.kind(),format!("{e}; nếu tồn tại, bản mã tạm: {}. Dữ liệu nguồn không bị xóa.",tmp.display())))
+}
+// A bounded block pipe avoids a channel message per tiny TAR write.
+// Plaintext is zeroized on all ownership/drop paths, and is never persisted.
+struct TarPipeWriter{
+    tx:mpsc::SyncSender<Zeroizing<Vec<u8>>>,
+    pending:Zeroizing<Vec<u8>>,
+}
+impl TarPipeWriter{
+    fn new(tx:mpsc::SyncSender<Zeroizing<Vec<u8>>>)->Self{
+        Self{tx,pending:Zeroizing::new(Vec::with_capacity(crypto::BLOCK))}
+    }
+    fn emit(&mut self)->io::Result<()>{
+        if self.pending.is_empty(){return Ok(());}
+        let block=std::mem::replace(&mut self.pending,Zeroizing::new(Vec::with_capacity(crypto::BLOCK)));
+        self.tx.send(block).map_err(|_|io::Error::new(io::ErrorKind::BrokenPipe,"Mã hóa đã dừng"))
+    }
+}
+impl Write for TarPipeWriter{
+    fn write(&mut self,bytes:&[u8])->io::Result<usize>{
+        let n=bytes.len().min(crypto::BLOCK-self.pending.len());
+        self.pending.extend_from_slice(&bytes[..n]);
+        if self.pending.len()==crypto::BLOCK{self.emit()?;}
+        Ok(n)
+    }
+    fn flush(&mut self)->io::Result<()>{self.emit()}
+}
+fn encode_folder_pipeline(folder:&Path,entries:&mut BTreeMap<String,Entry>,output:&mut File,password:&[u8])->io::Result<(crypto::Verified,crypto::ArchiveSession)>{
+    let (tx,rx)=mpsc::sync_channel(2);
+    std::thread::scope(|scope|{
+        let producer=scope.spawn(move||->io::Result<()>{
+            let mut writer=TarPipeWriter::new(tx);
+            write_tar(folder,entries,&mut writer)?;
+            writer.flush()
+        });
+        // No publication on a producer error, even if a partial stream
+        // was encoded. Disconnect before joining on a consumer error.
+        let encoded=crypto::encode_with_session(output,password,|sink|{
+            while let Ok(block)=rx.recv(){sink.write_all(&block[..])?;}
+            Ok(())
+        });
+        drop(rx);
+        let produced=producer.join().map_err(|_|invalid("Worker đọc nguồn bị gián đoạn"))?;
+        match encoded{Ok(value)=>{produced?;Ok(value)},Err(e)=>Err(e)}
+    })
 }
 // Bounded in-memory pipe. No plaintext TAR file is written. Errors on the
 // consumer side disconnect the writer and let the scoped thread finish.
@@ -270,12 +319,46 @@ fn write_restored_file(path:&Path)->io::Result<File>{
 // Keep the exact written file handles until a successful durability barrier.
 // Cap deferred handles to avoid exhausting system resources. If unavailable
 // or the volume flush fails, synchronize every retained file individually.
+// Large files may take seconds to flush. In per-file mode overlap that
+// work with subsequent authenticated extraction. Only one disk flush worker
+// and a queue of two files; never publish before joining successfully.
+struct LargeFlush{
+    sender:Option<mpsc::SyncSender<File>>,
+    worker:Option<std::thread::JoinHandle<io::Result<()>>>,
+}
+impl LargeFlush{
+    fn new()->Self{Self::new_with(|f|f.sync_all())}
+    fn new_with(sync:fn(&File)->io::Result<()>)->Self{
+        let (tx,rx)=mpsc::sync_channel::<File>(2);
+        let worker=std::thread::spawn(move||->io::Result<()>{
+            while let Ok(file)=rx.recv(){sync(&file)?;}
+            Ok(())
+        });
+        Self{sender:Some(tx),worker:Some(worker)}
+    }
+    fn send(&self,file:File)->io::Result<()>{
+        self.sender.as_ref().ok_or_else(||invalid("Hàng đợi flush tệp lớn đã đóng"))?.send(file).map_err(|_|invalid("Worker flush tệp lớn thất bại"))
+    }
+    fn join(&mut self)->io::Result<()>{
+        self.sender.take();
+        match self.worker.take(){Some(w)=>w.join().map_err(|_|invalid("Worker flush tệp lớn bị gián đoạn"))?,None=>Ok(())}
+    }
+}
+impl Drop for LargeFlush{fn drop(&mut self){let _=self.join();}}
 struct RestoreDurability{
     volume:Option<File>,
     pending:std::sync::Mutex<Vec<File>>,
+    large:std::sync::Mutex<Option<LargeFlush>>,
 }
 impl RestoreDurability{
-    fn new(volume:Option<File>)->Self{Self{volume,pending:std::sync::Mutex::new(Vec::new())}}
+    fn new(volume:Option<File>)->Self{Self{volume,pending:std::sync::Mutex::new(Vec::new()),large:std::sync::Mutex::new(None)}}
+    fn commit_sized(&self,file:File,size:u64)->io::Result<()>{
+        if self.volume.is_none()&&size>=64*1024*1024{
+            let mut large=self.large.lock().map_err(|_|invalid("Hàng đợi flush tệp lớn bị gián đoạn"))?;
+            return large.get_or_insert_with(LargeFlush::new).send(file);
+        }
+        self.commit(file)
+    }
     fn commit(&self,file:File)->io::Result<()>{
         // Defer in both modes: buffered writes can be coalesced by NTFS
         // before explicit flushes. Keep the exact handle; never reopen by
@@ -290,6 +373,9 @@ impl RestoreDurability{
         self.finish_with(|volume|volume.sync_all())
     }
     fn finish_with(&self,flush_volume:impl FnOnce(&File)->io::Result<()>)->io::Result<&'static str>{
+        // Worker errors propagate before publication; Drop joins on all
+        // early-error paths while the staging root is still held.
+        if let Some(mut large)=self.large.lock().map_err(|_|invalid("Worker flush tệp lớn bị gián đoạn"))?.take(){large.join()?;}
         let mut pending=self.pending.lock().map_err(|_|invalid("Hàng đợi flush bị gián đoạn"))?;
         if let Some(volume)=&self.volume{
             if flush_volume(volume).is_ok(){pending.clear();return Ok("Volume NTFS");}
@@ -396,7 +482,7 @@ fn extract<R:Read>(input:&mut R,stage:&Path,durability:Option<&Arc<RestoreDurabi
                     let n=r.read(&mut read_buf[..])?;if n==0{return Err(invalid("TAR bị cắt ngắn"));}
                     f.write_all(&read_buf[..n])?;read_buf[..n].zeroize();count+=n as u64;
                 }
-                if let Some(t)=mtime{f.set_modified(t)?;}durability.ok_or_else(||invalid("Thiếu chế độ flush"))?.commit(f)?;count
+                if let Some(t)=mtime{f.set_modified(t)?;}durability.ok_or_else(||invalid("Thiếu chế độ flush"))?.commit_sized(f,size)?;count
             }
         }else{
             // Read-only verification: no plaintext archive or staging files.
@@ -468,6 +554,7 @@ fn restore_to(archive:&Path,password:&[u8],dest:PathBuf,retry:bool,fast:bool,rep
         let durability=Arc::new(RestoreDurability::new(if stream&&!force_file_flush{win_fs::try_volume_flush_handle(&held)}else{None}));
         report(if durability.volume.is_some(){"Flush: thử gom theo volume NTFS (đã có quyền)."}else if force_file_flush{"Flush: từng tệp (chế độ kiểm thử bắt buộc)."}else{"Flush: từng tệp, không yêu cầu quyền quản trị."});
         report(&format!("Worker ghi dữ liệu: {}; worker flush: {}",restore_writer_count(),restore_flush_count()));
+        if durability.volume.is_none(){report("Flush tệp từ 64 MiB: chạy song song với giải mã, tối đa một worker.");}
         let started=std::time::Instant::now();report("Đang giải mã từng khối, ghi và flush dữ liệu khôi phục…");
         let (tx,rx)=mpsc::sync_channel(2);
         let (extracted,verified)=std::thread::scope(|scope|->io::Result<(Extracted,crypto::Verified)>{
@@ -831,6 +918,27 @@ mod finalization_limits{
             let mut small=[0u8;7];r.read_exact(&mut small).unwrap();
         }
         assert!(buf.iter().all(|b|*b==0));
+    }
+    #[test]fn tar_pipe_preserves_bytes_across_block_boundary(){
+        let (tx,rx)=mpsc::sync_channel(2);
+        let input=vec![0x53;crypto::BLOCK+17];
+        let mut writer=TarPipeWriter::new(tx);
+        writer.write_all(&input[..513]).unwrap();
+        writer.write_all(&input[513..]).unwrap();
+        writer.flush().unwrap();drop(writer);
+        let first=rx.recv().unwrap();let last=rx.recv().unwrap();
+        assert_eq!(&first[..],&input[..crypto::BLOCK]);assert_eq!(&last[..],&input[crypto::BLOCK..]);
+        assert!(rx.recv().is_err());
+    }
+    #[test]fn large_flush_worker_reports_failure_before_publication(){
+        let dir=random_name(&std::env::temp_dir(),"filelock-large-flush-").unwrap();fs::create_dir(&dir).unwrap();
+        let path=dir.join("file");let mut file=write_restored_file(&path).unwrap();
+        file.write_all(b"keep").unwrap();
+        let durability=RestoreDurability::new(None);
+        *durability.large.lock().unwrap()=Some(LargeFlush::new_with(|_|Err(io::Error::other("injected large flush failure"))));
+        durability.commit_sized(file,64*1024*1024).unwrap();
+        assert!(durability.finish().is_err());drop(durability);
+        assert_eq!(fs::read(&path).unwrap(),b"keep");fs::remove_dir_all(dir).unwrap();
     }
     #[test]fn handle_budget_boundaries(){
         assert!(check_finalize_count(8193).is_ok());
