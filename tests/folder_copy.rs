@@ -296,3 +296,60 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     assert!(!t.path().join("wrong-password-stream.lock-journal").exists());
     assert!(!fs::read_dir(t.path()).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".lock-restore-")));
 }
+
+
+// Deterministic interrupted states, equivalent to interruption after
+// rename or partial deletion. Only synthetic files under a unique fixture.
+fn recovery_transaction(t:&Fixture)->(PathBuf,PathBuf,PathBuf,PathBuf){
+    let src=t.path().join("interrupted");fs::create_dir(&src).unwrap();
+    fs::write(src.join("a"),b"first").unwrap();fs::write(src.join("b"),b"second").unwrap();
+    let archive=backup(&src,PW).unwrap();let recovery=t.path().join("interrupted.lock-recovery");
+    let marker=t.path().join("interrupted.lock-journal");
+    let body=format!("FileLock-Rust journal\naction=finalize-lock\nfolder={:?}\narchive={:?}\nstage={:?}\n",src.as_os_str(),archive.as_os_str(),recovery.as_os_str());
+    fs::write(&marker,body).unwrap();fs::rename(&src,&recovery).unwrap();
+    (src,archive,recovery,marker)
+}
+#[test]fn interrupted_named_recovery_can_resume_and_restore_complete_archive(){
+    let t=Fixture::new();let (src,archive,recovery,marker)=recovery_transaction(&t);
+    fs::remove_file(recovery.join("a")).unwrap();
+    assert!(filelock::folder::finalize_lock_verified(&archive,b"wrong password").is_err());
+    assert_eq!(fs::read(recovery.join("b")).unwrap(),b"second");assert!(marker.exists());
+    filelock::folder::finalize_lock_verified(&archive,PW).unwrap();
+    assert!(!src.exists());assert!(!recovery.exists());assert!(!marker.exists());assert!(archive.exists());
+    filelock::folder::prepare_restore(&archive,PW).unwrap().finish().unwrap();
+    assert_eq!(fs::read(src.join("a")).unwrap(),b"first");assert_eq!(fs::read(src.join("b")).unwrap(),b"second");assert!(!archive.exists());
+}
+#[test]fn named_recovery_refuses_changed_files_and_sharing_failure(){
+    let t=Fixture::new();let (_,archive,recovery,marker)=recovery_transaction(&t);
+    fs::write(recovery.join("b"),b"changed").unwrap();
+    assert!(filelock::folder::finalize_lock_verified(&archive,PW).is_err());
+    assert_eq!(fs::read(recovery.join("a")).unwrap(),b"first");assert_eq!(fs::read(recovery.join("b")).unwrap(),b"changed");
+    fs::write(recovery.join("b"),b"second").unwrap();
+    {let _open=fs::File::open(recovery.join("b")).unwrap();assert!(filelock::folder::finalize_lock_verified(&archive,PW).is_err());}
+    assert!(recovery.join("a").exists());assert!(recovery.join("b").exists());assert!(archive.exists());assert!(marker.exists());
+}
+#[test]fn named_recovery_with_recreated_original_never_deletes_either_tree(){
+    let t=Fixture::new();let (src,archive,recovery,marker)=recovery_transaction(&t);
+    fs::create_dir(&src).unwrap();fs::write(src.join("new"),b"new source").unwrap();
+    assert!(filelock::folder::finalize_lock_verified(&archive,PW).is_err());
+    let recovered=filelock::folder::restore_recovery_copy(&archive,PW).unwrap();
+    assert_eq!(fs::read(recovered.join("a")).unwrap(),b"first");assert_eq!(fs::read(recovered.join("b")).unwrap(),b"second");
+    assert_eq!(fs::read(src.join("new")).unwrap(),b"new source");assert!(recovery.join("a").exists());assert!(archive.exists());assert!(marker.exists());
+}
+#[test]fn named_recovery_without_valid_journal_allows_only_independent_copy(){
+    let t=Fixture::new();let (src,archive,recovery,marker)=recovery_transaction(&t);
+    fs::remove_file(&marker).unwrap();
+    assert!(filelock::folder::finalize_lock_verified(&archive,PW).is_err());
+    let recovered=filelock::folder::restore_recovery_copy(&archive,PW).unwrap();
+    assert_eq!(fs::read(recovered.join("b")).unwrap(),b"second");assert!(!src.exists());assert!(recovery.join("a").exists());assert!(archive.exists());
+    let forged=format!("FileLock-Rust journal\naction=finalize-lock\nfolder={:?}\narchive={:?}\nstage={:?}\n",src.as_os_str(),archive.as_os_str(),recovered.as_os_str());
+    fs::write(&marker,&forged).unwrap();
+    assert!(filelock::folder::finalize_lock_verified(&archive,PW).is_err());
+    assert_eq!(fs::read_to_string(&marker).unwrap(),forged);assert!(recovery.join("b").exists());assert!(recovered.join("a").exists());
+}
+#[test]fn rolled_back_recovery_requires_full_original_match(){
+    let t=Fixture::new();let (src,archive,recovery,marker)=recovery_transaction(&t);
+    fs::rename(&recovery,&src).unwrap();fs::remove_file(src.join("a")).unwrap();
+    assert!(filelock::folder::finalize_lock_verified(&archive,PW).is_err());
+    assert_eq!(fs::read(src.join("b")).unwrap(),b"second");assert!(archive.exists());assert!(marker.exists());
+}

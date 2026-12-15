@@ -5,7 +5,7 @@
 //! clear a marker; all incomplete states still require manual inspection.
 use crate::win_fs;
 use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},os::windows::fs::OpenOptionsExt,path::{Path,PathBuf}};
-pub struct Journal{file:File,path:PathBuf,action:String}
+pub struct Journal{file:File,path:PathBuf,action:String,stage_record:String}
 fn marker(folder:&Path)->io::Result<PathBuf>{
     if !folder.is_absolute()||folder.file_name().is_none(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"Đường dẫn journal không hợp lệ"));}
     let mut name=folder.as_os_str().to_os_string();name.push(".lock-journal");Ok(PathBuf::from(name))
@@ -20,7 +20,7 @@ impl Journal{
         // Use a diagnostic-only representation with escaped path characters.
         // Contains no password, keys, decrypted data or executable commands.
         writeln!(file,"FileLock-Rust journal\naction={action}\nfolder={:?}\narchive={:?}\nstage={:?}",folder.as_os_str(),archive.as_os_str(),stage.as_os_str())?;
-        file.sync_all()?;Ok(Self{file,path,action:action.to_owned()})
+        file.sync_all()?;Ok(Self{file,path,action:action.to_owned(),stage_record:format!("stage={:?}",stage.as_os_str())})
     }
     // Open only the marker derived from the caller-selected archive/folder.
     // Never use a path recorded in the marker to access the filesystem.
@@ -39,14 +39,18 @@ impl Journal{
         let expected_archive=format!("archive={:?}",archive.as_os_str());
         let header=lines.next();
         let action=match lines.next(){Some("action=backup-copy")=>"backup-copy",Some("action=restore-copy")=>"restore-copy",Some("action=finalize-lock")=>"finalize-lock",Some("action=finalize-unlock")=>"finalize-unlock",_=>""};
+        let folder_line=lines.next();let archive_line=lines.next();let stage_line=lines.next();
         if header!=Some("FileLock-Rust journal")||action.is_empty()||
-            lines.next()!=Some(expected_folder.as_str())||lines.next()!=Some(expected_archive.as_str())||
-            !lines.next().is_some_and(|x|x.starts_with("stage="))||lines.next().is_some(){
+            folder_line!=Some(expected_folder.as_str())||archive_line!=Some(expected_archive.as_str())||
+            !stage_line.is_some_and(|x|x.starts_with("stage="))||lines.next().is_some(){
             return Err(io::Error::new(io::ErrorKind::InvalidData,"Journal không khớp đường dẫn đã chọn; giữ nguyên"));
         }
-        Ok(Some(Self{file,path,action:action.to_owned()}))
+        Ok(Some(Self{file,path,action:action.to_owned(),stage_record:stage_line.unwrap().to_owned()}))
     }
     pub(crate) fn action(&self)->&str{&self.action}
+    // Compare against a path derived independently from the selected archive.
+    // Never parse or follow a path supplied by journal contents.
+    pub(crate) fn matches_stage(&self,stage:&Path)->bool{self.stage_record==format!("stage={:?}",stage.as_os_str())}
     pub(crate) fn archive_interrupted_backup(self,history:&Path)->io::Result<()> {
         if self.action!="backup-copy"{return Err(io::Error::new(io::ErrorKind::InvalidData,"Journal không phải sao lưu đang dở"));}
         win_fs::rename_held(&self.file,history)

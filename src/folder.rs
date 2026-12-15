@@ -23,6 +23,7 @@ fn check_absolute(p:&Path)->io::Result<()> {
     for c in p.components(){if let Component::Normal(n)=c{let n=n.to_str().ok_or_else(||invalid("Tên không phải Unicode"))?;if safe_member(n)?.len()!=1{return Err(invalid("Tên đường dẫn không hợp lệ"));}}}Ok(())
 }
 fn available(p:&Path)->io::Result<()> {match fs::symlink_metadata(p){Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e),Ok(_)=>Err(io::Error::new(io::ErrorKind::AlreadyExists,"Đích đã tồn tại; không ghi đè"))}}
+fn present(path:&Path)->io::Result<bool>{match fs::symlink_metadata(path){Ok(_)=>Ok(true),Err(e)if e.kind()==io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e)}}
 fn recovery_path(folder:&Path)->PathBuf{let mut name=folder.as_os_str().to_os_string();name.push(".lock-recovery");PathBuf::from(name)}
 fn reject_legacy_recovery(folder:&Path)->io::Result<()>{available(&recovery_path(folder)).map_err(|e|io::Error::new(e.kind(),format!("Có .lock-recovery hoặc không xác minh được trạng thái: {e}. Giữ mọi bản dữ liệu.")))}
 fn random_name(parent:&Path,prefix:&str)->io::Result<PathBuf>{let mut b=[0;16];openssl::rand::rand_bytes(&mut b).map_err(crypt)?;Ok(parent.join(format!("{prefix}{}",b.iter().map(|x|format!("{x:02x}")).collect::<String>()))) }
@@ -633,12 +634,22 @@ pub fn finalize_lock_guarded(archive:&Path,password:&[u8])->io::Result<crate::ar
 fn finalize_lock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::ArchiveSession,crypto::Verified,Extracted)>,report:&mut dyn FnMut(&str))->io::Result<crate::archive_guard::ArchiveGuard>{
     check_absolute(archive)?;
     if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}
-    let source=archive.with_extension("");check_absolute(&source)?;reject_legacy_recovery(&source)?;
+    let source=archive.with_extension("");check_absolute(&source)?;
     let parent=archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?;
     let _parents=win_fs::pin_parents(parent)?;
     let existing=Journal::open_completed_candidate(&source,archive)?;
     if existing.as_ref().is_some_and(|j|!matches!(j.action(),"finalize-lock"|"backup-copy"|"restore-copy")){return Err(invalid("Journal không phải giao dịch có thể hoàn tất khóa"));}
     let resume=existing.as_ref().is_some_and(|j|j.action()=="finalize-lock");
+    let recovery=recovery_path(&source);
+    let recovery_exists=present(&recovery)?;
+    let recovery_record=resume&&existing.as_ref().is_some_and(|j|j.matches_stage(&recovery));
+    // A named recovery directory is never treated as disposable merely
+    // because of its suffix. Require an explicit resume, matching marker,
+    // absent original path and a fully authenticated archive. The marker
+    // is not authority for deletion; every remaining object must match.
+    let resume_recovery=recovery_exists&&prepared.is_none()&&recovery_record;
+    if recovery_exists&&!resume_recovery{return Err(invalid("Không xác minh được giao dịch .lock-recovery; hãy khôi phục bản sao riêng, giữ mọi dữ liệu"));}
+    if resume_recovery{available(&source)?;win_fs::check(&fs::symlink_metadata(&recovery)?,true)?;win_fs::guard_user_data(&recovery)?;}
     let stage_fresh=prepared.is_some()&&!resume;
     let mut input=win_fs::pin(archive,false)?;
     let started=std::time::Instant::now();
@@ -655,8 +666,7 @@ fn finalize_lock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::Arc
     // Normal lock follows Python: after authentication and durable ACL
     // protection, move the source to a named recovery sibling. No original
     // entry is removed until every entry is pinned and SHA-256 checked.
-    let recovery=recovery_path(&source);
-    let stage=if stage_fresh{&recovery}else{&source};
+    let stage=if stage_fresh||resume_recovery{&recovery}else{&source};
     let marker=match existing{
         Some(j) if resume=>j,
         Some(j)=>{j.complete()?;Journal::begin(&source,archive,stage,"finalize-lock")?},
@@ -677,11 +687,21 @@ fn finalize_lock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::Arc
                 return Err(io::Error::new(e.kind(),format!("{e}; giữ archive và nguồn hoặc .lock-recovery để kiểm tra")));
             }
         }
+    }else if resume_recovery{
+        // Recheck the original path before touching recovery. Hold and hash
+        // the entire remaining tree before deleting even one file.
+        available(&source)?;
+        let held=verified_tree(&recovery,&manifest,true,true,None)?;
+        crate::archive_acl::protect(archive,&input)?;
+        available(&source)?;
+        report("Đã xác thực toàn bộ dữ liệu còn lại trong .lock-recovery.");held
     }else{
         let held=match fs::symlink_metadata(&source){
             Err(e)if e.kind()==io::ErrorKind::NotFound&&resume=>Vec::new(),
             Err(e)=>return Err(e),
-            Ok(_)=>verified_tree(&source,&manifest,true,resume,None)?
+            // If the recorded stage was recovery but only the original name
+            // remains (rollback or newly created folder), require a FULL match.
+            Ok(_)=>verified_tree(&source,&manifest,true,resume&&!recovery_record,None)?
         };
         crate::archive_acl::protect(archive,&input)?;held
     };
@@ -726,7 +746,8 @@ fn finalize_lock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::Arc
     }
     report(&format!("Xóa nguồn đã xác minh: {:.2}s",started.elapsed().as_secs_f64()));
     available(stage).map_err(|_|invalid("Thư mục nguồn hoặc .lock-recovery vẫn tồn tại; giữ archive và journal"))?;
-    if stage_fresh{available(&source).map_err(|_|invalid("Có thư mục mới tại đường dẫn nguồn; giữ archive và journal"))?;}
+    if stage_fresh||resume_recovery{available(&source).map_err(|_|invalid("Có thư mục mới tại đường dẫn nguồn; giữ archive và journal"))?;}
+    else{available(&recovery).map_err(|_|invalid("Có .lock-recovery mới; giữ archive và journal"))?;}
     marker.complete()?;
     Ok(crate::archive_guard::ArchiveGuard::from_finalized(input,_parents))
 }

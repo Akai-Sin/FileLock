@@ -25,3 +25,5 @@ Lần đầu khóa hiện hộp thoại tạo mật khẩu; lần khóa sau tự
 Khi CẦN KIỂM TRA, thao tác thường bị vô hiệu; các thao tác khôi phục giao dịch Rust nằm trong menu chuột phải LÀM MỚI TRẠNG THÁI. Không xóa dữ liệu xung đột.
 
 Khóa thư mục: Chrome chạy ở hồ sơ không liên quan không tự động chặn thao tác. Nếu tệp nguồn bị sử dụng, FileLock kiểm tra xung đột, cho phép yêu cầu Chrome liên quan đóng bình thường sau khi xác nhận hoặc chọn THỬ LẠI; không cưỡng chế tắt tiến trình. Nếu đã có archive/journal hoặc xác minh thất bại, giữ nguyên dữ liệu để phục hồi. Dọn cache vẫn yêu cầu đóng Chrome trong bản này.
+
+PHỤC HỒI GIAO DỊCH: Khi CẦN KIỂM TRA, chọn tệp .lock gốc và bấm KHÔI PHỤC GIAO DỊCH để giải mã sang thư mục riêng, giữ archive, .lock-recovery, nguồn và journal. TIẾP TỤC KHÓA chỉ hoàn tất xóa phần recovery khi journal finalize-lock khớp, đường dẫn gốc không tồn tại, archive xác thực và toàn bộ dữ liệu còn lại khớp SHA-256. Nếu thiếu journal, có dữ liệu mới hoặc không xác minh được, giữ mọi bản và phục hồi riêng. Không tự dọn khi khởi động.

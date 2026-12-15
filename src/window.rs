@@ -239,7 +239,8 @@ impl App{
         let conflict=valid&&(journal||recovery||(f.is_some()&&ar.is_some())||(f.is_some()&&!opened)||(ar.is_some()&&!locked));
         let (status,detail)=if p.as_os_str().is_empty(){("● CHƯA CHỌN THƯ MỤC","Chọn đường dẫn thư mục cần bảo vệ.")}
         else if !valid{("● KHÔNG KHẢ DỤNG","Chọn thư mục hoặc tệp .lock bằng đường dẫn tuyệt đối hợp lệ.")}
-        else if conflict{("● CẦN KIỂM TRA","Có dữ liệu xung đột hoặc bản phục hồi. Giữ lại tất cả để kiểm tra; app không tự xóa.")}
+        else if conflict&&locked{("● CẦN KIỂM TRA","Có giao dịch chưa hoàn tất. Chọn KHÔI PHỤC để giữ mọi bản; chỉ tiếp tục khóa nếu dữ liệu khớp.")}
+        else if conflict{("● CẦN KIỂM TRA","Không có archive khả dụng. Giữ mọi bản dữ liệu và journal; app không tự xóa.")}
         else if locked{("● ĐÃ KHÓA","Thư mục đã được mã hóa. Nhập mật khẩu để khôi phục.")}
         else if opened{("● ĐÃ MỞ KHÓA","Dữ liệu đang ở trạng thái mở, chưa được mã hóa.")}
         else{("● KHÔNG KHẢ DỤNG","Không tìm thấy thư mục hoặc tệp đã khóa.")};
@@ -251,9 +252,12 @@ impl App{
             Some(false)=>("Chưa lưu mật khẩu".into(),SOFT),
             None=>("Chưa kiểm tra mật khẩu lưu".into(),ORANGE)
         };
+        let resume_lock=FINALIZE&&locked&&conflict&&(!recovery||(!opened&&journal));
+        set_text(self.control(LOCK),if resume_lock{"−  TIẾP TỤC KHÓA"}else if FINALIZE{"−  KHÓA THƯ MỤC"}else{"−  TẠO BẢN MÃ HÓA"});
+        set_text(self.control(UNLOCK),if locked&&conflict{"▣  KHÔI PHỤC GIAO DỊCH"}else if FINALIZE{"▣  MỞ KHÓA FILELOCK"}else{"▣  KHÔI PHỤC BẢN SAO"});
         for &(id,h) in &self.controls{
             let enabled=match id{
-                OPEN|LOCK=>opened&&!conflict,UNLOCK=>locked&&!conflict,
+                OPEN=>opened&&!conflict,LOCK=>(opened&&!conflict)||resume_lock,UNLOCK=>locked,
                 CHANGE=>saved==Some(true)&&(opened||locked)&&!conflict,
                 FORGET=>saved==Some(true),AUTO=>FINALIZE,_=>true
             };
@@ -332,7 +336,17 @@ impl App{
         }
         let existing_source=id==UNLOCK&&p.with_extension("").exists();
         let existing_archive=id==LOCK&&archive_path(&p).is_file();
-        let recovery=if existing_source{
+        let archive_for_recovery=if id==LOCK{archive_path(&p)}else{p.clone()};
+        let mut recovery_name=archive_for_recovery.as_os_str().to_os_string();recovery_name.push("-recovery");
+        // Any error other than absence must be treated as an unknown/conflict
+        // state, not permission to discard an existing recovery directory.
+        let has_recovery=match std::fs::symlink_metadata(PathBuf::from(recovery_name)){
+            Ok(_)=>true,Err(e)if e.kind()==std::io::ErrorKind::NotFound=>false,
+            Err(e)=>{self.log(&format!("Không xác minh được .lock-recovery: {e}. Giữ mọi bản dữ liệu."));true}
+        };
+        let recovery=if id==UNLOCK&&has_recovery{
+            if themed_message(self.hwnd,wide("Có .lock-recovery từ giao dịch cũ. Khôi phục archive sang thư mục riêng? FileLock giữ nguyên archive, thư mục recovery, thư mục gốc và journal. Không tự mở Chrome.").as_ptr(),wide("Khôi phục an toàn").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}true
+        }else if existing_source{
             let prompt=if FINALIZE{"Thư mục đích đã tồn tại.\nCó: đối chiếu toàn bộ với archive và hoàn tất mở khóa nếu khớp.\nKhông: khôi phục sang thư mục riêng, giữ mọi bản dữ liệu.\nHủy: không thao tác."}else{"Thư mục đích đã tồn tại. Khôi phục sang thư mục riêng?"};
             if FINALIZE{
                 match themed_message(self.hwnd,wide(prompt).as_ptr(),wide("Tiếp tục hoặc phục hồi riêng").as_ptr(),MB_YESNOCANCEL|MB_ICONQUESTION|MB_DEFBUTTON3){IDYES=>false,IDNO=>true,_=>return}
@@ -348,7 +362,14 @@ impl App{
             }else{false}
         }else{false};
         let Some(mut pwd)=self.read_password() else{return;};
-        if id==LOCK{
+        if id==LOCK&&existing_archive{
+            // Resume an existing archive with its actual password, never the
+            // new-password dialog. An explicitly entered password takes priority.
+            if pwd.is_empty(){
+                match password_store::load(&p){Ok(Some(saved))=>pwd=saved,Ok(None)=>{},Err(e)=>self.log(&format!("Không đọc được mật khẩu lưu: {e}; nhập mật khẩu archive."))}
+            }
+            if pwd.is_empty(){let Some(mut values)=password_dialog(self.hwnd,PasswordMode::Unlock)else{return;};pwd=values.remove(0);}
+        }else if id==LOCK{
             match password_store::load(&p){
                 Ok(Some(saved))=>{pwd=saved;},
                 Ok(None)=>{
@@ -365,7 +386,7 @@ impl App{
         let auto=finalize&&id==UNLOCK&&AUTO_CHECKED.with(|c|c.get());
         let profile=self.path(ID_PROFILE);let exe=self.path(ID_CHROME);
         if finalize{
-            let prompt=if id==LOCK&&existing_archive{"Archive đã tồn tại. Tiếp tục khóa bằng cách xác thực archive và đối chiếu các mục nguồn còn lại. Chỉ xóa mục đã xác minh; nếu không có journal khóa, phải khớp toàn bộ. Tiếp tục?"}else if id==LOCK{"Tạo archive, đối chiếu nội dung rồi xóa các mục nguồn đã xác minh. Có thể cần phục hồi riêng nếu gián đoạn. Tiếp tục?"}else{"Khôi phục và đối chiếu rồi xóa archive đã xác thực. Có bản sao độc lập trước khi tiếp tục?"};
+            let prompt=if id==LOCK&&existing_archive&&has_recovery{"Tiếp tục khóa từ .lock-recovery? Chỉ xóa dữ liệu còn sót nếu journal đúng, thư mục gốc không tồn tại và tất cả nội dung khớp archive đã xác thực. Nếu không khớp, giữ nguyên mọi bản."}else if id==LOCK&&existing_archive{"Archive đã tồn tại. Tiếp tục khóa bằng cách xác thực archive và đối chiếu các mục nguồn còn lại. Chỉ xóa mục đã xác minh; nếu không có journal khóa, phải khớp toàn bộ. Tiếp tục?"}else if id==LOCK{"Tạo archive, đối chiếu nội dung rồi xóa các mục nguồn đã xác minh. Có thể cần phục hồi riêng nếu gián đoạn. Tiếp tục?"}else{"Khôi phục và đối chiếu rồi xóa archive đã xác thực. Có bản sao độc lập trước khi tiếp tục?"};
             if (existing_archive||existing_source)&&themed_message(self.hwnd,wide(prompt).as_ptr(),wide("FileLock — xác nhận thao tác").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
             // ACL consent is automatic for every selected lock target, not
             // only Chrome. The explicit operation confirmation remains.
@@ -439,6 +460,11 @@ impl App{
                                 }
                             }
                             return Ok(WorkerResult{message,guard:None,selection:Some(v)});
+                        }
+                        if recovery{
+                            // Select the independent verified copy for the user;
+                            // keep the old archive and its protection untouched.
+                            return Ok(WorkerResult{message:format!("Đã khôi phục riêng: {}. Giữ nguyên archive, journal và mọi bản cũ. {saved}",v.display()),guard:None,selection:Some(v)});
                         }
                         (p.clone(),format!("Đã khôi phục bản sao: {}. Tệp .lock vẫn còn. {saved}",v.display()))
                     },
