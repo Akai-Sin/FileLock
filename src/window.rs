@@ -1,4 +1,4 @@
-//! Win32 window + real native edit fields and owner-drawn buttons.
+//! Win32 window with native input controls and Python-style buffered canvas buttons.
 //! Native frame by default; opt-in extended frame uses documented DWM messages.
 use filelock::{archive_guard::ArchiveGuard,chrome,folder,password_store,layout::*};
 use crate::renderer::{Renderer,fill,rgb,blend};
@@ -192,7 +192,7 @@ impl App{
         SendMessageW(h,EM_SETMARGINS,3,((px(9,scale(hwnd))as isize)<<16)|px(9,scale(hwnd))as isize);
         a.log_font=log_font(scale(hwnd));if !a.log_font.is_null(){SendMessageW(h,WM_SETFONT,a.log_font as usize,0);}
         let bar=child(hwnd,"FileLockLogBar","",0,LOG_BAR);a.add(LOG_BAR,bar);
-        for (id,t,enabled) in [(OPEN,"↗  MỞ THƯ MỤC",true),(LOCK,if FINALIZE{"−  KHÓA THƯ MỤC"}else{"−  TẠO BẢN MÃ HÓA"},true),(REFRESH,"↻  LÀM MỚI TRẠNG THÁI",true),(CLEAR,"Xóa nhật ký",true),(BROWSE,"DUYỆT",true),(CHANGE,"ĐỔI MẬT KHẨU",true),(FORGET,"XÓA ĐÃ LƯU",true),(SHOW,"HIỆN",true),(UNLOCK,if FINALIZE{"▣  MỞ KHÓA FILELOCK"}else{"▣  KHÔI PHỤC BẢN SAO"},true),(BROWSE_PROFILE,"DUYỆT",true),(BROWSE_CHROME,"DUYỆT",true),(CACHE,"DỌN CACHE",true),(LAUNCH,"▶  MỞ CHROME PROFILE",true)]{let h=child(hwnd,"BUTTON",t,WS_TABSTOP|BS_OWNERDRAW as u32,id);a.add(id,h);if !enabled{EnableWindow(h,0);}}
+        for (id,t,enabled) in [(OPEN,"↗  MỞ THƯ MỤC",true),(LOCK,if FINALIZE{"−  KHÓA THƯ MỤC"}else{"−  TẠO BẢN MÃ HÓA"},true),(REFRESH,"↻  LÀM MỚI TRẠNG THÁI",true),(CLEAR,"Xóa nhật ký",true),(BROWSE,"DUYỆT",true),(CHANGE,"ĐỔI MẬT KHẨU",true),(FORGET,"XÓA ĐÃ LƯU",true),(SHOW,"HIỆN",true),(UNLOCK,if FINALIZE{"▣  MỞ KHÓA FILELOCK"}else{"▣  KHÔI PHỤC BẢN SAO"},true),(BROWSE_PROFILE,"DUYỆT",true),(BROWSE_CHROME,"DUYỆT",true),(CACHE,"DỌN CACHE",true),(LAUNCH,"▶  MỞ CHROME PROFILE",true)]{let h=child(hwnd,"BUTTON",t,WS_TABSTOP|BS_OWNERDRAW as u32,id);a.add(id,h);init_canvas_button(h);if !enabled{EnableWindow(h,0);}}
         let h=child(hwnd,"BUTTON","Tự mở Chrome Profile sau khi mở khóa",WS_TABSTOP|BS_OWNERDRAW as u32,AUTO);a.add(AUTO,h);EnableWindow(h,if FINALIZE{1}else{0});
         a.log(if FINALIZE{"Giao diện đã sẵn sàng. Chọn thư mục và bắt đầu."}else{"Rust preview: tạo bản mã hóa và khôi phục bản sao; không xóa thư mục gốc hoặc tệp .lock."});
         match password_store::load_ui_paths(){
@@ -578,13 +578,103 @@ impl App{
 unsafe fn font(size:i32,bold:bool,s:f32)->HFONT{CreateFontW(-px(size,s),0,0,0,if bold{700}else{400},0,0,0,DEFAULT_CHARSET as u32,0,0,CLEARTYPE_QUALITY as u32,0,wide("Segoe UI").as_ptr())}
 unsafe fn log_font(s:f32)->HFONT{CreateFontW(-px(12,s),0,0,0,400,0,0,0,DEFAULT_CHARSET as u32,0,0,CLEARTYPE_QUALITY as u32,0,wide("Consolas").as_ptr())}
 unsafe fn draw_label(dc:HDC,b:Rect,txt:&str,f:HFONT,color:u32){let old=SelectObject(dc,f);SetBkMode(dc,TRANSPARENT as i32);SetTextColor(dc,rgb(color));let mut r=RECT{left:b.x,top:b.y,right:b.x+b.w,bottom:b.y+b.h};let t=wide(txt);DrawTextW(dc,t.as_ptr() as *mut u16,t.len() as i32-1,&mut r,DT_LEFT|DT_WORDBREAK|DT_NOPREFIX);SelectObject(dc,old);}
-unsafe fn draw_button(d:&DRAWITEMSTRUCT){let r=d.rcItem;let disabled=d.itemState&ODS_DISABLED!=0;let pressed=d.itemState&ODS_SELECTED!=0;let id=d.CtlID as i32;
+// Match legacy CanvasButton: flat opaque horizontal gradient, centered bold
+// text, hover palette, muted disabled state and first-character focus underline.
+// Keep native BUTTON input semantics (keyboard, accessibility and safe dialog
+// activation); only the visual surface is custom, with no system focus box.
+fn canvas_button_colors(base:u32,hot:u32,fg:u32,disabled:bool,hover:bool)->(u32,u32,u32){
+    let c=if disabled{blend(RAISED,base,0.15)}else if hover{hot}else{base};
+    (blend(c,WHITE,0.07),blend(c,BG,0.15),if disabled{MUTED}else{fg})
+}
+fn canvas_button_text(text:&[u16],focus:bool)->Vec<u16>{
+    if !focus{return text.to_vec();}
+    // DrawText prefix syntax underlines the first character, just like
+    // Tk Canvas underline=0. Escape all literal ampersands.
+    let mut out=Vec::with_capacity(text.len()+2);
+    if !text.is_empty(){out.push(b'&' as u16);}
+    for &ch in text{if ch==b'&' as u16{out.push(ch);}out.push(ch);}
+    out
+}
+thread_local!{static CANVAS_HOVER:std::cell::Cell<HWND>=const{std::cell::Cell::new(null_mut())};}
+unsafe fn canvas_button_hover(h:HWND)->bool{
+    let mut p:POINT=std::mem::zeroed();
+    IsWindowEnabled(h)!=0&&GetCursorPos(&mut p)!=0&&WindowFromPoint(p)==h
+}
+unsafe fn init_canvas_button(h:HWND){
+    if !h.is_null(){SetWindowSubclass(h,Some(canvas_button_proc),3,0);}
+}
+unsafe extern "system" fn canvas_button_proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM,id:usize,_data:usize)->LRESULT{
+    match msg{
+        // The buffered canvas fully covers the client area; never expose a
+        // separately erased native button background during layout or hover.
+        WM_ERASEBKGND=>return 1,
+        WM_MOUSEMOVE=>{
+            if canvas_button_hover(h){
+                CANVAS_HOVER.with(|c|{
+                    let old=c.replace(h);
+                    if old!=h{
+                        if !old.is_null(){InvalidateRect(old,null(),0);}
+                        InvalidateRect(h,null(),0);
+                        let mut track=TRACKMOUSEEVENT{cbSize:std::mem::size_of::<TRACKMOUSEEVENT>()as u32,dwFlags:TME_LEAVE,hwndTrack:h,dwHoverTime:0};
+                        TrackMouseEvent(&mut track);
+                    }
+                });
+            }
+        },
+        WM_MOUSELEAVE=>{
+            CANVAS_HOVER.with(|c|if c.get()==h{c.set(null_mut());});
+            InvalidateRect(h,null(),0);
+        },
+        WM_SETCURSOR if IsWindowEnabled(h)!=0&&(l as u16)as u32==HTCLIENT=>{
+            SetCursor(LoadCursorW(null_mut(),IDC_HAND));return 1;
+        },
+        WM_NCDESTROY=>{
+            CANVAS_HOVER.with(|c|if c.get()==h{c.set(null_mut());});
+            RemoveWindowSubclass(h,Some(canvas_button_proc),id);
+        },
+        _=>{}
+    }
+    let result=DefSubclassProc(h,msg,w,l);
+    if matches!(msg,WM_ENABLE|WM_SETTEXT|WM_SETFOCUS|WM_KILLFOCUS|WM_UPDATEUISTATE){
+        InvalidateRect(h,null(),0);
+    }
+    result
+}
+unsafe fn paint_canvas_button(dc:HDC,r:RECT,text:&[u16],f:HFONT,colors:(u32,u32,u32),focus:bool){
+    crate::renderer::horizontal_gradient(dc,Rect::new(r.left,r.top,r.right-r.left,r.bottom-r.top),colors.0,colors.1);
+    let mut rr=r;let old=SelectObject(dc,f);
+    SetBkMode(dc,TRANSPARENT as i32);SetTextColor(dc,rgb(colors.2));
+    let mut t=canvas_button_text(text,focus);
+    let flags=DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|if focus{0}else{DT_NOPREFIX};
+    DrawTextW(dc,t.as_mut_ptr(),t.len()as i32,&mut rr,flags);
+    SelectObject(dc,old);
+}
+unsafe fn draw_canvas_button(d:&DRAWITEMSTRUCT,base:u32,hot:u32,fg:u32){
+    let r=d.rcItem;let width=r.right-r.left;let height=r.bottom-r.top;
+    if width<=0||height<=0{return;}
+    let disabled=d.itemState&ODS_DISABLED!=0||IsWindowEnabled(d.hwndItem)==0;
+    let focus=!disabled&&d.itemState&ODS_FOCUS!=0;
+    let colors=canvas_button_colors(base,hot,fg,disabled,canvas_button_hover(d.hwndItem));
+    let text=get_text(d.hwndItem);let f=font(13,true,scale(d.hwndItem));
+    let mem=CreateCompatibleDC(d.hDC);
+    let bmp=if mem.is_null(){null_mut()}else{CreateCompatibleBitmap(d.hDC,width,height)};
+    if !bmp.is_null(){
+        let old=SelectObject(mem,bmp);
+        paint_canvas_button(mem,RECT{left:0,top:0,right:width,bottom:height},&text,f,colors,focus);
+        BitBlt(d.hDC,r.left,r.top,width,height,mem,0,0,SRCCOPY);
+        SelectObject(mem,old);DeleteObject(bmp);
+    }else{
+        paint_canvas_button(d.hDC,r,&text,f,colors,focus);
+    }
+    if !mem.is_null(){DeleteDC(mem);}
+    if !f.is_null(){DeleteObject(f);}
+}
+unsafe fn draw_button(d:&DRAWITEMSTRUCT){
+    let id=d.CtlID as i32;
     if id==AUTO{draw_auto_checkbox(d);return;}
     let (base,hot,fg)=match id{OPEN=>(GREEN,GREEN_HOVER,BG),LOCK=>(ORANGE,ORANGE_HOVER,BG),UNLOCK|LAUNCH=>(ACCENT,ACCENT_HOVER,BG),CLEAR=>(PANEL,RAISED,ACCENT),CACHE=>(RAISED,BORDER,ACCENT),_=>(RAISED,BORDER,WHITE)};
-    let hover=app_mut(|a|a.hover==d.hwndItem).unwrap_or_else(||{let mut p:POINT=std::mem::zeroed();GetCursorPos(&mut p)!=0&&WindowFromPoint(p)==d.hwndItem});
-    let c=if disabled{blend(RAISED,base,0.15)}else if hover||pressed{hot}else{base};
-    crate::renderer::horizontal_gradient(d.hDC,Rect::new(r.left,r.top,r.right-r.left,r.bottom-r.top),blend(c,WHITE,0.07),blend(c,BG,0.15));
-    let text= get_text(d.hwndItem);let mut r=r;SetBkMode(d.hDC,TRANSPARENT as i32);SetTextColor(d.hDC,rgb(if disabled{MUTED}else{fg}));let f=font(13,true,scale(d.hwndItem));let old=SelectObject(d.hDC,f);DrawTextW(d.hDC,text.as_ptr() as *mut u16,text.len() as i32,&mut r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);SelectObject(d.hDC,old);DeleteObject(f);if d.itemState&ODS_FOCUS!=0{DrawFocusRect(d.hDC,&r);}}
+    draw_canvas_button(d,base,hot,fg);
+}
 
 unsafe fn draw_auto_checkbox(d:&DRAWITEMSTRUCT){
     let r=d.rcItem;let sc=scale(d.hwndItem);let disabled=d.itemState&ODS_DISABLED!=0;let checked=AUTO_CHECKED.with(|c|c.get());
@@ -676,7 +766,7 @@ unsafe extern "system" fn themed_dialog_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM
             }else{label};
             let h=child(hwnd,"BUTTON",label,WS_TABSTOP|BS_OWNERDRAW as u32,id);
             if h.is_null(){EndDialog(hwnd,-1);return 1;}
-            SendMessageW(h,WM_SETFONT,st.font as usize,1);MoveWindow(h,px(x,sc),ch-px(56,sc),px(width,sc),px(36,sc),1);
+            init_canvas_button(h);SendMessageW(h,WM_SETFONT,st.font as usize,1);MoveWindow(h,px(x,sc),ch-px(56,sc),px(width,sc),px(36,sc),1);
             if id==safe{safe_handle=h;}
         }
         // Enter with no explicitly focused affirmative control must never
@@ -707,13 +797,9 @@ unsafe extern "system" fn themed_dialog_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM
         },
         WM_DRAWITEM if l!=0=>{
             let d=&*(l as *const DRAWITEMSTRUCT);if d.CtlType!=ODT_BUTTON{return 0;}
-            let r=d.rcItem;let color=if d.CtlID as i32==IDYES{ORANGE}else if d.CtlID as i32==IDOK{ACCENT}else{RAISED};
-            let focus=d.itemState&ODS_FOCUS!=0;let selected=d.itemState&ODS_SELECTED!=0;
-            let bg=if selected{blend(color,FIELD,0.2)}else{color};
-            crate::renderer::horizontal_gradient(d.hDC,Rect::new(r.left,r.top,r.right-r.left,r.bottom-r.top),blend(bg,WHITE,0.07),blend(bg,BG,0.15));
-            let mut rr=r;let old=SelectObject(d.hDC,st.font);SetBkMode(d.hDC,TRANSPARENT as i32);SetTextColor(d.hDC,rgb(if color==RAISED{WHITE}else{BG}));
-            let t=get_text(d.hwndItem);DrawTextW(d.hDC,t.as_ptr() as *mut u16,t.len()as i32,&mut rr,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
-            SelectObject(d.hDC,old);if focus{DrawFocusRect(d.hDC,&rr);}return 1;
+            let color=if d.CtlID as i32==IDYES{ORANGE}else if d.CtlID as i32==IDOK{ACCENT}else{RAISED};
+            let hot=if color==ORANGE{ORANGE_HOVER}else if color==ACCENT{ACCENT_HOVER}else{BORDER};
+            draw_canvas_button(d,color,hot,if color==RAISED{WHITE}else{BG});return 1;
         },
         WM_COMMAND=>{
             let id=(w&0xffff)as i32;
@@ -808,7 +894,7 @@ unsafe fn password_dialog_proc_inner(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->isize
         let buttons=[(404,"HIỆN",tx,ty,tw),(IDOK,if change{"ĐỔI MẬT KHẨU"}else{"OK"},if change{200}else{width-180},if change{height-62}else{height-56},if change{158}else{70}),(IDCANCEL,"HỦY",if change{368}else{width-98},if change{height-62}else{height-56},if change{86}else{70})];
         for (id,title,x,y,bw) in buttons{
             let h=child(hwnd,"BUTTON",title,WS_TABSTOP|BS_OWNERDRAW as u32,id);if h.is_null(){EndDialog(hwnd,0);return 1;}
-            SendMessageW(h,WM_SETFONT,st.font as usize,0);MoveWindow(h,px(x,sc),px(y,sc),px(bw,sc),px(36,sc),1);
+            init_canvas_button(h);SendMessageW(h,WM_SETFONT,st.font as usize,0);MoveWindow(h,px(x,sc),px(y,sc),px(bw,sc),px(36,sc),1);
         }
         SendMessageW(hwnd,WM_USER+1,IDOK as usize,0);SetFocus(st.entries[0]);return 0;
     }
@@ -835,11 +921,9 @@ unsafe fn password_dialog_proc_inner(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->isize
         WM_CTLCOLORDLG=>return st.brush as isize,
         WM_CTLCOLOREDIT|WM_CTLCOLORSTATIC|WM_CTLCOLORBTN=>{let dc=w as HDC;SetBkColor(dc,rgb(FIELD));SetTextColor(dc,rgb(WHITE));return st.brush as isize;},
         WM_DRAWITEM if l!=0=>{
-            let d=&*(l as *const DRAWITEMSTRUCT);let r=d.rcItem;
+            let d=&*(l as *const DRAWITEMSTRUCT);if d.CtlType!=ODT_BUTTON{return 0;}
             let base=if d.CtlID as i32==IDOK{ACCENT}else{RAISED};
-            let bg=if d.itemState&ODS_SELECTED!=0{if base==ACCENT{ACCENT_HOVER}else{BORDER}}else{base};
-            crate::renderer::horizontal_gradient(d.hDC,Rect::new(r.left,r.top,r.right-r.left,r.bottom-r.top),blend(bg,WHITE,0.07),blend(bg,BG,0.15));
-            let mut rr=r;let old=SelectObject(d.hDC,st.font);SetBkMode(d.hDC,TRANSPARENT as i32);SetTextColor(d.hDC,rgb(if base==ACCENT{BG}else{WHITE}));let t=get_text(d.hwndItem);DrawTextW(d.hDC,t.as_ptr() as *mut u16,t.len()as i32,&mut rr,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);SelectObject(d.hDC,old);if d.itemState&ODS_FOCUS!=0{DrawFocusRect(d.hDC,&rr);}return 1;
+            draw_canvas_button(d,base,if base==ACCENT{ACCENT_HOVER}else{BORDER},if base==ACCENT{BG}else{WHITE});return 1;
         },
         WM_LBUTTONDOWN=>{
             let sc=scale(hwnd);let (width,_)=st.mode.geometry();let change=matches!(st.mode,PasswordMode::Change);
@@ -1094,6 +1178,19 @@ pub fn run(){unsafe{
 #[cfg(test)]
 mod paint_regression_tests{
     use super::*;
+    #[test]fn canvas_button_matches_legacy_gradient_states(){
+        assert_eq!(canvas_button_colors(GREEN,GREEN_HOVER,BG,false,false),(blend(GREEN,WHITE,0.07),blend(GREEN,BG,0.15),BG));
+        assert_eq!(canvas_button_colors(GREEN,GREEN_HOVER,BG,false,true),(blend(GREEN_HOVER,WHITE,0.07),blend(GREEN_HOVER,BG,0.15),BG));
+        let disabled=canvas_button_colors(GREEN,GREEN_HOVER,BG,true,true);
+        assert_eq!(disabled,canvas_button_colors(GREEN,GREEN_HOVER,BG,true,false));
+        assert_eq!(disabled.2,MUTED);
+    }
+    #[test]fn canvas_button_focus_underlines_without_a_box(){
+        let t:Vec<u16>="MỞ & XEM".encode_utf16().collect();
+        assert_eq!(canvas_button_text(&t,false),t);
+        assert_eq!(String::from_utf16(&canvas_button_text(&t,true)).unwrap(),"&MỞ && XEM");
+        assert!(canvas_button_text(&[],true).is_empty());
+    }
     #[test]fn colors_do_not_depend_on_app_borrow(){
         unsafe{
             let _resources=PaintResources;
