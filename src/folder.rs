@@ -850,6 +850,9 @@ fn read_manifest(input:&mut File,session:&mut crypto::ArchiveSession,source:&Pat
 /// every restored entry is pinned and hashed before the deletion.
 pub fn finalize_unlock_verified(archive:&Path,password:&[u8])->io::Result<()>{finalize_unlock_inner(archive,password,None,&mut |_|{})}
 fn finalize_unlock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::ArchiveSession,crypto::Verified,Extracted,File,Vec<File>)>,report:&mut dyn FnMut(&str))->io::Result<()>{
+    finalize_unlock_inner_with(archive,password,prepared,report,|file|win_fs::remove_verified_entry(file,false))
+}
+fn finalize_unlock_inner_with(archive:&Path,password:&[u8],prepared:Option<(crypto::ArchiveSession,crypto::Verified,Extracted,File,Vec<File>)>,report:&mut dyn FnMut(&str),remove:impl FnOnce(&File)->io::Result<()>)->io::Result<()>{
     check_absolute(archive)?;
     if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}
     let source=archive.with_extension("");check_absolute(&source)?;reject_legacy_recovery(&source)?;
@@ -875,26 +878,46 @@ fn finalize_unlock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::A
         None=>Journal::begin(&source,archive,archive,"finalize-unlock")?
     };
     let id=crate::archive_acl::identity(&input)?;
-    crate::archive_acl::unprotect(archive,&input)?;
-    drop(input);
-    report(&format!("Journal và gỡ ACL: {:.2}s",started.elapsed().as_secs_f64()));
-    let started=std::time::Instant::now();
-    // Reopen for exact-handle deletion and verify identity AND the entire
-    // previously authenticated ciphertext digest (legacy: full authentication).
-    // Never delete a replacement encountered in the gap.
-    let mut input=win_fs::pin_for_verified_removal(archive,false)?;
-    if crate::archive_acl::identity(&input)?!=id||!session.verify_unchanged(&mut input,&expected)?{
-        return Err(invalid("Archive đã thay đổi sau khi bỏ bảo vệ; giữ journal"));
-    }
-    report(&format!("Kiểm tra lại ciphertext: {:.2}s",started.elapsed().as_secs_f64()));
-    let started=std::time::Instant::now();
-    win_fs::remove_verified_entry(&input,false)?;
-    drop(input);
-    match fs::symlink_metadata(archive){
-        Err(e)if e.kind()==io::ErrorKind::NotFound=>{},
-        Err(e)=>return Err(e),
-        Ok(_)=>return Err(invalid("Archive vẫn tồn tại; giữ journal và dữ liệu nguồn"))
-    }
+    // Roll back FileLock's own protection on any unsuccessful ACL/deletion
+    // transition. Drop all archive handles before attempting the rollback.
+    // The journal, restored tree and original ACL record remain available.
+    let deletion=(||->io::Result<std::time::Instant>{
+        crate::archive_acl::unprotect(archive,&input)?;
+        drop(input);
+        report(&format!("Journal và gỡ ACL: {:.2}s",started.elapsed().as_secs_f64()));
+        let started=std::time::Instant::now();
+        // Reopen for exact-handle deletion and verify identity AND the entire
+        // previously authenticated ciphertext digest (legacy: full authentication).
+        // Never delete a replacement encountered in the gap.
+        let mut input=win_fs::pin_for_verified_removal(archive,false)?;
+        if crate::archive_acl::identity(&input)?!=id||!session.verify_unchanged(&mut input,&expected)?{
+            return Err(invalid("Archive đã thay đổi sau khi bỏ bảo vệ; giữ journal"));
+        }
+        report(&format!("Kiểm tra lại ciphertext: {:.2}s",started.elapsed().as_secs_f64()));
+        let started=std::time::Instant::now();
+        // A newly appearing recovery directory must not lose its archive.
+        reject_legacy_recovery(&source)?;
+        remove(&input)?;
+        drop(input);
+        match fs::symlink_metadata(archive){
+            Err(e)if e.kind()==io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e),
+            Ok(_)=>return Err(invalid("Archive vẫn tồn tại; giữ journal và dữ liệu nguồn"))
+        }
+        Ok(started)
+    })();
+    let started=match deletion{
+        Ok(started)=>started,
+        Err(e)=>{
+            let detail=match crate::archive_acl::restore_after_failed_unlock(archive,&id){
+                Ok(true)=>"Đã khôi phục ACL chống xóa của archive gốc.".to_owned(),
+                Ok(false)=>"Không có hồ sơ ACL FileLock để khôi phục.".to_owned(),
+                Err(rollback)=>format!("CẢNH BÁO: không khôi phục được ACL chống xóa: {rollback}. Không tự xóa hoặc sửa archive.")
+            };
+            report(&detail);
+            return Err(io::Error::new(e.kind(),format!("{e}; {detail} Giữ journal và dữ liệu nguồn.")));
+        }
+    };
     marker.complete()?;
     let _=crate::password_store::forget_acl(&id);
     report(&format!("Xóa archive và hoàn tất journal: {:.2}s",started.elapsed().as_secs_f64()));
@@ -980,6 +1003,43 @@ mod finalization_limits{
         durability.commit_sized(file,64*1024*1024).unwrap();
         assert!(durability.finish().is_err());drop(durability);
         assert_eq!(fs::read(&path).unwrap(),b"keep");fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]fn failed_unlock_delete_restores_original_protection_and_allows_retry(){
+        let dir=random_name(&std::env::temp_dir(),"filelock-unlock-rollback-").unwrap();fs::create_dir(&dir).unwrap();
+        let src=dir.join("source");fs::create_dir(&src).unwrap();fs::write(src.join("keep"),b"original").unwrap();
+        let pw=b"FileLock-test-password";
+        let archive=backup(&src,pw).unwrap();
+        let original=fs::read(&archive).unwrap();
+        let held=win_fs::pin(&archive,false).unwrap();
+        crate::archive_acl::protect(&archive,&held).unwrap();
+        let protected=crate::archive_acl::recorded_protection(&held).unwrap();
+        let id=crate::archive_acl::identity(&held).unwrap();
+        drop(held);
+        // Use a real protected NTFS archive on the Windows CI runner.
+        // The injected failure happens after successful ACL removal and
+        // exact-handle ciphertext verification, immediately before deletion.
+        let mut injected=false;
+        let result=finalize_unlock_inner_with(&archive,pw,None,&mut |_|{},|_|{
+            injected=true;
+            Err(io::Error::other("injected archive delete failure"))
+        });
+        assert!(injected);assert!(result.is_err());
+        assert_eq!(fs::read(&archive).unwrap(),original);
+        assert_eq!(fs::read(src.join("keep")).unwrap(),b"original");
+        assert!(journal::check(&src).is_err());
+        let held=win_fs::pin(&archive,false).unwrap();
+        assert_eq!(crate::archive_acl::recorded_protection(&held).unwrap(),protected);drop(held);
+        if protected{
+            let other=dir.join("other.lock");fs::write(&other,b"replacement").unwrap();
+            let before=fs::metadata(&other).unwrap().permissions().readonly();
+            assert!(crate::archive_acl::restore_after_failed_unlock(&other,&id).is_err());
+            assert_eq!(fs::metadata(&other).unwrap().permissions().readonly(),before);
+            assert_eq!(fs::read(&other).unwrap(),b"replacement");
+        }
+        finalize_unlock_verified(&archive,pw).unwrap();
+        assert!(!archive.exists());assert!(journal::check(&src).is_ok());
+        assert_eq!(fs::read(src.join("keep")).unwrap(),b"original");
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]fn handle_budget_boundaries(){
         assert!(check_finalize_count(8193).is_ok());

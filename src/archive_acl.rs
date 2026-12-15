@@ -157,6 +157,18 @@ pub(crate) fn protect(path:&Path,held:&File)->io::Result<()>{
     if result.is_err(){let _=set_acl(&m,&old);let _=set_readonly(&attr,old.readonly);}
     result
 }
+/// Best-effort rollback after an unsuccessful unlock. Only restore an
+/// existing FileLock record for the exact original file identity; do not
+/// create a new record or change a replacement file. Pin denies writes and
+/// deletion while the original recorded ACL is being restored.
+pub(crate) fn restore_after_failed_unlock(path:&Path,id:&str)->io::Result<bool>{
+    if password_store::load_acl(id)?.is_none(){return Ok(false);}
+    let held=win_fs::pin(path,false)?;
+    if identity(&held)?!=id{return Err(bad("Archive thay thế; không thay đổi ACL"));}
+    protect(path,&held)?;
+    if !recorded_protection(&held)?{return Err(bad("Không xác nhận được ACL bảo vệ sau lỗi mở khóa"));}
+    Ok(true)
+}
 /// Remove only FileLock's own recorded protection, after restore verification.
 /// Unknown ACLs are left unchanged. Keep the record for interrupted recovery.
 pub(crate) fn unprotect(path:&Path,held:&File)->io::Result<()>{

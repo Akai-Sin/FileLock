@@ -29,3 +29,5 @@ Khóa thư mục: Chrome chạy ở hồ sơ không liên quan không tự độ
 PHỤC HỒI GIAO DỊCH: Khi CẦN KIỂM TRA, chọn tệp .lock gốc và bấm KHÔI PHỤC GIAO DỊCH để giải mã sang thư mục riêng, giữ archive, .lock-recovery, nguồn và journal. TIẾP TỤC KHÓA chỉ hoàn tất xóa phần recovery khi journal finalize-lock khớp, đường dẫn gốc không tồn tại, archive xác thực và toàn bộ dữ liệu còn lại khớp SHA-256. Nếu thiếu journal, có dữ liệu mới hoặc không xác minh được, giữ mọi bản và phục hồi riêng. Không tự dọn khi khởi động.
 
 Nếu còn thư mục gốc và journal nhưng không còn archive/recovery: THỬ LẠI KHÓA (engine kiểm tra journal sao lưu); XỬ LÝ JOURNAL lưu journal finalize-unlock hợp lệ sang lịch sử, không xóa dữ liệu. Kiểm tra và sao lưu dữ liệu độc lập trước khi xác nhận vì không thể đối chiếu với archive đã mất.
+
+Nếu hoàn tất mở khóa thất bại sau gỡ ACL, FileLock thử khôi phục ACL chống xóa theo hồ sơ cũ và đúng nhận dạng archive. Nếu không thể, báo cảnh báo; giữ archive, thư mục và journal. Không sửa ACL của tệp thay thế. Không bảo đảm rollback khi mất điện đột ngột.
