@@ -31,3 +31,5 @@ PHỤC HỒI GIAO DỊCH: Khi CẦN KIỂM TRA, chọn tệp .lock gốc và b�
 Nếu còn thư mục gốc và journal nhưng không còn archive/recovery: THỬ LẠI KHÓA (engine kiểm tra journal sao lưu); XỬ LÝ JOURNAL lưu journal finalize-unlock hợp lệ sang lịch sử, không xóa dữ liệu. Kiểm tra và sao lưu dữ liệu độc lập trước khi xác nhận vì không thể đối chiếu với archive đã mất.
 
 Nếu hoàn tất mở khóa thất bại sau gỡ ACL, FileLock thử khôi phục ACL chống xóa theo hồ sơ cũ và đúng nhận dạng archive. Nếu không thể, báo cảnh báo; giữ archive, thư mục và journal. Không sửa ACL của tệp thay thế. Không bảo đảm rollback khi mất điện đột ngột.
+
+Kiểm thử Windows bổ sung dừng cưỡng chế tiến trình con tại checkpoint thật khi khóa/mở khóa, trên dữ liệu mẫu riêng. Kiểm tra khả năng tiếp tục giao dịch; không mô phỏng mất điện ổ đĩa và không bảo đảm rollback ACL khi tiến trình bị dừng đột ngột.

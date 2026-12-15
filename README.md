@@ -23,3 +23,5 @@ If the status is `CẦN KIỂM TRA`, select the original `.lock` file. Use `KHÔ
 If only the original folder and a journal remain, `THỬ LẠI KHÓA` can retry an interrupted backup (the engine checks journal type). `XỬ LÝ JOURNAL` can explicitly preserve an orphaned `finalize-unlock` marker as history if the archive and `.lock-recovery` are absent. Inspect and independently back up the data first: this action does not prove that the restored contents match the missing archive. No data is deleted or modified.
 
 If an unlock fails after removing FileLock's archive ACL, the engine attempts to restore the existing recorded protection only on the original file identity. If rollback fails, a warning is shown; retain the archive, restored folder and journal. An unrelated replacement file is never changed. This is best-effort recovery, not a guarantee against abrupt power loss.
+
+Windows regression tests also exercise forced process termination at real lock and unlock checkpoints using isolated synthetic data. These tests verify explicit recovery after termination; they do not simulate loss of disk power or guarantee ACL rollback when a process is forcibly killed.

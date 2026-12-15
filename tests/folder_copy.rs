@@ -382,3 +382,95 @@ fn recovery_transaction(t:&Fixture)->(PathBuf,PathBuf,PathBuf,PathBuf){
     fs::write(&marker,&body).unwrap();fs::remove_dir_all(&src).unwrap();
     assert!(archive_orphaned_unlock_journal(&archive).is_err());assert!(marker.exists());
 }
+
+
+// Exercise actual abrupt process termination on Windows, not a manually
+// constructed journal. The child uses only a unique synthetic fixture and
+// blocks at a real transaction checkpoint until the parent kills it.
+const CRASH_CHILD_ENV:&str="FILELOCK_TEST_CRASH_FIXTURE";
+const CRASH_PHASE_ENV:&str="FILELOCK_TEST_CRASH_PHASE";
+
+#[test]fn transaction_crash_child(){
+    let Some(root)=std::env::var_os(CRASH_CHILD_ENV)else{return;};
+    let root=PathBuf::from(root);
+    let phase=std::env::var(CRASH_PHASE_ENV).unwrap();
+    // Require a deliberately prepared, uniquely named fixture.
+    assert!(root.is_absolute());
+    assert!(root.file_name().unwrap().to_string_lossy().starts_with("filelock-test-"));
+    assert_eq!(fs::read(root.join("test-only")).unwrap(),b"FileLock synthetic crash fixture");
+    let source=root.join("source");
+    let archive=root.join("source.lock");
+    let checkpoint=if phase=="lock"{"Đối chiếu nguồn và bảo vệ ACL:"}else if phase=="unlock"{"Journal và gỡ ACL:"}else{panic!("unknown crash phase")};
+    let mut report=|message:&str|{
+        if message.starts_with(checkpoint){
+            fs::write(root.join("checkpoint"),phase.as_bytes()).unwrap();
+            // TerminateProcess from the parent bypasses Rust destructors.
+            // Bound this wait even if the parent unexpectedly disappears.
+            for _ in 0..1200{std::thread::sleep(std::time::Duration::from_millis(100));}
+            panic!("crash test parent did not terminate child");
+        }
+    };
+    if phase=="lock"{
+        let tx=filelock::folder::prepare_lock_interactive(&source,PW,&mut |_|false,&mut |_|{}).unwrap();
+        let _=tx.finish_interactive(&mut report).unwrap();
+    }else{
+        let tx=filelock::folder::prepare_restore(&archive,PW).unwrap();
+        tx.finish_interactive(&mut report).unwrap();
+    }
+    panic!("transaction completed without crash checkpoint");
+}
+
+fn terminate_at_transaction_checkpoint(root:&Path,phase:&str){
+    use std::{process::{Command,Stdio},time::{Duration,Instant}};
+    fs::write(root.join("test-only"),b"FileLock synthetic crash fixture").unwrap();
+    let mut child=Command::new(std::env::current_exe().unwrap())
+        .args(["--exact","transaction_crash_child","--nocapture","--test-threads=1"])
+        .env(CRASH_CHILD_ENV,root).env(CRASH_PHASE_ENV,phase)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let start=Instant::now();
+    let checkpoint=root.join("checkpoint");
+    loop{
+        if fs::read(&checkpoint).ok().as_deref()==Some(phase.as_bytes()){break;}
+        if let Some(status)=child.try_wait().unwrap(){panic!("crash child exited before checkpoint {phase}: {status}");}
+        if start.elapsed()>Duration::from_secs(90){
+            let _=child.kill();let _=child.wait();
+            panic!("timed out waiting for crash checkpoint {phase}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let killed=child.kill();
+    let status=child.wait().unwrap();
+    killed.unwrap();
+    assert!(!status.success());
+    fs::remove_file(checkpoint).unwrap();
+}
+
+#[test]fn actual_process_termination_during_lock_can_resume(){
+    let t=Fixture::new();let source=t.path().join("source");fs::create_dir(&source).unwrap();
+    fs::write(source.join("a"),b"first").unwrap();fs::write(source.join("b"),b"second").unwrap();
+    let archive=t.path().join("source.lock");let recovery=t.path().join("source.lock-recovery");let marker=t.path().join("source.lock-journal");
+    terminate_at_transaction_checkpoint(t.path(),"lock");
+    assert!(!source.exists());assert!(archive.is_file());assert!(marker.is_file());
+    assert_eq!(fs::read(recovery.join("a")).unwrap(),b"first");assert_eq!(fs::read(recovery.join("b")).unwrap(),b"second");
+    filelock::folder::finalize_lock_verified(&archive,PW).unwrap();
+    assert!(!recovery.exists());assert!(!marker.exists());assert!(archive.exists());
+    filelock::folder::prepare_restore(&archive,PW).unwrap().finish().unwrap();
+    assert_eq!(fs::read(source.join("a")).unwrap(),b"first");assert_eq!(fs::read(source.join("b")).unwrap(),b"second");assert!(!archive.exists());
+}
+
+#[test]fn actual_process_termination_after_unlock_acl_removal_can_retry(){
+    let t=Fixture::new();let source=t.path().join("source");fs::create_dir(&source).unwrap();
+    fs::write(source.join("a"),b"original payload").unwrap();
+    let tx=filelock::folder::prepare_lock_interactive(&source,PW,&mut |_|false,&mut |_|{}).unwrap();
+    let archive=tx.path().to_owned();drop(tx.finish().unwrap());
+    let marker=t.path().join("source.lock-journal");
+    let original=fs::read(&archive).unwrap();
+    terminate_at_transaction_checkpoint(t.path(),"unlock");
+    assert_eq!(fs::read(&archive).unwrap(),original);
+    assert_eq!(fs::read(source.join("a")).unwrap(),b"original payload");assert!(marker.is_file());
+    // A forced kill cannot execute the best-effort ACL rollback. The
+    // surviving archive and restored data must permit an explicit retry.
+    filelock::folder::finalize_unlock_verified(&archive,PW).unwrap();
+    assert!(!archive.exists());assert!(!marker.exists());
+    assert_eq!(fs::read(source.join("a")).unwrap(),b"original payload");
+}
