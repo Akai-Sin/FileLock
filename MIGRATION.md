@@ -241,3 +241,11 @@ Theo yêu cầu, chống xóa nhầm trực tiếp .lock bằng thao tác bình 
 - [ ] Review the generated Cargo.lock and dependency/security checks before publication. Do not bypass the lockfile gate. Record exact tested executable hash and any deviations.
 
 No additional performance optimization or production engine modifications are planned in this acceptance step. Abrupt process termination is not physical power-loss testing. Keep main and publication unchanged until manual acceptance and remaining release gates are satisfied.
+
+## Canvas button acceptance — CI #100
+
+- CI [#100](https://github.com/Akai-Sin/FileLock/actions/runs/49643704456), commit `5456fd746c8535c739692ab426ee21de8bdc72ba`, passed 109 regular tests (including installer tests) and four full filesystem benchmarks. Both new Canvas button state and focus-text regression tests passed. These are logic tests, not screenshot comparisons or manual visual acceptance.
+- Rust owner-drawn push buttons retain native child controls for input, keyboard access and dialog safety; the supplied legacy Python CanvasButton instead draws image and text items directly on a shared Tk canvas. Rust now buffers the flat gradient and centered text, suppresses background erasure and native focus rectangle, and shares the renderer across push-button dialogs. The first-character keyboard-focus underline is a Rust accessibility addition, not present in the legacy CanvasButton. Do not claim pixel-perfect or architectural parity before manual comparison.
+- Preview [artifact](https://github.com/Akai-Sin/FileLock/actions/runs/49643704456/artifacts/16929768421) downloaded and SHA-256 of both EXEs and standalone ZIP independently checked against SHA256SUMS.txt; inner portable EXE matches the standalone EXE. Actual Windows hover, focus, disabled, startup, refresh and DPI visual acceptance pending.
+- Synthetic 5247.97 MiB benchmark: lock 60.658s, unlock 60.225s; all restored hashes matched. CI #99 was faster; these are separate runner measurements, not proof of a regression attributable to UI changes. Speed optimization remains out of scope.
+- No engine changes or main merge. Publish and production-crypto benchmark not requested. Hold further visual changes pending preview feedback and keep remaining release gates in place.
