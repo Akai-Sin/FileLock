@@ -3,7 +3,7 @@
 use filelock::{archive_guard::ArchiveGuard,chrome,folder,password_store,layout::*};
 use crate::renderer::{Renderer,fill,rgb,blend};
 use std::{cell::RefCell, collections::BTreeMap, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, ptr::{null,null_mut}, sync::mpsc, time::Instant};
-use windows_sys::Win32::{Foundation::*,Graphics::{Gdi::*,Dwm::*},System::{LibraryLoader::*,Com::*},UI::{WindowsAndMessaging::*,Controls::*,Shell::*,HiDpi::*,Input::KeyboardAndMouse::*}};
+use windows_sys::Win32::{Foundation::*,Graphics::{Gdi::*,Dwm::*},System::{LibraryLoader::*,Com::*,DataExchange::{OpenClipboard,CloseClipboard,EmptyClipboard,SetClipboardData},Memory::{GlobalAlloc,GlobalLock,GlobalUnlock,GMEM_MOVEABLE}},UI::{WindowsAndMessaging::*,Controls::*,Shell::*,HiDpi::*,Input::KeyboardAndMouse::*}};
 use zeroize::{Zeroize,Zeroizing};
 const ID_FOLDER:i32=101;const ID_PW:i32=102;const ID_PROFILE:i32=103;const ID_CHROME:i32=104;const ID_LOG:i32=105;const LOG_BAR:i32=106;
 const OPEN:i32=201;const LOCK:i32=202;const REFRESH:i32=203;const CLEAR:i32=204;const BROWSE:i32=205;const CHANGE:i32=206;const FORGET:i32=207;const SHOW:i32=208;const UNLOCK:i32=209;const BROWSE_PROFILE:i32=210;const BROWSE_CHROME:i32=211;const CACHE:i32=212;const LAUNCH:i32=213;const AUTO:i32=214;
@@ -57,8 +57,8 @@ fn inner_edit_rect(outer:Rect,line:i32,inset:i32)->Rect{
 unsafe fn centered_edit_rect(hwnd:HWND,outer:Rect)->Rect{
     inner_edit_rect(outer,edit_line_height(hwnd),px(1,scale(hwnd)))
 }
-unsafe fn init_flat_edit(hwnd:HWND){
-    SetWindowSubclass(hwnd,Some(flat_edit_proc),2,0);
+unsafe fn init_flat_edit(hwnd:HWND,secret:bool){
+    SetWindowSubclass(hwnd,Some(flat_edit_proc),2,secret as usize);
     // Match Tk's small left/right inner padding, without adding a border.
     let margin=px(2,scale(hwnd)).max(1) as isize;
     SendMessageW(hwnd,EM_SETMARGINS,3,margin|(margin<<16));
@@ -116,6 +116,28 @@ mod center_edit_tests{
             DestroyWindow(h);
         }
     }
+    #[test]fn password_select_all_and_replacement_work_in_both_visibility_modes(){
+        unsafe{
+            let h=CreateWindowExW(0,wide("EDIT").as_ptr(),wide("").as_ptr(),WS_POPUP|ES_PASSWORD as u32|ES_AUTOHSCROLL as u32,0,0,180,30,null_mut(),null_mut(),GetModuleHandleW(null()),null());
+            assert!(!h.is_null());init_flat_edit(h,true);
+            for visible in [false,true]{
+                set_password_visibility(h,visible);
+                set_text(h,"Synthetic-123");SendMessageW(h,EM_SETSEL,2,4);
+                SendMessageW(h,WM_CHAR,1,0);
+                assert_eq!(edit_selection(h),(0,13));
+                let replacement=wide("Replaced");
+                SendMessageW(h,EM_REPLACESEL,1,replacement.as_ptr()as isize);
+                assert_eq!(get_text(h),"Replaced".encode_utf16().collect::<Vec<_>>());
+            }
+            set_text(h,"");SendMessageW(h,EM_EMPTYUNDOBUFFER,0,0);DestroyWindow(h);
+        }
+    }
+    #[test]fn password_copy_payload_does_not_expose_masked_text(){
+        let text:Vec<u16>="Synthetic-123".encode_utf16().collect();
+        assert_eq!(&*password_clipboard_payload(&text,2,6,PASSWORD_MASK as u16),&[42,42,42,42,0]);
+        assert_eq!(&*password_clipboard_payload(&text,2,6,0),&[110,116,104,101,0]);
+        assert_eq!(&*password_clipboard_payload(&text,13,13,0),&[0]);
+    }
     #[test]fn vertical_padding_is_balanced(){
         assert_eq!(centered_insets(37,20),(8,9));
         assert_eq!(centered_insets(36,20),(8,8));
@@ -155,8 +177,79 @@ unsafe fn control_colors(dc:HDC,child:HWND)->LRESULT{
     SetTextColor(dc,rgb(color));SetBkColor(dc,rgb(FIELD));SetBkMode(dc,OPAQUE as i32);
     field_brush(dc)as isize
 }
-unsafe extern "system" fn flat_edit_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,id:usize,_data:usize)->LRESULT{
+// Tk Entry copies the displayed selection: when masked, only mask glyphs
+// enter the clipboard. Never temporarily reveal a password to copy it.
+unsafe fn edit_selection(hwnd:HWND)->(usize,usize){
+    let mut start=0u32;let mut end=0u32;
+    SendMessageW(hwnd,EM_GETSEL,(&mut start as *mut u32)as usize,(&mut end as *mut u32)as isize);
+    (start.min(end)as usize,start.max(end)as usize)
+}
+fn password_clipboard_payload(text:&[u16],start:usize,end:usize,mask:u16)->Zeroizing<Vec<u16>>{
+    let selection=&text[start.min(text.len())..end.max(start).min(text.len())];
+    let mut out=Zeroizing::new(if mask==0{selection.to_vec()}else{vec![mask;selection.len()]});
+    out.push(0);out
+}
+unsafe fn copy_password_selection(hwnd:HWND)->bool{
+    if IsWindowEnabled(hwnd)==0{return false;}
+    let (start,end)=edit_selection(hwnd);
+    if start==end{return false;}
+    let mask=SendMessageW(hwnd,EM_GETPASSWORDCHAR,0,0)as u16;
+    let mut data=if mask==0{
+        let text=Zeroizing::new(get_text(hwnd));
+        password_clipboard_payload(&text,start,end,0)
+    }else{
+        // Native selection indices are UTF-16 units. Do not read plaintext
+        // for a masked copy, even transiently.
+        let n=GetWindowTextLengthW(hwnd).max(0)as usize;
+        let mut v=Zeroizing::new(vec![mask;end.min(n).saturating_sub(start.min(n))]);
+        v.push(0);v
+    };
+    if data.len()<=1{return false;}
+    let bytes=data.len()*std::mem::size_of::<u16>();
+    let mem=GlobalAlloc(GMEM_MOVEABLE,bytes);
+    if mem.is_null(){return false;}
+    let ptr=GlobalLock(mem)as *mut u16;
+    if ptr.is_null(){GlobalFree(mem);return false;}
+    std::ptr::copy_nonoverlapping(data.as_ptr(),ptr,data.len());
+    data.zeroize();GlobalUnlock(mem);
+    // CF_UNICODETEXT = 13. The OS owns the movable allocation only after
+    // SetClipboardData succeeds; otherwise wipe and free it ourselves.
+    let copied=if OpenClipboard(hwnd)!=0{
+        let ok=EmptyClipboard()!=0&&!SetClipboardData(13,mem).is_null();
+        CloseClipboard();ok
+    }else{false};
+    if !copied{
+        let ptr=GlobalLock(mem)as *mut u8;
+        if !ptr.is_null(){std::ptr::write_bytes(ptr,0,bytes);GlobalUnlock(mem);}
+        GlobalFree(mem);
+    }
+    copied
+}
+unsafe fn select_all_edit(hwnd:HWND){
+    SendMessageW(hwnd,EM_SETSEL,0,-1);InvalidateRect(hwnd,null(),0);
+}
+unsafe extern "system" fn flat_edit_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,id:usize,data:usize)->LRESULT{
     match msg{
+        WM_KEYDOWN if (GetKeyState(VK_CONTROL as i32)as u16&0x8000)!=0&&(GetKeyState(VK_MENU as i32)as u16&0x8000)==0=>{
+            match w as u32{
+                0x41=>{select_all_edit(hwnd);return 0;},
+                0x43=>{SendMessageW(hwnd,WM_COPY,0,0);return 0;},
+                0x56=>{SendMessageW(hwnd,WM_PASTE,0,0);return 0;},
+                0x58=>{SendMessageW(hwnd,WM_CUT,0,0);return 0;},
+                _=>{}
+            }
+        },
+        // TranslateMessage can still post these control characters after the
+        // handled keydown. Do not paste twice or insert a control character.
+        WM_CHAR if w==1=>{select_all_edit(hwnd);return 0;},
+        WM_CHAR if [3,22,24].contains(&w)=>return 0,
+        WM_COPY if data!=0=>{copy_password_selection(hwnd);return 0;},
+        WM_CUT if data!=0=>{
+            if GetWindowLongW(hwnd,GWL_STYLE)as u32&ES_READONLY as u32==0&&copy_password_selection(hwnd){
+                SendMessageW(hwnd,EM_REPLACESEL,1,[0u16].as_ptr()as isize);
+            }
+            return 0;
+        },
         WM_ERASEBKGND=>{
             let mut r:RECT=std::mem::zeroed();
             if w!=0&&GetClientRect(hwnd,&mut r)!=0{
@@ -202,7 +295,7 @@ impl App{
     unsafe fn new_with_restore(hwnd:HWND,icon:HICON,restore_ui:bool)->Self{
         let font=font(14,false,scale(hwnd));
         let mut a=Self{hwnd,controls:vec![],buttons:vec![],canvas_focus:None,canvas_pressed:None,font,log_font:null_mut(),log_scroll:(-1,-1,-1),last_log_check:Instant::now(),first_frame_ready:false,label_fonts:BTreeMap::new(),scene:None,frame:None,particles:crate::renderer::Particles::new(),header:crate::renderer::header_rgba(),last_motion:Instant::now(),hover:None,wheel_remainder:0,renderer:Renderer::new(),icon,scroll:0,moving:false,show_pw:false,busy:false,active_action:0,rx:None,conflict_rx:None,guards:BTreeMap::new(),status:"● CHƯA CHỌN THƯ MỤC".into(),detail:"Chọn đường dẫn thư mục hoặc tệp .lock để kiểm tra.".into(),current:"Chưa chọn đường dẫn".into(),saved_label:"Chưa lưu mật khẩu".into(),saved_color:SOFT,path_dirty:None,footer:"Sẵn sàng".into(),logs:vec![],start:Instant::now(),force_gdi:std::env::args().any(|x|x=="--gdi")};
-        for (id,secret) in [(ID_FOLDER,false),(ID_PW,true),(ID_PROFILE,false),(ID_CHROME,false)]{let h=child(hwnd,"EDIT","",WS_TABSTOP|ES_AUTOHSCROLL as u32|if secret{ES_PASSWORD as u32}else{0},id);SendMessageW(h,EM_SETLIMITTEXT,if secret{1024}else{32767},0);a.add(id,h);init_flat_edit(h);if secret{set_password_visibility(h,false);}}
+        for (id,secret) in [(ID_FOLDER,false),(ID_PW,true),(ID_PROFILE,false),(ID_CHROME,false)]{let h=child(hwnd,"EDIT","",WS_TABSTOP|ES_AUTOHSCROLL as u32|if secret{ES_PASSWORD as u32}else{0},id);SendMessageW(h,EM_SETLIMITTEXT,if secret{1024}else{32767},0);a.add(id,h);init_flat_edit(h,secret);if secret{set_password_visibility(h,false);}}
         let h=child(hwnd,"EDIT","",WS_BORDER|ES_MULTILINE as u32|ES_AUTOVSCROLL as u32|ES_READONLY as u32,ID_LOG);a.add(ID_LOG,h);
         SendMessageW(h,EM_SETMARGINS,3,((px(9,scale(hwnd))as isize)<<16)|px(9,scale(hwnd))as isize);
         a.log_font=log_font(scale(hwnd));if !a.log_font.is_null(){SendMessageW(h,WM_SETFONT,a.log_font as usize,0);}
@@ -946,7 +1039,7 @@ unsafe fn password_dialog_proc_inner(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->isize
         for (idx,(_,y)) in st.mode.fields().iter().enumerate(){
             let h=child(hwnd,"EDIT","",WS_TABSTOP|ES_PASSWORD as u32|ES_AUTOHSCROLL as u32,401+idx as i32);
             if h.is_null(){EndDialog(hwnd,0);return 1;}
-            SendMessageW(h,WM_SETFONT,st.font as usize,0);SendMessageW(h,EM_SETLIMITTEXT,1024,0);set_password_visibility(h,false);init_flat_edit(h);
+            SendMessageW(h,WM_SETFONT,st.font as usize,0);SendMessageW(h,EM_SETLIMITTEXT,1024,0);set_password_visibility(h,false);init_flat_edit(h,true);
             let outer=scaled_rect(Rect::new(if change{26}else{28},*y,entry_width,if change{36}else{38}),sc,0);
             let inner=centered_edit_rect(h,outer);MoveWindow(h,inner.x,inner.y,inner.w,inner.h,1);st.entries.push(h);
         }
@@ -1185,7 +1278,7 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
         WM_ENTERSIZEMOVE=>{app_mut(|a|a.moving=true);return 0;},
         WM_EXITSIZEMOVE=>{app_mut(|a|{a.moving=false;a.last_motion=Instant::now();a.layout();});return 0;},
         WM_SIZE=>{if w!=SIZE_MINIMIZED as usize{app_mut(|a|{a.last_motion=Instant::now();a.layout();});}return 0;},
-        WM_DPICHANGED=>{let r=&*(l as *const RECT);SetWindowPos(hwnd,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);app_mut(|a|{let f=font(14,false,scale(hwnd));for (id,h) in &a.controls{SendMessageW(*h,WM_SETFONT,f as usize,1);if [ID_FOLDER,ID_PW,ID_PROFILE,ID_CHROME].contains(id){init_flat_edit(*h);}if *id==ID_PW{set_password_visibility(*h,a.show_pw);}}let old=a.font;a.font=f;DeleteObject(old);let old_log=a.log_font;a.log_font=log_font(scale(hwnd));if !a.log_font.is_null(){SendMessageW(a.control(ID_LOG),WM_SETFONT,a.log_font as usize,1);}if !old_log.is_null(){DeleteObject(old_log);}for (_,font) in std::mem::take(&mut a.label_fonts){DeleteObject(font);}a.scene=None;a.frame=None;a.layout();});return 0;},
+        WM_DPICHANGED=>{let r=&*(l as *const RECT);SetWindowPos(hwnd,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);app_mut(|a|{let f=font(14,false,scale(hwnd));for (id,h) in &a.controls{SendMessageW(*h,WM_SETFONT,f as usize,1);if [ID_FOLDER,ID_PW,ID_PROFILE,ID_CHROME].contains(id){init_flat_edit(*h,*id==ID_PW);}if *id==ID_PW{set_password_visibility(*h,a.show_pw);}}let old=a.font;a.font=f;DeleteObject(old);let old_log=a.log_font;a.log_font=log_font(scale(hwnd));if !a.log_font.is_null(){SendMessageW(a.control(ID_LOG),WM_SETFONT,a.log_font as usize,1);}if !old_log.is_null(){DeleteObject(old_log);}for (_,font) in std::mem::take(&mut a.label_fonts){DeleteObject(font);}a.scene=None;a.frame=None;a.layout();});return 0;},
         WM_VSCROLL|WM_MOUSEWHEEL=>{app_mut(|a|{a.last_motion=Instant::now();let s=scale(hwnd);if msg==WM_MOUSEWHEEL{let delta=((w>>16)as i16 as i32)+a.wheel_remainder;let ticks=delta/120;a.wheel_remainder=delta%120;a.scroll=a.scroll.saturating_sub(ticks*px(60,s));}else{match w as u16 as i32{SB_LINEUP=>a.scroll-=px(40,s),SB_LINEDOWN=>a.scroll+=px(40,s),SB_PAGEUP=>a.scroll-=px(350,s),SB_PAGEDOWN=>a.scroll+=px(350,s),SB_TOP=>a.scroll=0,SB_BOTTOM=>a.scroll=i32::MAX,SB_THUMBTRACK|SB_THUMBPOSITION=>{let mut si:SCROLLINFO=std::mem::zeroed();si.cbSize=std::mem::size_of::<SCROLLINFO>() as u32;si.fMask=SIF_TRACKPOS;if GetScrollInfo(hwnd,SB_VERT,&mut si)!=0{a.scroll=si.nTrackPos;}},_=>{}}}a.layout();});return 0;},
         WM_ERASEBKGND=>return 1,
         WM_PAINT=>{let mut ps:PAINTSTRUCT=std::mem::zeroed();let dc=BeginPaint(hwnd,&mut ps);if app_mut(|a|a.paint(dc)).is_none(){draw_ready_frame(hwnd,dc);}EndPaint(hwnd,&ps);return 0;},
