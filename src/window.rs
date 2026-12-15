@@ -196,7 +196,10 @@ fn next_canvas_tab(order:&[i32],current:Option<i32>,reverse:bool)->Option<i32>{
 }
 struct App{hwnd:HWND,controls:Vec<(i32,HWND)>,buttons:Vec<MainCanvasButton>,canvas_focus:Option<i32>,canvas_pressed:Option<i32>,font:HFONT,log_font:HFONT,log_scroll:(i32,i32,i32),last_log_check:Instant,first_frame_ready:bool,label_fonts:BTreeMap<(i32,bool,i32),HFONT>,scene:Option<SceneCache>,frame:Option<SceneCache>,particles:crate::renderer::Particles,header:Option<Vec<u8>>,last_motion:Instant,hover:Option<i32>,wheel_remainder:i32,renderer:Renderer,icon:HICON,scroll:i32,moving:bool,show_pw:bool,busy:bool,active_action:i32,rx:Option<mpsc::Receiver<Result<WorkerResult,String>>>,conflict_rx:Option<mpsc::Receiver<ConflictEvent>>,guards:BTreeMap<PathBuf,ArchiveGuard>,status:String,detail:String,current:String,saved_label:String,saved_color:u32,path_dirty:Option<Instant>,footer:String,logs:Vec<String>,start:Instant,force_gdi:bool}
 impl App{
-    unsafe fn new(hwnd:HWND,icon:HICON)->Self{
+    unsafe fn new(hwnd:HWND,icon:HICON)->Self{Self::new_with_restore(hwnd,icon,true)}
+    // A hidden test window uses the actual controls but no saved user paths,
+    // credentials, or archive handles. Production always restores settings.
+    unsafe fn new_with_restore(hwnd:HWND,icon:HICON,restore_ui:bool)->Self{
         let font=font(14,false,scale(hwnd));
         let mut a=Self{hwnd,controls:vec![],buttons:vec![],canvas_focus:None,canvas_pressed:None,font,log_font:null_mut(),log_scroll:(-1,-1,-1),last_log_check:Instant::now(),first_frame_ready:false,label_fonts:BTreeMap::new(),scene:None,frame:None,particles:crate::renderer::Particles::new(),header:crate::renderer::header_rgba(),last_motion:Instant::now(),hover:None,wheel_remainder:0,renderer:Renderer::new(),icon,scroll:0,moving:false,show_pw:false,busy:false,active_action:0,rx:None,conflict_rx:None,guards:BTreeMap::new(),status:"● CHƯA CHỌN THƯ MỤC".into(),detail:"Chọn đường dẫn thư mục hoặc tệp .lock để kiểm tra.".into(),current:"Chưa chọn đường dẫn".into(),saved_label:"Chưa lưu mật khẩu".into(),saved_color:SOFT,path_dirty:None,footer:"Sẵn sàng".into(),logs:vec![],start:Instant::now(),force_gdi:std::env::args().any(|x|x=="--gdi")};
         for (id,secret) in [(ID_FOLDER,false),(ID_PW,true),(ID_PROFILE,false),(ID_CHROME,false)]{let h=child(hwnd,"EDIT","",WS_TABSTOP|ES_AUTOHSCROLL as u32|if secret{ES_PASSWORD as u32}else{0},id);SendMessageW(h,EM_SETLIMITTEXT,if secret{1024}else{32767},0);a.add(id,h);init_flat_edit(h);if secret{set_password_visibility(h,false);}}
@@ -207,11 +210,13 @@ impl App{
         for (id,t,enabled) in [(OPEN,"↗  MỞ THƯ MỤC",true),(LOCK,if FINALIZE{"−  KHÓA THƯ MỤC"}else{"−  TẠO BẢN MÃ HÓA"},true),(REFRESH,"↻  LÀM MỚI TRẠNG THÁI",true),(CLEAR,"Xóa nhật ký",true),(BROWSE,"DUYỆT",true),(CHANGE,"ĐỔI MẬT KHẨU",true),(FORGET,"XÓA ĐÃ LƯU",true),(SHOW,"HIỆN",true),(UNLOCK,if FINALIZE{"▣  MỞ KHÓA FILELOCK"}else{"▣  KHÔI PHỤC BẢN SAO"},true),(BROWSE_PROFILE,"DUYỆT",true),(BROWSE_CHROME,"DUYỆT",true),(CACHE,"DỌN CACHE",true),(LAUNCH,"▶  MỞ CHROME PROFILE",true)]{a.buttons.push(MainCanvasButton::new(id,t,enabled));}
         a.buttons.push(MainCanvasButton::new(AUTO,"Tự mở Chrome Profile sau khi mở khóa",FINALIZE));
         a.log(if FINALIZE{"Giao diện đã sẵn sàng. Chọn thư mục và bắt đầu."}else{"Rust preview: tạo bản mã hóa và khôi phục bản sao; không xóa thư mục gốc hoặc tệp .lock."});
-        match password_store::load_ui_paths(){
-            Ok(Some(paths))=>{for (id,path) in [ID_FOLDER,ID_PROFILE,ID_CHROME].into_iter().zip(paths){set_text(a.control(id),&path);}},
-            Ok(None)=>{},Err(e)=>a.log(&format!("Không đọc được cấu hình đường dẫn: {e}"))
+        if restore_ui{
+            match password_store::load_ui_paths(){
+                Ok(Some(paths))=>{for (id,path) in [ID_FOLDER,ID_PROFILE,ID_CHROME].into_iter().zip(paths){set_text(a.control(id),&path);}},
+                Ok(None)=>{},Err(e)=>a.log(&format!("Không đọc được cấu hình đường dẫn: {e}"))
+            }
         }
-        AUTO_CHECKED.with(|c|c.set(password_store::load_auto_launch().unwrap_or(false)));a.refresh();a.reattach_protection();a
+        AUTO_CHECKED.with(|c|c.set(restore_ui&&password_store::load_auto_launch().unwrap_or(false)));a.refresh();if restore_ui{a.reattach_protection();}a
     }
     unsafe fn save_ui(&mut self)->std::io::Result<()>{
         let mut paths=[String::new(),String::new(),String::new()];
@@ -1274,6 +1279,67 @@ pub fn run(){unsafe{
 #[cfg(test)]
 mod paint_regression_tests{
     use super::*;
+    #[test]fn actual_main_window_has_only_native_editors_and_logbar(){
+        unsafe{
+            let _resources=PaintResources;
+            let inst=GetModuleHandleW(null());
+            let name=wide("FileLockCanvasRegressionParent");
+            let log_name=wide("FileLockLogBar");
+            let mut wc:WNDCLASSW=std::mem::zeroed();
+            wc.hInstance=inst;wc.lpfnWndProc=Some(wndproc);wc.lpszClassName=name.as_ptr();
+            assert_ne!(RegisterClassW(&wc),0);
+            let mut log_wc:WNDCLASSW=std::mem::zeroed();
+            log_wc.hInstance=inst;log_wc.lpfnWndProc=Some(log_bar_proc);log_wc.lpszClassName=log_name.as_ptr();
+            let registered_log=RegisterClassW(&log_wc)!=0;
+            let hwnd=CreateWindowExW(0,name.as_ptr(),wide("FileLock canvas regression").as_ptr(),WS_POPUP|WS_CLIPCHILDREN,0,0,1060,930,null_mut(),null_mut(),inst,null());
+            assert!(!hwnd.is_null());
+            // No ShowWindow, no real user input or saved paths, no lock/unlock
+            // invocation. Drop the window even if an assertion fails.
+            struct HiddenWindow(HWND);
+            impl Drop for HiddenWindow{fn drop(&mut self){unsafe{DestroyWindow(self.0);}}}
+            let guard=HiddenWindow(hwnd);
+            let mut a=App::new_with_restore(hwnd,null_mut(),false);a.layout();
+            APP.with(|slot|{assert!(slot.borrow().is_none());*slot.borrow_mut()=Some(a);});
+            let mut ids=Vec::new();
+            let mut h=GetWindow(hwnd,GW_CHILD);
+            while !h.is_null(){
+                let id=GetDlgCtrlID(h);
+                let mut class=[0u16;64];let n=GetClassNameW(h,class.as_mut_ptr(),class.len()as i32);
+                assert!(n>0);let class=String::from_utf16_lossy(&class[..n as usize]);
+                assert!(class.eq_ignore_ascii_case("Edit")||class=="FileLockLogBar","unexpected child {id}: {class}");
+                ids.push(id);h=GetWindow(h,GW_HWNDNEXT);
+            }
+            ids.sort_unstable();assert_eq!(ids,vec![ID_FOLDER,ID_PW,ID_PROFILE,ID_CHROME,ID_LOG,LOG_BAR]);
+            app_mut(|a|{
+                assert_eq!(a.buttons.len(),14);
+                for b in &a.buttons{assert!(GetDlgItem(hwnd,b.id).is_null());}
+                assert!(!a.button_enabled(LOCK));assert!(!a.button_enabled(UNLOCK));
+                assert!(a.button_enabled(SHOW));assert!(a.button_enabled(CLEAR));
+            }).unwrap();
+            let r=app_mut(|a|a.button(SHOW).unwrap().rect).unwrap();
+            let point=|x:i32,y:i32|((x as u16 as u32)|((y as u16 as u32)<<16))as isize;
+            let inside=point(r.x+r.w/2,r.y+r.h/2);
+            let outside=point(1,1);
+            // Dispatch actual parent messages only to a harmless password
+            // visibility toggle. Releasing outside/canceling must not act.
+            SendMessageW(hwnd,WM_LBUTTONDOWN,0,inside);
+            SendMessageW(hwnd,WM_LBUTTONUP,0,outside);
+            assert!(!app_mut(|a|a.show_pw).unwrap());
+            SendMessageW(hwnd,WM_LBUTTONDOWN,0,inside);
+            SendMessageW(hwnd,WM_CANCELMODE,0,0);
+            SendMessageW(hwnd,WM_LBUTTONUP,0,inside);
+            assert!(!app_mut(|a|a.show_pw).unwrap());
+            SendMessageW(hwnd,WM_LBUTTONDOWN,0,inside);
+            SendMessageW(hwnd,WM_LBUTTONUP,0,inside);
+            app_mut(|a|{assert!(a.show_pw);assert_eq!(a.button(SHOW).unwrap().text,"ẨN");a.set_button_enabled(SHOW,false);}).unwrap();
+            SendMessageW(hwnd,WM_LBUTTONDOWN,0,inside);
+            SendMessageW(hwnd,WM_LBUTTONUP,0,inside);
+            assert!(app_mut(|a|a.show_pw).unwrap());
+            drop(guard);
+            UnregisterClassW(name.as_ptr(),inst);
+            if registered_log{UnregisterClassW(log_name.as_ptr(),inst);}
+        }
+    }
     #[test]fn main_canvas_button_hit_requires_enabled_visible_bounds(){
         let mut b=MainCanvasButton::new(LOCK,"LOCK",true);
         b.rect=Rect::new(10,20,100,30);
