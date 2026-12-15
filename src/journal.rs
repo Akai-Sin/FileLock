@@ -61,6 +61,15 @@ impl Journal{
         // No stage path from the marker is interpreted.
         win_fs::rename_held(&self.file,history)
     }
+    // Explicit acknowledgement only, after the caller checks that the
+    // restored directory exists and both archive and recovery are absent.
+    // Preserve the marker as history, not proof that the contents are intact.
+    pub(crate) fn archive_orphaned_unlock(self,archive:&Path,history:&Path)->io::Result<()> {
+        if self.action!="finalize-unlock"||!self.matches_stage(archive){
+            return Err(io::Error::new(io::ErrorKind::InvalidData,"Journal không phải bước hoàn tất mở khóa hợp lệ"));
+        }
+        win_fs::rename_held(&self.file,history)
+    }
     pub fn complete(self)->io::Result<()> {
         // Remove the exact marker through its held handle, not by pathname.
         win_fs::delete_marker(&self.file).map_err(|e|io::Error::new(e.kind(),format!("Thao tác dữ liệu đã hoàn tất nhưng không dọn được journal {}: {e}",self.path.display())))?;

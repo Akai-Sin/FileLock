@@ -7,7 +7,7 @@ use windows_sys::Win32::{Foundation::*,Graphics::{Gdi::*,Dwm::*},System::{Librar
 use zeroize::{Zeroize,Zeroizing};
 const ID_FOLDER:i32=101;const ID_PW:i32=102;const ID_PROFILE:i32=103;const ID_CHROME:i32=104;const ID_LOG:i32=105;const LOG_BAR:i32=106;
 const OPEN:i32=201;const LOCK:i32=202;const REFRESH:i32=203;const CLEAR:i32=204;const BROWSE:i32=205;const CHANGE:i32=206;const FORGET:i32=207;const SHOW:i32=208;const UNLOCK:i32=209;const BROWSE_PROFILE:i32=210;const BROWSE_CHROME:i32=211;const CACHE:i32=212;const LAUNCH:i32=213;const AUTO:i32=214;
-const VERIFY:i32=215;const BROWSE_ARCHIVE:i32=216;
+const VERIFY:i32=215;const BROWSE_ARCHIVE:i32=216;const ACK_UNLOCK:i32=217;
 const TIMER:usize=1;
 // Full workflow is enabled by default; --no-default-features builds copy-only mode.
 const FINALIZE:bool=cfg!(feature="experimental-finalize");
@@ -229,18 +229,21 @@ impl App{
         let archive=archive_path(&folder);
         let suffix=|s:&str|{let mut n=archive.as_os_str().to_os_string();n.push(s);PathBuf::from(n)};
         let valid=p.is_absolute()&&folder.file_name().is_some()&&!folder.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"));
-        let meta=|p:&std::path::Path|std::fs::symlink_metadata(p).ok();
+        let mut unknown=false;
+        let mut meta=|p:&std::path::Path|match std::fs::symlink_metadata(p){Ok(m)=>Some(m),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>None,Err(_)=>{unknown=true;None}};
         use std::os::windows::fs::MetadataExt;
         let f=meta(&folder);let ar=meta(&archive);
         let opened=valid&&f.as_ref().is_some_and(|m|m.is_dir()&&m.file_attributes()&0x400==0);
         let locked=valid&&ar.as_ref().is_some_and(|m|m.is_file()&&m.file_attributes()&0x400==0);
         let journal=valid&&meta(&suffix("-journal")).is_some();
         let recovery=valid&&meta(&suffix("-recovery")).is_some();
-        let conflict=valid&&(journal||recovery||(f.is_some()&&ar.is_some())||(f.is_some()&&!opened)||(ar.is_some()&&!locked));
+        let conflict=valid&&(unknown||journal||recovery||(f.is_some()&&ar.is_some())||(f.is_some()&&!opened)||(ar.is_some()&&!locked));
+        let orphan_candidate=FINALIZE&&opened&&ar.is_none()&&journal&&!recovery&&!unknown;
         let (status,detail)=if p.as_os_str().is_empty(){("● CHƯA CHỌN THƯ MỤC","Chọn đường dẫn thư mục cần bảo vệ.")}
         else if !valid{("● KHÔNG KHẢ DỤNG","Chọn thư mục hoặc tệp .lock bằng đường dẫn tuyệt đối hợp lệ.")}
         else if conflict&&locked{("● CẦN KIỂM TRA","Có giao dịch chưa hoàn tất. Chọn KHÔI PHỤC để giữ mọi bản; chỉ tiếp tục khóa nếu dữ liệu khớp.")}
-        else if conflict{("● CẦN KIỂM TRA","Không có archive khả dụng. Giữ mọi bản dữ liệu và journal; app không tự xóa.")}
+        else if orphan_candidate{("● CẦN KIỂM TRA","Còn journal nhưng không có archive. Kiểm tra dữ liệu; có thể thử lại khóa hoặc lưu journal hoàn tất mở khóa.")}
+        else if conflict{("● CẦN KIỂM TRA","Không có archive khả dụng hoặc chưa xác minh được trạng thái. Giữ mọi bản dữ liệu và journal.")}
         else if locked{("● ĐÃ KHÓA","Thư mục đã được mã hóa. Nhập mật khẩu để khôi phục.")}
         else if opened{("● ĐÃ MỞ KHÓA","Dữ liệu đang ở trạng thái mở, chưa được mã hóa.")}
         else{("● KHÔNG KHẢ DỤNG","Không tìm thấy thư mục hoặc tệp đã khóa.")};
@@ -253,11 +256,11 @@ impl App{
             None=>("Chưa kiểm tra mật khẩu lưu".into(),ORANGE)
         };
         let resume_lock=FINALIZE&&locked&&conflict&&(!recovery||(!opened&&journal));
-        set_text(self.control(LOCK),if resume_lock{"−  TIẾP TỤC KHÓA"}else if FINALIZE{"−  KHÓA THƯ MỤC"}else{"−  TẠO BẢN MÃ HÓA"});
-        set_text(self.control(UNLOCK),if locked&&conflict{"▣  KHÔI PHỤC GIAO DỊCH"}else if FINALIZE{"▣  MỞ KHÓA FILELOCK"}else{"▣  KHÔI PHỤC BẢN SAO"});
+        set_text(self.control(LOCK),if orphan_candidate{"−  THỬ LẠI KHÓA"}else if resume_lock{"−  TIẾP TỤC KHÓA"}else if FINALIZE{"−  KHÓA THƯ MỤC"}else{"−  TẠO BẢN MÃ HÓA"});
+        set_text(self.control(UNLOCK),if orphan_candidate{"▣  XỬ LÝ JOURNAL"}else if locked&&conflict{"▣  KHÔI PHỤC GIAO DỊCH"}else if FINALIZE{"▣  MỞ KHÓA FILELOCK"}else{"▣  KHÔI PHỤC BẢN SAO"});
         for &(id,h) in &self.controls{
             let enabled=match id{
-                OPEN=>opened&&!conflict,LOCK=>(opened&&!conflict)||resume_lock,UNLOCK=>locked,
+                OPEN=>opened&&(!conflict||orphan_candidate),LOCK=>(opened&&!conflict)||resume_lock||orphan_candidate,UNLOCK=>locked||orphan_candidate,
                 CHANGE=>saved==Some(true)&&(opened||locked)&&!conflict,
                 FORGET=>saved==Some(true),AUTO=>FINALIZE,_=>true
             };
@@ -327,12 +330,28 @@ impl App{
             let _=tx.send(result);
         });
     }
+    unsafe fn acknowledge_unlock_journal(&mut self){
+        if self.busy{return;}
+        let selected=self.path(ID_FOLDER);
+        let archive=if selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!selected.is_dir(){selected}else{archive_path(&selected)};
+        if !archive.is_absolute(){self.log("Chọn đường dẫn tuyệt đối.");return;}
+        if themed_message(self.hwnd,wide("Chỉ lưu journal hoàn tất mở khóa sang lịch sử nếu thư mục gốc còn và archive/.lock-recovery đều không tồn tại. Không thể xác minh dữ liệu với archive đã mất. Hãy kiểm tra nội dung và sao lưu độc lập trước khi xác nhận. Không xóa hoặc sửa dữ liệu. Tiếp tục?").as_ptr(),wide("Lưu journal lịch sử").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
+        self.busy=true;self.active_action=ACK_UNLOCK;self.refresh();
+        let(tx,rx)=mpsc::channel();self.rx=Some(rx);
+        std::thread::spawn(move||{
+            let r=folder::archive_orphaned_unlock_journal(&archive).map(|history|WorkerResult{message:format!("Đã lưu journal lịch sử: {}. Chưa xác minh được tính toàn vẹn vì archive không còn; hãy giữ bản sao độc lập.",history.display()),guard:None,selection:Some(archive.with_extension(""))}).map_err(|e|e.to_string());
+            let _=tx.send(r);
+        });
+    }
     unsafe fn operation(&mut self,id:i32){
         if self.busy{return;}let selected=self.path(ID_FOLDER);if !selected.is_absolute(){self.log("Hãy chọn đường dẫn tuyệt đối.");return;}
         let p=if id!=LOCK&&(selected.is_dir()||!selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))){archive_path(&selected)}else if id==LOCK&&selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!selected.is_dir(){selected.with_extension("")}else{selected};
         if (id==LOCK&&!p.is_dir()&&!(FINALIZE&&archive_path(&p).is_file()))||(id!=LOCK&&!p.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))){self.log("Chọn thư mục để tạo bản mã hóa, hoặc tệp .lock để kiểm tra/khôi phục.");return;}
         if id==LOCK&&p.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){
             self.log("Tên thư mục không được kết thúc bằng .lock; hãy đổi tên trước khi khóa.");return;
+        }
+        if id==UNLOCK&&p.with_extension("").is_dir()&&matches!(std::fs::symlink_metadata(&p),Err(e)if e.kind()==std::io::ErrorKind::NotFound){
+            self.acknowledge_unlock_journal();return;
         }
         let existing_source=id==UNLOCK&&p.with_extension("").exists();
         let existing_archive=id==LOCK&&archive_path(&p).is_file();
@@ -1010,7 +1029,7 @@ unsafe fn combined_picker(owner:HWND,dialog:&windows::Win32::UI::Shell::IFileOpe
 fn app_mut<T>(f:impl FnOnce(&mut App)->T)->Option<T>{APP.with(|a|{let mut b=a.try_borrow_mut().ok()?;b.as_mut().map(f)})}
 unsafe fn command(hwnd:HWND,id:i32){
     if [BROWSE,BROWSE_ARCHIVE,BROWSE_PROFILE,BROWSE_CHROME].contains(&id){if app_mut(|a|a.busy).unwrap_or(true){return;}let kind=match id{BROWSE=>PickKind::Combined,BROWSE_PROFILE=>PickKind::Folder,BROWSE_ARCHIVE=>PickKind::Archive,_=>PickKind::Chrome};let picked=match pick_native(hwnd,kind){Ok(v)=>v,Err(e)=>{app_mut(|a|a.log(&format!("Không mở được hộp thoại hoặc đường dẫn không hợp lệ: {e}")));return;}};if let Some(path)=picked{app_mut(|a|{let field=match id{BROWSE|BROWSE_ARCHIVE=>ID_FOLDER,BROWSE_PROFILE=>ID_PROFILE,_=>ID_CHROME};let wide:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).chain(Some(0)).collect();SetWindowTextW(a.control(field),wide.as_ptr());if field==ID_FOLDER{set_text(a.control(ID_PW),"");SendMessageW(a.control(ID_PW),EM_EMPTYUNDOBUFFER,0,0);a.show_pw=false;set_password_visibility(a.control(ID_PW),false);set_text(a.control(SHOW),"HIỆN");}a.refresh();if field==ID_FOLDER{a.reattach_protection();}});}return;}
-    app_mut(|a|match id{AUTO=>{if !a.busy&&FINALIZE{AUTO_CHECKED.with(|c|c.set(!c.get()));InvalidateRect(a.control(AUTO),null(),0);}},REFRESH=>{a.refresh();a.reattach_protection();},CLEAR=>{a.logs.clear();set_text(a.control(ID_LOG),"");InvalidateRect(hwnd,null(),0);},SHOW=>{a.show_pw=!a.show_pw;set_password_visibility(a.control(ID_PW),a.show_pw);set_text(a.control(SHOW),if a.show_pw{"ẨN"}else{"HIỆN"});},CHANGE=>a.change_password(),FORGET=>a.forget_password(),LAUNCH=>a.launch_chrome(),CACHE=>a.clean_cache(),LOCK|UNLOCK|VERIFY=>a.operation(id),OPEN=>{let selected=a.path(ID_FOLDER);let p=if selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!selected.is_dir(){selected.with_extension("")}else{selected};if p.is_dir()&&p.is_absolute(){let path:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain(Some(0)).collect();let ret=ShellExecuteW(hwnd,wide("open").as_ptr(),path.as_ptr(),null(),null(),SW_SHOWNORMAL);if ret as usize<=32{a.log("Không mở được thư mục.");}}else{a.log("Hãy chọn thư mục hiện có.");}},_=>{}});
+    app_mut(|a|match id{AUTO=>{if !a.busy&&FINALIZE{AUTO_CHECKED.with(|c|c.set(!c.get()));InvalidateRect(a.control(AUTO),null(),0);}},REFRESH=>{a.refresh();a.reattach_protection();},CLEAR=>{a.logs.clear();set_text(a.control(ID_LOG),"");InvalidateRect(hwnd,null(),0);},SHOW=>{a.show_pw=!a.show_pw;set_password_visibility(a.control(ID_PW),a.show_pw);set_text(a.control(SHOW),if a.show_pw{"ẨN"}else{"HIỆN"});},CHANGE=>a.change_password(),FORGET=>a.forget_password(),LAUNCH=>a.launch_chrome(),CACHE=>a.clean_cache(),LOCK|UNLOCK|VERIFY=>a.operation(id),ACK_UNLOCK=>a.acknowledge_unlock_journal(),OPEN=>{let selected=a.path(ID_FOLDER);let p=if selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!selected.is_dir(){selected.with_extension("")}else{selected};if p.is_dir()&&p.is_absolute(){let path:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain(Some(0)).collect();let ret=ShellExecuteW(hwnd,wide("open").as_ptr(),path.as_ptr(),null(),null(),SW_SHOWNORMAL);if ret as usize<=32{a.log("Không mở được thư mục.");}}else{a.log("Hãy chọn thư mục hiện có.");}},_=>{}});
 }
 unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
     if custom()&&[WM_NCHITTEST,WM_NCMOUSEMOVE,WM_NCMOUSELEAVE,WM_NCLBUTTONDOWN,WM_NCLBUTTONUP].contains(&msg){let mut out=0;if DwmDefWindowProc(hwnd,msg,w,l,&mut out)!=0{return out;}}
@@ -1031,10 +1050,10 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             let menu=CreatePopupMenu();if !menu.is_null(){
                 let state=MF_STRING|if enabled{0}else{MF_GRAYED};AppendMenuW(menu,state,VERIFY as usize,wide("KIỂM TRA .lock").as_ptr());
                 let conflict=app_mut(|a|a.status=="● CẦN KIỂM TRA"&&!a.busy).unwrap_or(false);
-                if conflict{AppendMenuW(menu,MF_STRING,LOCK as usize,wide("Tiếp tục giao dịch khóa").as_ptr());AppendMenuW(menu,MF_STRING,UNLOCK as usize,wide("Khôi phục / mở khóa giao dịch").as_ptr());}
+                if conflict{AppendMenuW(menu,MF_STRING,LOCK as usize,wide("Tiếp tục giao dịch khóa").as_ptr());AppendMenuW(menu,MF_STRING,UNLOCK as usize,wide("Khôi phục / mở khóa giao dịch").as_ptr());AppendMenuW(menu,MF_STRING,ACK_UNLOCK as usize,wide("Lưu journal mở khóa đã gián đoạn").as_ptr());}
                 let mut pt=POINT{x:(l as i16)as i32,y:((l>>16)as i16)as i32};if l==-1{GetCursorPos(&mut pt);}
                 let id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,null());
-                DestroyMenu(menu);if [VERIFY,LOCK,UNLOCK].contains(&(id as i32)){command(hwnd,id as i32);}
+                DestroyMenu(menu);if [VERIFY,LOCK,UNLOCK,ACK_UNLOCK].contains(&(id as i32)){command(hwnd,id as i32);}
             }return 0;
         }},
         WM_DRAWITEM=>{if l!=0{let d=&*(l as *const DRAWITEMSTRUCT);if d.CtlType==ODT_BUTTON{draw_button(d);return 1;}}},

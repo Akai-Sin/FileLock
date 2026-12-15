@@ -622,6 +622,26 @@ pub fn reconcile_completed(archive:&Path,password:&[u8])->io::Result<bool>{
 }
 
 
+/// Explicitly acknowledge an interrupted unlock after its archive disappeared.
+/// This is NOT proof of a successful restore: without the archive, original
+/// content cannot be compared. Retain the exact journal as diagnostic history;
+/// never alter any data file or automatically acknowledge on startup.
+pub fn archive_orphaned_unlock_journal(archive:&Path)->io::Result<PathBuf>{
+    check_absolute(archive)?;
+    if !archive.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock")){return Err(invalid("Yêu cầu tệp .lock"));}
+    let source=archive.with_extension("");check_absolute(&source)?;
+    let parent=archive.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?;
+    let _parents=win_fs::pin_parents(parent)?;
+    available(archive)?;reject_legacy_recovery(&source)?;
+    win_fs::guard_user_data(&source)?;win_fs::guard_user_data(archive)?;
+    let _root=win_fs::pin(&source,true)?;
+    let marker=Journal::open_completed_candidate(&source,archive)?.ok_or_else(||invalid("Không có journal để lưu lịch sử"))?;
+    let history=random_name(parent,".lock-journal-history-")?;
+    available(archive)?;reject_legacy_recovery(&source)?;
+    marker.archive_orphaned_unlock(archive,&history)?;
+    Ok(history)
+}
+
 /// Finalization after a verified backup.
 /// Never deletes the archive. A partial removal retains a diagnostic journal
 /// and the authenticated archive. Does not claim secure erasure.

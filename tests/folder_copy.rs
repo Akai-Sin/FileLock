@@ -353,3 +353,32 @@ fn recovery_transaction(t:&Fixture)->(PathBuf,PathBuf,PathBuf,PathBuf){
     assert!(filelock::folder::finalize_lock_verified(&archive,PW).is_err());
     assert_eq!(fs::read(src.join("b")).unwrap(),b"second");assert!(archive.exists());assert!(marker.exists());
 }
+
+
+#[test]fn orphaned_unlock_journal_is_preserved_as_history_without_touching_data(){
+    use filelock::folder::archive_orphaned_unlock_journal;
+    let t=Fixture::new();let src=t.path().join("orphan-unlock");fs::create_dir(&src).unwrap();
+    let archive=t.path().join("orphan-unlock.lock");let marker=t.path().join("orphan-unlock.lock-journal");
+    fs::write(src.join("keep"),b"restored data").unwrap();
+    let body=format!("FileLock-Rust journal\naction=finalize-unlock\nfolder={:?}\narchive={:?}\nstage={:?}\n",src.as_os_str(),archive.as_os_str(),archive.as_os_str());
+    fs::write(&marker,&body).unwrap();
+    let history=archive_orphaned_unlock_journal(&archive).unwrap();
+    assert_eq!(fs::read_to_string(&history).unwrap(),body);assert!(!marker.exists());
+    assert_eq!(fs::read(src.join("keep")).unwrap(),b"restored data");assert!(!archive.exists());
+    assert!(archive_orphaned_unlock_journal(&archive).is_err());
+}
+#[test]fn orphaned_unlock_journal_refuses_archive_recovery_or_wrong_marker(){
+    use filelock::folder::archive_orphaned_unlock_journal;
+    let t=Fixture::new();let src=t.path().join("orphan-unsafe");fs::create_dir(&src).unwrap();
+    let archive=t.path().join("orphan-unsafe.lock");let marker=t.path().join("orphan-unsafe.lock-journal");
+    let recovery=t.path().join("orphan-unsafe.lock-recovery");fs::write(src.join("keep"),b"data").unwrap();
+    let body=format!("FileLock-Rust journal\naction=finalize-unlock\nfolder={:?}\narchive={:?}\nstage={:?}\n",src.as_os_str(),archive.as_os_str(),archive.as_os_str());
+    fs::write(&marker,&body).unwrap();fs::write(&archive,b"existing archive").unwrap();
+    assert!(archive_orphaned_unlock_journal(&archive).is_err());assert_eq!(fs::read(&archive).unwrap(),b"existing archive");fs::remove_file(&archive).unwrap();
+    fs::create_dir(&recovery).unwrap();fs::write(recovery.join("keep"),b"recovery").unwrap();
+    assert!(archive_orphaned_unlock_journal(&archive).is_err());assert_eq!(fs::read(recovery.join("keep")).unwrap(),b"recovery");fs::remove_dir_all(&recovery).unwrap();
+    let wrong=body.replace("action=finalize-unlock","action=backup-copy");fs::write(&marker,&wrong).unwrap();
+    assert!(archive_orphaned_unlock_journal(&archive).is_err());assert_eq!(fs::read_to_string(&marker).unwrap(),wrong);
+    fs::write(&marker,&body).unwrap();fs::remove_dir_all(&src).unwrap();
+    assert!(archive_orphaned_unlock_journal(&archive).is_err());assert!(marker.exists());
+}
