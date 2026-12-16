@@ -215,6 +215,9 @@ mod center_edit_tests{
             SendMessageW(h,WM_CUT,0,0);SendMessageW(h,WM_CHAR,24,0);
             assert!(get_text(h).is_empty());
             assert_eq!(clipboard_text(h),"é日".encode_utf16().collect::<Vec<_>>());
+            let demo="0123-4567-89AB-CDEF-0123-4567-89AB-CDEF";
+            assert!(copy_backup_code(h,demo));
+            assert_eq!(clipboard_text(h),demo.encode_utf16().collect::<Vec<_>>());
         }
     }
     #[test]fn vertical_padding_is_balanced(){
@@ -273,7 +276,7 @@ unsafe fn copy_password_selection(hwnd:HWND)->bool{
     let (start,end)=edit_selection(hwnd);
     if start==end{return false;}
     let mask=SendMessageW(hwnd,EM_GETPASSWORDCHAR,0,0)as u16;
-    let mut data=if mask==0{
+    let data=if mask==0{
         let text=Zeroizing::new(get_text(hwnd));
         password_clipboard_payload(&text,start,end,0)
     }else{
@@ -283,7 +286,13 @@ unsafe fn copy_password_selection(hwnd:HWND)->bool{
         let mut v=Zeroizing::new(vec![mask;end.min(n).saturating_sub(start.min(n))]);
         v.push(0);v
     };
-    if data.len()<=1{return false;}
+    copy_unicode(hwnd,data)
+}
+unsafe fn copy_backup_code(hwnd:HWND,code:&str)->bool{
+    copy_unicode(hwnd,Zeroizing::new(wide(code)))
+}
+unsafe fn copy_unicode(hwnd:HWND,mut data:Zeroizing<Vec<u16>>)->bool{
+    if data.len()<=1||data.last()!=Some(&0){return false;}
     let bytes=data.len()*std::mem::size_of::<u16>();
     let mem=GlobalAlloc(GMEM_MOVEABLE,bytes);
     if mem.is_null(){return false;}
@@ -530,10 +539,10 @@ impl App{
             self.recovery_notice("Không tạo được mã dự phòng. Thao tác đã dừng.");return None;
         };
         let display=code.display_once();
-        let prompt=Zeroizing::new(format!("Ghi lại mã này và cất riêng ngoài thư mục sẽ khóa. FileLock không hiển thị lại mã sau khi xác nhận.\n\n{}\n\nCần giữ cả mã và bản lưu trong %LOCALAPPDATA%\\FileLock. Bấm Tiếp tục để nhập lại mã.",display.as_str()));
-        let body=Zeroizing::new(wide(&prompt));
+        let prompt="Lưu mã bên ngoài thư mục sẽ khóa. FileLock chỉ hiển thị mã lần này. Giữ cả mã và bản lưu trong %LOCALAPPDATA%\\FileLock.\n\nBấm Tiếp tục rồi dán mã để xác nhận.";
+        let body=wide(prompt);
         loop{
-            if themed_message_action(self.hwnd,body.as_ptr(),wide("Lưu mã dự phòng").as_ptr(),MB_YESNO|MB_ICONINFORMATION|MB_DEFBUTTON2,Some("Tiếp tục"))!=IDYES{return None;}
+            if themed_message_with_code(self.hwnd,body.as_ptr(),wide("Lưu mã dự phòng").as_ptr(),MB_YESNO|MB_ICONINFORMATION|MB_DEFBUTTON2,Some("Tiếp tục"),Some(display.as_str()))!=IDYES{return None;}
             let values=password_dialog(self.hwnd,PasswordMode::ConfirmCode)?;
             if code.matches(&values[0]){return Some(code);}
             self.recovery_notice("Mã nhập lại không khớp. Kiểm tra mã và thử lại hoặc chọn Hủy.");
@@ -1119,7 +1128,8 @@ unsafe extern "system" fn log_bar_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRE
 // A standard Win32 modal dialog with a FileLock palette and native controls.
 // Dialog manager owns the modal loop, owner disabling and keyboard navigation.
 // Confirmation semantics are identical to the replaced MessageBox calls.
-struct DialogState{body:Zeroizing<Vec<u16>>,title:String,action:Option<String>,flags:u32,font:HFONT,brush:HBRUSH,initialized:bool,scroll_body:bool}
+const COPY_BACKUP:i32=303;
+struct DialogState{backup:Option<Zeroizing<String>>,body:Zeroizing<Vec<u16>>,title:String,action:Option<String>,flags:u32,font:HFONT,brush:HBRUSH,initialized:bool,scroll_body:bool}
 fn dialog_choices(flags:u32)->(&'static[(i32,&'static str)],i32){
     match flags&0xf{
         3=>(&[(IDYES,"Có"),(IDNO,"Không"),(IDCANCEL,"HỦY")],IDCANCEL),
@@ -1136,7 +1146,8 @@ unsafe extern "system" fn themed_dialog_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM
         let st=&mut *state;st.initialized=true;
         let sc=scale(hwnd);st.font=font(13,false,sc);st.brush=CreateSolidBrush(rgb(FIELD));
         if st.font.is_null()||st.brush.is_null(){EndDialog(hwnd,-1);return 1;}
-        // Dialog layout: 470 px, body at (28,82), height measured
+        let top=if st.backup.is_some(){126}else{82};
+        // Dialog layout: 470 px, height measured
         // from wrapped text. Keep scrollable body only for oversized messages.
         let dc=GetDC(hwnd);let old=SelectObject(dc,st.font);
         let mut measure=RECT{left:0,top:0,right:px(414,sc),bottom:0};
@@ -1144,17 +1155,26 @@ unsafe extern "system" fn themed_dialog_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM
         SelectObject(dc,old);ReleaseDC(hwnd,dc);
         let mut window:RECT=std::mem::zeroed();let mut client:RECT=std::mem::zeroed();GetWindowRect(hwnd,&mut window);GetClientRect(hwnd,&mut client);
         let max_height=(GetSystemMetrics(SM_CYSCREEN)-px(100,sc)).max(px(190,sc));
-        let natural=(px(162,sc)+measure.bottom).max(px(190,sc));
+        let natural=(px(top+80,sc)+measure.bottom).max(px(190,sc));
         st.scroll_body=natural>max_height;
         let ch=natural.min(max_height);let cw=px(470,sc);
         let ww=cw+window.right-window.left-client.right;let hh=ch+window.bottom-window.top-client.bottom;
         let mut parent:RECT=std::mem::zeroed();GetWindowRect(GetWindow(hwnd,GW_OWNER),&mut parent);
         SetWindowPos(hwnd,null_mut(),parent.left+(parent.right-parent.left-ww)/2,parent.top+(parent.bottom-parent.top-hh)/2,ww,hh,SWP_NOZORDER|SWP_NOACTIVATE);
         if st.scroll_body{
-            let body_hwnd=CreateWindowExW(0,wide("EDIT").as_ptr(),st.body.as_ptr(),WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_VSCROLL|ES_MULTILINE as u32|ES_READONLY as u32|ES_AUTOVSCROLL as u32,px(28,sc),px(82,sc),px(414,sc),(ch-px(162,sc)).max(px(30,sc)),hwnd,302usize as HMENU,GetModuleHandleW(null()),null());
+            let body_hwnd=CreateWindowExW(0,wide("EDIT").as_ptr(),st.body.as_ptr(),WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_VSCROLL|ES_MULTILINE as u32|ES_READONLY as u32|ES_AUTOVSCROLL as u32,px(28,sc),px(top,sc),px(414,sc),(ch-px(top+80,sc)).max(px(30,sc)),hwnd,302usize as HMENU,GetModuleHandleW(null()),null());
             if body_hwnd.is_null(){EndDialog(hwnd,-1);return 1;}SendMessageW(body_hwnd,WM_SETFONT,st.font as usize,1);
         }
         let (choices,safe)=dialog_choices(st.flags);
+        if let Some(code)=st.backup.as_ref(){
+            let value=Zeroizing::new(wide(code.as_str()));
+            let field=CreateWindowExW(0,wide("EDIT").as_ptr(),value.as_ptr(),WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_READONLY as u32|ES_AUTOHSCROLL as u32,px(28,sc),px(86,sc),px(298,sc),px(22,sc),hwnd,304usize as HMENU,GetModuleHandleW(null()),null());
+            let copy=child(hwnd,"BUTTON","Sao chép",WS_TABSTOP|BS_OWNERDRAW as u32,COPY_BACKUP);
+            if field.is_null()||copy.is_null(){EndDialog(hwnd,-1);return 1;}
+            SendMessageW(field,WM_SETFONT,st.font as usize,1);
+            init_canvas_button(copy);SendMessageW(copy,WM_SETFONT,st.font as usize,1);
+            MoveWindow(copy,px(334,sc),px(78,sc),px(108,sc),px(34,sc),1);
+        }
         let mut safe_handle=null_mut();
         for (idx,&(id,label)) in choices.iter().enumerate(){
             let (x,width)=match choices.len(){1=>(366,74),2=>if idx==0{(218,124)}else{(352,88)},_=>(116+idx as i32*108,98)};
@@ -1185,7 +1205,8 @@ unsafe extern "system" fn themed_dialog_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM
             let f=font(20,true,sc);draw_label(dc,Rect::new(px(72,sc),px(30,sc),px(370,sc),px(50,sc)),&st.title,f,WHITE);
             let mark=if confirm{"?"}else if tone==ORANGE{"!"}else if tone==GREEN{"✓"}else{"×"};
             let old=SelectObject(dc,f);SetBkMode(dc,TRANSPARENT as i32);SetTextColor(dc,rgb(if tone==RED||tone==ACCENT{WHITE}else{BG}));let mut mr=RECT{left:px(28,sc),top:px(34,sc),right:px(56,sc),bottom:px(62,sc)};let text=wide(mark);DrawTextW(dc,text.as_ptr()as *mut u16,1,&mut mr,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);SelectObject(dc,old);DeleteObject(f);
-            if !st.scroll_body{draw_label(dc,Rect::new(px(28,sc),px(82,sc),px(414,sc),r.bottom-px(162,sc)),&Zeroizing::new(String::from_utf16_lossy(&st.body[..st.body.len().saturating_sub(1)])),st.font,MUTED);}
+            let top=if st.backup.is_some(){126}else{82};
+            if !st.scroll_body{draw_label(dc,Rect::new(px(28,sc),px(top,sc),px(414,sc),r.bottom-px(top+80,sc)),&Zeroizing::new(String::from_utf16_lossy(&st.body[..st.body.len().saturating_sub(1)])),st.font,MUTED);}
             EndPaint(hwnd,&ps);return 1;
         },
         WM_CTLCOLORDLG=>return st.brush as isize,
@@ -1194,12 +1215,23 @@ unsafe extern "system" fn themed_dialog_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM
         },
         WM_DRAWITEM if l!=0=>{
             let d=&*(l as *const DRAWITEMSTRUCT);if d.CtlType!=ODT_BUTTON{return 0;}
-            let color=if d.CtlID as i32==IDYES{ORANGE}else if d.CtlID as i32==IDOK{ACCENT}else{RAISED};
+            let color=if d.CtlID as i32==IDYES{ORANGE}else if d.CtlID as i32==IDOK||d.CtlID as i32==COPY_BACKUP{ACCENT}else{RAISED};
             let hot=if color==ORANGE{ORANGE_HOVER}else if color==ACCENT{ACCENT_HOVER}else{BORDER};
             draw_canvas_button(d,color,hot,if color==RAISED{WHITE}else{BG});return 1;
         },
         WM_COMMAND=>{
             let id=(w&0xffff)as i32;
+            if id==COPY_BACKUP{
+                let button=GetDlgItem(hwnd,COPY_BACKUP);
+                if !button.is_null()&&l as HWND==button&&((w>>16)&0xffff)==BN_CLICKED as usize{
+                    if let Some(code)=st.backup.as_ref(){
+                        let ok=copy_backup_code(hwnd,code.as_str());
+                        set_text(button,if ok{"Đã sao chép"}else{"Thử lại"});
+                        InvalidateRect(button,null(),0);
+                    }
+                }
+                return 1;
+            }
             let (choices,safe)=dialog_choices(st.flags);
             if id==IDCANCEL{EndDialog(hwnd,safe as isize);return 1;}
             if choices.iter().any(|(i,_)|*i==id){
@@ -1221,6 +1253,9 @@ unsafe fn themed_message(owner:HWND,body:*const u16,title:*const u16,flags:u32)-
     themed_message_action(owner,body,title,flags,None)
 }
 unsafe fn themed_message_action(owner:HWND,body:*const u16,title:*const u16,flags:u32,action:Option<&str>)->i32{
+    themed_message_with_code(owner,body,title,flags,action,None)
+}
+unsafe fn themed_message_with_code(owner:HWND,body:*const u16,title:*const u16,flags:u32,action:Option<&str>,backup:Option<&str>)->i32{
     let (_,safe)=dialog_choices(flags);
     if MODAL.with(|m|m.replace(true)){return safe;}
     struct ModalReset;
@@ -1231,7 +1266,7 @@ unsafe fn themed_message_action(owner:HWND,body:*const u16,title:*const u16,flag
         if p.is_null(){return vec![0];}
         let mut n=0usize;while *p.add(n)!=0{n+=1;}std::slice::from_raw_parts(p,n+1).to_vec()
     }
-    let title_text=copy_wide(title);let mut st=DialogState{body:Zeroizing::new(copy_wide(body)),title:String::from_utf16_lossy(&title_text[..title_text.len().saturating_sub(1)]),action:action.map(str::to_owned),flags,font:null_mut(),brush:null_mut(),initialized:false,scroll_body:false};
+    let title_text=copy_wide(title);let mut st=DialogState{backup:backup.map(|code|Zeroizing::new(code.to_owned())),body:Zeroizing::new(copy_wide(body)),title:String::from_utf16_lossy(&title_text[..title_text.len().saturating_sub(1)]),action:action.map(str::to_owned),flags,font:null_mut(),brush:null_mut(),initialized:false,scroll_body:false};
     let title_words=wide("FileLock");
     // Standard DLGTEMPLATE: DWORD style/exstyle, WORD item count,
     // signed DLU geometry, no menu, default dialog class, title string.
