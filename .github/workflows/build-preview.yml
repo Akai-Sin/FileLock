@@ -16,6 +16,25 @@ on:
 permissions:
   contents: read
 jobs:
+  audit:
+    name: Audit locked Rust dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check locked resolution and scan RustSec advisories
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s Cargo.lock
+          sha256sum Cargo.lock
+          cd "$RUNNER_TEMP"
+          cargo install cargo-audit --version '=0.23.0' --locked --root "$RUNNER_TEMP/audit-tools"
+          export PATH="$RUNNER_TEMP/audit-tools/bin:$PATH"
+          cargo audit --version
+          cargo audit --file "$GITHUB_WORKSPACE/Cargo.lock"
   build:
     runs-on: windows-2022
     timeout-minutes: 90
@@ -65,9 +84,7 @@ jobs:
           where perl.exe || exit /b 1
           where nasm.exe || exit /b 1
           set "RUSTFLAGS=-C target-feature=+crt-static"
-          if not exist Cargo.lock (
-            cargo +stable generate-lockfile || exit /b 1
-          )
+          if not exist Cargo.lock exit /b 1
           cargo +stable build --release --locked --target x86_64-pc-windows-msvc --bin FileLock || exit /b 1
           mkdir dist || exit /b 1
           copy /b target\x86_64-pc-windows-msvc\release\FileLock.exe dist\FileLock.exe || exit /b 1
@@ -172,7 +189,7 @@ jobs:
           cargo +stable test --release --locked --target x86_64-pc-windows-msvc --test crypto_benchmark -- --ignored --nocapture --test-threads=1 || exit /b 1
   publish:
     if: inputs.publish && github.ref == 'refs/heads/main'
-    needs: build
+    needs: [build, audit]
     runs-on: windows-2022
     permissions:
       contents: write
