@@ -378,7 +378,7 @@ impl App{
         SendMessageW(h,EM_SETMARGINS,3,0);
         a.log_font=log_font(scale(hwnd));if !a.log_font.is_null(){SendMessageW(h,WM_SETFONT,a.log_font as usize,0);}
         let bar=child(hwnd,"FileLockLogBar","",0,LOG_BAR);a.add(LOG_BAR,bar);
-        for (id,t,enabled) in [(OPEN,"↗  MỞ THƯ MỤC",true),(LOCK,if FINALIZE{"🔒  KHÓA THƯ MỤC"}else{"🔒  TẠO BẢN MÃ HÓA"},true),(REFRESH,"↻  LÀM MỚI TRẠNG THÁI",true),(CLEAR,"Xóa nhật ký",true),(BROWSE,"DUYỆT",true),(CHANGE,"ĐỔI MẬT KHẨU",true),(FORGET,"XÓA ĐÃ LƯU",true),(SHOW,"HIỆN",true),(UNLOCK,if FINALIZE{"▣  MỞ KHÓA FILELOCK"}else{"▣  KHÔI PHỤC BẢN SAO"},true),(BROWSE_PROFILE,"DUYỆT",true),(BROWSE_CHROME,"DUYỆT",true),(CACHE,"DỌN CACHE",true),(LAUNCH,"▶  MỞ CHROME PROFILE",true)]{a.buttons.push(MainCanvasButton::new(id,t,enabled));}
+        for (id,t,enabled) in [(OPEN,"📂  MỞ THƯ MỤC",true),(LOCK,if FINALIZE{"🔒  KHÓA THƯ MỤC"}else{"🔒  TẠO BẢN MÃ HÓA"},true),(REFRESH,"↻  LÀM MỚI TRẠNG THÁI",true),(CLEAR,"Xóa nhật ký",true),(BROWSE,"DUYỆT",true),(CHANGE,"ĐỔI MẬT KHẨU",true),(FORGET,"XÓA ĐÃ LƯU",true),(SHOW,"HIỆN",true),(UNLOCK,if FINALIZE{"▣  MỞ KHÓA FILELOCK"}else{"▣  KHÔI PHỤC BẢN SAO"},true),(BROWSE_PROFILE,"DUYỆT",true),(BROWSE_CHROME,"DUYỆT",true),(CACHE,"DỌN CACHE",true),(LAUNCH,"▶  MỞ CHROME PROFILE",true)]{a.buttons.push(MainCanvasButton::new(id,t,enabled));}
         a.buttons.push(MainCanvasButton::new(AUTO,"Tự mở Chrome Profile sau khi mở khóa",FINALIZE));
         a.log(if FINALIZE{"Giao diện đã sẵn sàng. Chọn thư mục và bắt đầu."}else{"Rust preview: tạo bản mã hóa và khôi phục bản sao; không xóa thư mục gốc hoặc tệp .lock."});
         if restore_ui{
@@ -884,10 +884,34 @@ fn lock_ink(x:f32,y:f32)->bool{
     let hole=dx*dx+(y-10.5)*(y-10.5)<=2.25 || (dx<=0.85 && (10.5..=13.5).contains(&y));
     shackle || (body && !hole)
 }
-unsafe fn draw_lock_mark(dc:HDC,r:RECT,left:i32,top:i32,n:i32,colors:(u32,u32,u32)){
+#[derive(Clone,Copy)]
+enum ButtonMark { Lock, Folder }
+
+fn marked_caption(text:&[u16])->Option<(ButtonMark,&[u16])>{
+    if let Some(label)=lock_caption(text){return Some((ButtonMark::Lock,label));}
+    text.strip_prefix(&[0xd83d,0xdcc2,32,32]).map(|label|(ButtonMark::Folder,label))
+}
+
+// A raised tab and a slanted front flap, separated by a transparent seam.
+fn folder_ink(x:f32,y:f32)->bool{
+    let top=2.0+(x-5.5).clamp(0.0,1.75);
+    let back=(1.0..=14.0).contains(&x) && y>=top && y<=5.5;
+    let spine=(1.0..=2.5).contains(&x) && (5.5..=13.5).contains(&y);
+    let shift=(14.0-y)*0.25;
+    let flap=(6.75..=14.0).contains(&y) && x>=1.5+shift && x<=14.0+shift;
+    back || spine || flap
+}
+unsafe fn draw_button_mark(mark:ButtonMark,dc:HDC,r:RECT,left:i32,top:i32,n:i32,colors:(u32,u32,u32)){
     // Cache coverage across animation frames, not the button's hover/disabled colors.
-    thread_local!{static MASK:RefCell<(i32,Vec<u8>)>=RefCell::new((0,Vec::new()));}
-    MASK.with(|cache|{
+    thread_local!{
+        static LOCK_MASK:RefCell<(i32,Vec<u8>)>=RefCell::new((0,Vec::new()));
+        static FOLDER_MASK:RefCell<(i32,Vec<u8>)>=RefCell::new((0,Vec::new()));
+    }
+    let (cache_key,ink):(_,fn(f32,f32)->bool)=match mark{
+        ButtonMark::Lock=>(&LOCK_MASK,lock_ink),
+        ButtonMark::Folder=>(&FOLDER_MASK,folder_ink),
+    };
+    cache_key.with(|cache|{
         let mut mask=cache.borrow_mut();
         if mask.0!=n{
             let step=4.0/n as f32;
@@ -895,7 +919,7 @@ unsafe fn draw_lock_mark(dc:HDC,r:RECT,left:i32,top:i32,n:i32,colors:(u32,u32,u3
             for y in 0..n{for x in 0..n{
                 let mut count=0u8;
                 for j in 0..4{for i in 0..4{
-                    count+=lock_ink(((4*x+i) as f32+0.5)*step,((4*y+j) as f32+0.5)*step) as u8;
+                    count+=ink(((4*x+i) as f32+0.5)*step,((4*y+j) as f32+0.5)*step) as u8;
                 }}
                 coverage.push(count);
             }}
@@ -916,13 +940,13 @@ unsafe fn paint_canvas_button(dc:HDC,r:RECT,text:&[u16],f:HFONT,colors:(u32,u32,
     SetBkMode(dc,TRANSPARENT as i32);SetTextColor(dc,rgb(colors.2));
     let mut t=canvas_button_text(text,focus);
     let flags=DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX;
-    if let Some(label)=lock_caption(&t){
+    if let Some((mark,label))=marked_caption(&t){
         let mut measured:SIZE=std::mem::zeroed();
         GetTextExtentPoint32W(dc,label.as_ptr(),label.len() as i32,&mut measured);
         let icon=measured.cy.clamp(12,96).min((r.bottom-r.top).max(1));
         let gap=(icon*3/8).max(3);
         let left=r.left+((r.right-r.left-measured.cx-icon-gap)/2).max(0);
-        draw_lock_mark(dc,r,left,r.top+(r.bottom-r.top-icon)/2,icon,colors);
+        draw_button_mark(mark,dc,r,left,r.top+(r.bottom-r.top-icon)/2,icon,colors);
         rr.left=left+icon+gap;
         DrawTextW(dc,label.as_ptr() as *mut u16,label.len() as i32,&mut rr,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
     }else{DrawTextW(dc,t.as_mut_ptr(),t.len()as i32,&mut rr,flags);}
@@ -1007,6 +1031,15 @@ unsafe extern "system" fn log_bar_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRE
     }DefWindowProcW(hwnd,msg,w,l)
 }
 #[cfg(test)]mod scroll_tests{use super::*;
+    #[test]fn open_folder_mark_has_tab_seam_and_flap(){
+        let text:Vec<u16>="📂  MỞ THƯ MỤC".encode_utf16().collect();
+        let (mark,label)=marked_caption(&text).unwrap();
+        assert!(matches!(mark,ButtonMark::Folder));
+        assert_eq!(String::from_utf16(label).unwrap(),"MỞ THƯ MỤC");
+        assert!(folder_ink(3.0,2.5) && !folder_ink(10.0,2.5));
+        assert!(!folder_ink(8.0,6.0) && folder_ink(8.0,9.0));
+        assert!(folder_ink(15.0,7.0) && !folder_ink(15.0,13.0));
+    }
     #[test]fn lock_silhouette_and_keyhole(){
         assert!(lock_ink(8.0,1.5) && lock_ink(4.5,6.0) && lock_ink(11.5,6.0));
         assert!(!lock_ink(8.0,4.0) && !lock_ink(8.0,10.5) && !lock_ink(8.0,13.0));
