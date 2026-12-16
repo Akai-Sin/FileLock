@@ -17,9 +17,9 @@ fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(Some(0)).collect()}
 fn px(v:i32,s:f32)->i32{(v as f32*s).round() as i32}
 unsafe fn get_text(h:HWND)->Vec<u16>{let n=GetWindowTextLengthW(h).max(0) as usize;let mut b=vec![0;n+1];let got=GetWindowTextW(h,b.as_mut_ptr(),b.len() as i32).max(0) as usize;b.truncate(got);b}
 unsafe fn set_text(h:HWND,s:&str){SetWindowTextW(h,wide(s).as_ptr());}
-// Explicitly use the same ASCII asterisk in every native password editor.
+// Use the Unicode bullet (U+2022) in every native password editor.
 // Windows may choose a different default mask depending on the edit theme.
-const PASSWORD_MASK:usize=b'*' as usize;
+const PASSWORD_MASK:usize='•' as usize;
 unsafe fn set_password_visibility(h:HWND,visible:bool){
     let mut start=0u32;let mut end=0u32;
     SendMessageW(h,EM_GETSEL,(&mut start as *mut u32)as usize,(&mut end as *mut u32)as isize);
@@ -102,7 +102,7 @@ mod center_edit_tests{
             let h=CreateWindowExW(0,wide("EDIT").as_ptr(),wide("").as_ptr(),WS_POPUP|ES_PASSWORD as u32|ES_AUTOHSCROLL as u32,0,0,180,30,null_mut(),null_mut(),GetModuleHandleW(null()),null());
             assert!(!h.is_null());
             set_password_visibility(h,false);
-            assert_eq!(SendMessageW(h,EM_GETPASSWORDCHAR,0,0)as usize,PASSWORD_MASK);
+            assert_eq!(SendMessageW(h,EM_GETPASSWORDCHAR,0,0)as usize,0x2022);
             set_text(h,"Synthetic-test");
             SendMessageW(h,EM_SETSEL,2,5);
             let selection=SendMessageW(h,EM_GETSEL,0,0);
@@ -134,7 +134,7 @@ mod center_edit_tests{
     }
     #[test]fn password_copy_payload_does_not_expose_masked_text(){
         let text:Vec<u16>="Synthetic-123".encode_utf16().collect();
-        assert_eq!(&*password_clipboard_payload(&text,2,6,PASSWORD_MASK as u16),&[42,42,42,42,0]);
+        assert_eq!(&*password_clipboard_payload(&text,2,6,PASSWORD_MASK as u16),&[0x2022,0x2022,0x2022,0x2022,0]);
         assert_eq!(&*password_clipboard_payload(&text,2,6,0),&[110,116,104,101,0]);
         assert_eq!(&*password_clipboard_payload(&text,13,13,0),&[0]);
     }
@@ -193,11 +193,11 @@ mod center_edit_tests{
             set_password_visibility(h,false);
             set_text(h,"Synthetic-123");SendMessageW(h,EM_SETSEL,2,6);
             SendMessageW(h,WM_COPY,0,0);
-            assert_eq!(clipboard_text(h),vec![42u16;4]);
+            assert_eq!(clipboard_text(h),vec![0x2022u16;4]);
             assert_eq!(get_text(h),"Synthetic-123".encode_utf16().collect::<Vec<_>>());
             // A masked cut removes only the selection and copies mask glyphs.
             SendMessageW(h,WM_CUT,0,0);
-            assert_eq!(clipboard_text(h),vec![42u16;4]);
+            assert_eq!(clipboard_text(h),vec![0x2022u16;4]);
             assert_eq!(get_text(h),"Sytic-123".encode_utf16().collect::<Vec<_>>());
             assert_eq!(SendMessageW(h,EM_GETPASSWORDCHAR,0,0)as usize,PASSWORD_MASK);
             // Visible Unicode text can be copied, then pasted while masked.
