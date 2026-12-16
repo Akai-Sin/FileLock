@@ -138,6 +138,84 @@ mod center_edit_tests{
         assert_eq!(&*password_clipboard_payload(&text,2,6,0),&[110,116,104,101,0]);
         assert_eq!(&*password_clipboard_payload(&text,13,13,0),&[0]);
     }
+    // Uses a disposable hosted Windows runner's real clipboard. Never run
+    // implicitly on a developer's desktop (including a self-hosted runner).
+    #[test]
+    #[ignore = "requires a disposable hosted Windows clipboard"]
+    fn password_clipboard_roundtrip_on_ci(){
+        use windows_sys::Win32::System::{DataExchange::{GetClipboardData,GetClipboardOwner},Memory::GlobalSize};
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(),Ok("true"));
+        assert_eq!(std::env::var("RUNNER_ENVIRONMENT").as_deref(),Ok("github-hosted"));
+        unsafe fn open_with_retry(h:HWND)->bool{
+            for _ in 0..50{
+                if OpenClipboard(h)!=0{return true;}
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            false
+        }
+        struct TestEditor(HWND);
+        impl Drop for TestEditor{
+            fn drop(&mut self){unsafe{
+                // Do not clear clipboard data owned by another application.
+                if open_with_retry(self.0){
+                    if GetClipboardOwner()==self.0{EmptyClipboard();}
+                    CloseClipboard();
+                }
+                set_text(self.0,"");SendMessageW(self.0,EM_EMPTYUNDOBUFFER,0,0);
+                DestroyWindow(self.0);
+            }}
+        }
+        unsafe fn clipboard_text(h:HWND)->Vec<u16>{
+            assert!(open_with_retry(h),"Cannot open hosted test clipboard");
+            let owner=GetClipboardOwner();
+            let data=GetClipboardData(13);
+            let mut result=None;
+            if !data.is_null(){
+                let units=GlobalSize(data)/std::mem::size_of::<u16>();
+                let ptr=GlobalLock(data)as *const u16;
+                if !ptr.is_null(){
+                    let text=std::slice::from_raw_parts(ptr,units.min(2048));
+                    if let Some(end)=text.iter().position(|&x|x==0){
+                        result=Some(text[..end].to_vec());
+                    }
+                    GlobalUnlock(data);
+                }
+            }
+            CloseClipboard();
+            assert_eq!(owner,h,"Clipboard is not owned by the test editor");
+            result.expect("Missing Unicode clipboard text")
+        }
+        unsafe{
+            let h=CreateWindowExW(0,wide("EDIT").as_ptr(),wide("").as_ptr(),WS_POPUP|ES_PASSWORD as u32|ES_AUTOHSCROLL as u32,0,0,180,30,null_mut(),null_mut(),GetModuleHandleW(null()),null());
+            assert!(!h.is_null());
+            let _cleanup=TestEditor(h);
+            init_flat_edit(h,true);
+            set_password_visibility(h,false);
+            set_text(h,"Synthetic-123");SendMessageW(h,EM_SETSEL,2,6);
+            SendMessageW(h,WM_COPY,0,0);
+            assert_eq!(clipboard_text(h),vec![42u16;4]);
+            assert_eq!(get_text(h),"Synthetic-123".encode_utf16().collect::<Vec<_>>());
+            // A masked cut removes only the selection and copies mask glyphs.
+            SendMessageW(h,WM_CUT,0,0);
+            assert_eq!(clipboard_text(h),vec![42u16;4]);
+            assert_eq!(get_text(h),"Sytic-123".encode_utf16().collect::<Vec<_>>());
+            assert_eq!(SendMessageW(h,EM_GETPASSWORDCHAR,0,0)as usize,PASSWORD_MASK);
+            // Visible Unicode text can be copied, then pasted while masked.
+            set_password_visibility(h,true);set_text(h,"Aé日Z");
+            SendMessageW(h,EM_SETSEL,1,3);SendMessageW(h,WM_COPY,0,0);
+            assert_eq!(clipboard_text(h),"é日".encode_utf16().collect::<Vec<_>>());
+            set_password_visibility(h,false);set_text(h,"Replace-me");
+            SendMessageW(h,WM_CHAR,1,0);SendMessageW(h,WM_PASTE,0,0);
+            // The control character following handled Ctrl+V must not paste twice.
+            SendMessageW(h,WM_CHAR,22,0);
+            assert_eq!(get_text(h),"é日".encode_utf16().collect::<Vec<_>>());
+            assert_eq!(SendMessageW(h,EM_GETPASSWORDCHAR,0,0)as usize,PASSWORD_MASK);
+            set_password_visibility(h,true);SendMessageW(h,WM_CHAR,1,0);
+            SendMessageW(h,WM_CUT,0,0);SendMessageW(h,WM_CHAR,24,0);
+            assert!(get_text(h).is_empty());
+            assert_eq!(clipboard_text(h),"é日".encode_utf16().collect::<Vec<_>>());
+        }
+    }
     #[test]fn vertical_padding_is_balanced(){
         assert_eq!(centered_insets(37,20),(8,9));
         assert_eq!(centered_insets(36,20),(8,8));

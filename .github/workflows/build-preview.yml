@@ -130,6 +130,8 @@ jobs:
           rem Use the same optimized profile as the shipped application.
           rem Run every test binary even when one group fails.
           cargo +stable test --release --locked --no-fail-fast --target x86_64-pc-windows-msvc -- --test-threads=1 || exit /b 1
+          rem Test real clipboard copy/cut/paste only on this disposable hosted runner.
+          cargo +stable test --release --locked --target x86_64-pc-windows-msvc --bin FileLock window::center_edit_tests::password_clipboard_roundtrip_on_ci -- --ignored --exact --test-threads=1 || exit /b 1
           rem Also compile the non-destructive fallback.
           cargo +stable check --locked --target x86_64-pc-windows-msvc --no-default-features || exit /b 1
       - name: Benchmark complete filesystem transaction
