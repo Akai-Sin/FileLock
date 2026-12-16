@@ -378,7 +378,7 @@ impl App{
         SendMessageW(h,EM_SETMARGINS,3,((px(9,scale(hwnd))as isize)<<16)|px(9,scale(hwnd))as isize);
         a.log_font=log_font(scale(hwnd));if !a.log_font.is_null(){SendMessageW(h,WM_SETFONT,a.log_font as usize,0);}
         let bar=child(hwnd,"FileLockLogBar","",0,LOG_BAR);a.add(LOG_BAR,bar);
-        for (id,t,enabled) in [(OPEN,"↗  MỞ THƯ MỤC",true),(LOCK,if FINALIZE{"−  KHÓA THƯ MỤC"}else{"−  TẠO BẢN MÃ HÓA"},true),(REFRESH,"↻  LÀM MỚI TRẠNG THÁI",true),(CLEAR,"Xóa nhật ký",true),(BROWSE,"DUYỆT",true),(CHANGE,"ĐỔI MẬT KHẨU",true),(FORGET,"XÓA ĐÃ LƯU",true),(SHOW,"HIỆN",true),(UNLOCK,if FINALIZE{"▣  MỞ KHÓA FILELOCK"}else{"▣  KHÔI PHỤC BẢN SAO"},true),(BROWSE_PROFILE,"DUYỆT",true),(BROWSE_CHROME,"DUYỆT",true),(CACHE,"DỌN CACHE",true),(LAUNCH,"▶  MỞ CHROME PROFILE",true)]{a.buttons.push(MainCanvasButton::new(id,t,enabled));}
+        for (id,t,enabled) in [(OPEN,"↗  MỞ THƯ MỤC",true),(LOCK,if FINALIZE{"🔒  KHÓA THƯ MỤC"}else{"🔒  TẠO BẢN MÃ HÓA"},true),(REFRESH,"↻  LÀM MỚI TRẠNG THÁI",true),(CLEAR,"Xóa nhật ký",true),(BROWSE,"DUYỆT",true),(CHANGE,"ĐỔI MẬT KHẨU",true),(FORGET,"XÓA ĐÃ LƯU",true),(SHOW,"HIỆN",true),(UNLOCK,if FINALIZE{"▣  MỞ KHÓA FILELOCK"}else{"▣  KHÔI PHỤC BẢN SAO"},true),(BROWSE_PROFILE,"DUYỆT",true),(BROWSE_CHROME,"DUYỆT",true),(CACHE,"DỌN CACHE",true),(LAUNCH,"▶  MỞ CHROME PROFILE",true)]{a.buttons.push(MainCanvasButton::new(id,t,enabled));}
         a.buttons.push(MainCanvasButton::new(AUTO,"Tự mở Chrome Profile sau khi mở khóa",FINALIZE));
         a.log(if FINALIZE{"Giao diện đã sẵn sàng. Chọn thư mục và bắt đầu."}else{"Rust preview: tạo bản mã hóa và khôi phục bản sao; không xóa thư mục gốc hoặc tệp .lock."});
         if restore_ui{
@@ -473,7 +473,7 @@ impl App{
             None=>("Chưa kiểm tra mật khẩu lưu".into(),ORANGE)
         };
         let resume_lock=FINALIZE&&locked&&conflict&&(!recovery||(!opened&&journal));
-        self.button_text(LOCK,if orphan_candidate{"−  THỬ LẠI KHÓA"}else if resume_lock{"−  TIẾP TỤC KHÓA"}else if FINALIZE{"−  KHÓA THƯ MỤC"}else{"−  TẠO BẢN MÃ HÓA"});
+        self.button_text(LOCK,if orphan_candidate{"🔒  THỬ LẠI KHÓA"}else if resume_lock{"🔒  TIẾP TỤC KHÓA"}else if FINALIZE{"🔒  KHÓA THƯ MỤC"}else{"🔒  TẠO BẢN MÃ HÓA"});
         self.button_text(UNLOCK,if orphan_candidate{"▣  XỬ LÝ JOURNAL"}else if locked&&conflict{"▣  KHÔI PHỤC GIAO DỊCH"}else if FINALIZE{"▣  MỞ KHÓA FILELOCK"}else{"▣  KHÔI PHỤC BẢN SAO"});
         let busy=self.busy;
         for &(id,h) in &self.controls{EnableWindow(h,(!busy||id==ID_LOG||id==LOG_BAR)as i32);}
@@ -814,21 +814,16 @@ unsafe fn font(size:i32,bold:bool,s:f32)->HFONT{CreateFontW(-px(size,s),0,0,0,if
 unsafe fn log_font(s:f32)->HFONT{CreateFontW(-px(12,s),0,0,0,400,0,0,0,DEFAULT_CHARSET as u32,0,0,CLEARTYPE_QUALITY as u32,0,wide("Consolas").as_ptr())}
 unsafe fn draw_label(dc:HDC,b:Rect,txt:&str,f:HFONT,color:u32){let old=SelectObject(dc,f);SetBkMode(dc,TRANSPARENT as i32);SetTextColor(dc,rgb(color));let mut r=RECT{left:b.x,top:b.y,right:b.x+b.w,bottom:b.y+b.h};let t=wide(txt);DrawTextW(dc,t.as_ptr() as *mut u16,t.len() as i32-1,&mut r,DT_LEFT|DT_WORDBREAK|DT_NOPREFIX);SelectObject(dc,old);}
 // Match legacy CanvasButton: flat opaque horizontal gradient, centered bold
-// text, hover palette, muted disabled state and first-character focus underline.
+// text, hover palette, muted disabled state; keyboard focus does not alter the caption.
 // Keep native BUTTON input semantics (keyboard, accessibility and safe dialog
 // activation); only the visual surface is custom, with no system focus box.
 fn canvas_button_colors(base:u32,hot:u32,fg:u32,disabled:bool,hover:bool)->(u32,u32,u32){
     let c=if disabled{blend(RAISED,base,0.15)}else if hover{hot}else{base};
     (blend(c,WHITE,0.07),blend(c,BG,0.15),if disabled{MUTED}else{fg})
 }
-fn canvas_button_text(text:&[u16],focus:bool)->Vec<u16>{
-    if !focus{return text.to_vec();}
-    // DrawText prefix syntax underlines the first character, just like
-    // Tk Canvas underline=0. Escape all literal ampersands.
-    let mut out=Vec::with_capacity(text.len()+2);
-    if !text.is_empty(){out.push(b'&' as u16);}
-    for &ch in text{if ch==b'&' as u16{out.push(ch);}out.push(ch);}
-    out
+fn canvas_button_text(text:&[u16],_focus:bool)->Vec<u16>{text.to_vec()}
+fn lock_caption(text:&[u16])->Option<&[u16]>{
+    text.strip_prefix(&[0xd83d,0xdd12,32,32])
 }
 thread_local!{static CANVAS_HOVER:std::cell::Cell<HWND>=const{std::cell::Cell::new(null_mut())};}
 unsafe fn canvas_button_hover(h:HWND)->bool{
@@ -880,8 +875,28 @@ unsafe fn paint_canvas_button(dc:HDC,r:RECT,text:&[u16],f:HFONT,colors:(u32,u32,
     let mut rr=r;let old=SelectObject(dc,f);
     SetBkMode(dc,TRANSPARENT as i32);SetTextColor(dc,rgb(colors.2));
     let mut t=canvas_button_text(text,focus);
-    let flags=DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|if focus{0}else{DT_NOPREFIX};
-    DrawTextW(dc,t.as_mut_ptr(),t.len()as i32,&mut rr,flags);
+    let flags=DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX;
+    if let Some(label)=lock_caption(&t){
+        let mut measured:SIZE=std::mem::zeroed();
+        GetTextExtentPoint32W(dc,label.as_ptr(),label.len() as i32,&mut measured);
+        let icon=(measured.cy*3/4).max(9);let gap=(icon/2).max(3);
+        let left=r.left+((r.right-r.left-measured.cx-icon-gap)/2).max(0);
+        let y=r.top+(r.bottom-r.top-icon)/2;
+        let pen=CreatePen(PS_SOLID,(icon/7).max(1),rgb(colors.2));
+        if !pen.is_null(){
+            let previous=SelectObject(dc,pen);
+            MoveToEx(dc,left+icon/4,y+icon/2,null_mut());
+            LineTo(dc,left+icon/4,y+icon/4);
+            LineTo(dc,left+icon/3,y+1);
+            LineTo(dc,left+icon*2/3,y+1);
+            LineTo(dc,left+icon*3/4,y+icon/4);
+            LineTo(dc,left+icon*3/4,y+icon/2);
+            SelectObject(dc,previous);DeleteObject(pen);
+        }
+        fill(dc,Rect::new(left,y+icon/2,icon,icon-icon/2),colors.2);
+        rr.left=left+icon+gap;
+        DrawTextW(dc,label.as_ptr() as *mut u16,label.len() as i32,&mut rr,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+    }else{DrawTextW(dc,t.as_mut_ptr(),t.len()as i32,&mut rr,flags);}
     SelectObject(dc,old);
 }
 unsafe fn draw_canvas_button(d:&DRAWITEMSTRUCT,base:u32,hot:u32,fg:u32){
@@ -914,7 +929,7 @@ unsafe fn paint_main_checkbox(dc:HDC,r:RECT,sc:f32,disabled:bool,checked:bool,te
     if checked{let pen=CreatePen(PS_SOLID,px(2,sc).max(1),rgb(if disabled{SOFT}else{WHITE}));if !pen.is_null(){let old=SelectObject(dc,pen);MoveToEx(dc,x+px(3,sc),y+px(6,sc),null_mut());LineTo(dc,x+px(5,sc),y+px(9,sc));LineTo(dc,x+px(10,sc),y+px(3,sc));SelectObject(dc,old);DeleteObject(pen);}}
     let old=SelectObject(dc,font);SetBkMode(dc,TRANSPARENT as i32);SetTextColor(dc,rgb(if disabled{SOFT}else{WHITE}));
     let mut rr=RECT{left:x+sz+px(5,sc),top:r.top,right:r.right,bottom:r.bottom};let mut t=canvas_button_text(text,focus);
-    DrawTextW(dc,t.as_mut_ptr(),t.len()as i32,&mut rr,DT_LEFT|DT_VCENTER|DT_SINGLELINE|if focus{0}else{DT_NOPREFIX});SelectObject(dc,old);
+    DrawTextW(dc,t.as_mut_ptr(),t.len()as i32,&mut rr,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);SelectObject(dc,old);
 }
 // Original Python log has a thumb-only 15px scrollbar, separate from the
 // text control. Keep native EDIT wrapping/selection and synchronize lines.
@@ -935,14 +950,15 @@ unsafe extern "system" fn log_bar_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRE
     match msg{
         WM_ERASEBKGND=>return 1,
         WM_PAINT=>{let mut ps:PAINTSTRUCT=std::mem::zeroed();let dc=BeginPaint(hwnd,&mut ps);let mut r:RECT=std::mem::zeroed();GetClientRect(hwnd,&mut r);let(first,total,page)=log_metrics(log);let(y,size)=thumb(r.bottom,first,total,page);
-            fill(dc,Rect::new(0,0,r.right,r.bottom),FIELD);let c=if GetCapture()==hwnd{ACCENT}else{RAISED};fill(dc,Rect::new(1,y,(r.right-2).max(1),size),c);EndPaint(hwnd,&ps);return 0;},
+            fill(dc,Rect::new(0,0,r.right,r.bottom),FIELD);let mut cursor:POINT=std::mem::zeroed();let hover=GetCursorPos(&mut cursor)!=0&&WindowFromPoint(cursor)==hwnd&&ScreenToClient(hwnd,&mut cursor)!=0&&cursor.y>=y&&cursor.y<y+size;let c=if GetCapture()==hwnd{ACCENT}else if hover{BORDER}else{RAISED};fill(dc,Rect::new(0,y,r.right.max(1),size),c);EndPaint(hwnd,&ps);return 0;},
         WM_LBUTTONDOWN|WM_MOUSEMOVE=>{
-            if msg==WM_MOUSEMOVE&&GetCapture()!=hwnd{return 0;}
+            if msg==WM_MOUSEMOVE&&GetCapture()!=hwnd{let mut track=TRACKMOUSEEVENT{cbSize:std::mem::size_of::<TRACKMOUSEEVENT>()as u32,dwFlags:TME_LEAVE,hwndTrack:hwnd,dwHoverTime:0};TrackMouseEvent(&mut track);InvalidateRect(hwnd,null(),0);return 0;}
             let mut r:RECT=std::mem::zeroed();GetClientRect(hwnd,&mut r);let(first,total,page)=log_metrics(log);let(y,size)=thumb(r.bottom,first,total,page);let pos=((l>>16)as i16)as i32;
             if msg==WM_LBUTTONDOWN{let offset=if pos>=y&&pos<y+size{pos-y}else{size/2};SetWindowLongPtrW(hwnd,GWLP_USERDATA,(offset+1)as isize);SetCapture(hwnd);}
             let offset=(GetWindowLongPtrW(hwnd,GWLP_USERDATA)as i32-1).max(0);let track=(r.bottom-size).max(1);let target=((pos-offset).clamp(0,track)as i64*(total-page).max(0)as i64/track as i64)as i32;
             SendMessageW(log,EM_LINESCROLL,0,(target-first)as isize);InvalidateRect(hwnd,null(),0);return 0;
         },
+        WM_MOUSELEAVE=>{InvalidateRect(hwnd,null(),0);return 0;},
         WM_LBUTTONUP=>{if GetCapture()==hwnd{ReleaseCapture();}InvalidateRect(hwnd,null(),0);return 0;},
         WM_CAPTURECHANGED=>{SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);InvalidateRect(hwnd,null(),0);return 0;},
         WM_MOUSEWHEEL=>{SendMessageW(log,msg,w,l);InvalidateRect(hwnd,null(),0);return 0;},
@@ -1535,11 +1551,12 @@ mod paint_regression_tests{
         assert_eq!(disabled,canvas_button_colors(GREEN,GREEN_HOVER,BG,true,false));
         assert_eq!(disabled.2,MUTED);
     }
-    #[test]fn canvas_button_focus_underlines_without_a_box(){
+    #[test]fn canvas_button_focus_preserves_literal_caption(){
         let t:Vec<u16>="MỞ & XEM".encode_utf16().collect();
         assert_eq!(canvas_button_text(&t,false),t);
-        assert_eq!(String::from_utf16(&canvas_button_text(&t,true)).unwrap(),"&MỞ && XEM");
+        assert_eq!(String::from_utf16(&canvas_button_text(&t,true)).unwrap(),"MỞ & XEM");
         assert!(canvas_button_text(&[],true).is_empty());
+        let lock:Vec<u16>="🔒  KHÓA THƯ MỤC".encode_utf16().collect();assert_eq!(String::from_utf16(lock_caption(&lock).unwrap()).unwrap(),"KHÓA THƯ MỤC");assert!(lock_caption(&t).is_none());
     }
     #[test]fn colors_do_not_depend_on_app_borrow(){
         unsafe{
