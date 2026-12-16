@@ -1,6 +1,7 @@
 use filelock::crypto::{authenticate,encode_tar,HEADER,BLOCK,MAGIC};
 use std::io::Cursor;
-const PASS:&[u8]="Fixture-mật-khẩu-2026".as_bytes();
+mod support;
+const PASS:&[u8]=support::PASSWORD;
 fn encrypted(input:&[u8])->Vec<u8>{let mut out=vec![];encode_tar(&mut Cursor::new(input),&mut out,PASS).unwrap();out}
 fn verify(b:&[u8])->bool{authenticate(&mut Cursor::new(b),PASS).is_ok()}
 #[test]fn new_container_roundtrip(){let data=b"Rust-native .lock";let b=encrypted(data);assert_eq!(&b[..10],MAGIC);let v=authenticate(&mut Cursor::new(b),PASS).unwrap();assert_eq!(v.plaintext_bytes,data.len()as u64);assert_eq!(v.tar_sha256,openssl::sha::sha256(data));}
@@ -21,7 +22,7 @@ fn verify(b:&[u8])->bool{authenticate(&mut Cursor::new(b),PASS).is_ok()}
     let mut duplicated=b[..HEADER].to_vec();duplicated.extend_from_slice(first);duplicated.extend_from_slice(first);duplicated.extend_from_slice(end);assert!(!verify(&duplicated));
 }
 #[test]fn cross_archive_splice(){let a=encrypted(b"same-size");let b=encrypted(b"same-size");assert_ne!(&a[10..HEADER],&b[10..HEADER]);let mut c=a[..HEADER].to_vec();c.extend_from_slice(&b[HEADER..]);assert!(!verify(&c));}
-#[test]fn accepts_original_python_format(){let b=include_bytes!("fixtures/python-v1.lock");let tar=include_bytes!("fixtures/python-v1.tar");let v=authenticate(&mut Cursor::new(b),PASS).unwrap();assert_eq!(v.plaintext_bytes,tar.len() as u64);assert_eq!(v.tar_sha256,openssl::sha::sha256(tar));}
+#[test]fn accepts_early_rust_revision(){let tar=support::sample_tar();let b=support::revision_one(&tar);let v=authenticate(&mut Cursor::new(b),PASS).unwrap();assert_eq!(v.plaintext_bytes,tar.len() as u64);assert_eq!(v.tar_sha256,openssl::sha::sha256(&tar));}
 #[test]fn short_password(){assert!(encode_tar(&mut Cursor::new(b"data"),&mut vec![],b"short").is_err());}
 
 #[test]fn reject_previous_rust_revision(){let mut b=vec![0;HEADER+20];b[..10].copy_from_slice(b"FILELOCK\0\x02");assert!(authenticate(&mut Cursor::new(b),PASS).is_err());}

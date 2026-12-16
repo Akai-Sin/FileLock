@@ -21,7 +21,7 @@ pub fn pin_parents(path:&Path)->io::Result<Vec<File>>{
     let mut dirs:Vec<_>=path.ancestors().filter(|p|!p.as_os_str().is_empty()).collect();dirs.reverse();
     dirs.into_iter().map(|p|pin_inner(p,true,false)).collect()
 }
-// Conservative protected-location policy inherited from the Python app.
+// Conservative protected-location policy.
 // This is an accidental-use safeguard, not a privilege/security boundary.
 #[cfg(windows)]
 pub(crate) fn guard_user_data(path:&Path)->io::Result<()>{

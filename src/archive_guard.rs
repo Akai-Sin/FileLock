@@ -34,16 +34,16 @@ impl ArchiveGuard{
 }
 #[cfg(test)]mod tests{use super::*;use std::{fs,io::Cursor};
     fn fixture()->Vec<u8>{
-        let mut out=Vec::new();crypto::encode_tar(&mut Cursor::new(include_bytes!("../tests/fixtures/python-v1.tar")),&mut out,"Fixture-mật-khẩu-2026".as_bytes()).unwrap();out
+        let mut out=Vec::new();crypto::encode_tar(&mut Cursor::new(vec![0x41u8;10240]),&mut out,b"FileLock-test-only-03").unwrap();out
     }
     #[test]fn authenticated_guard_rejects_wrong_password_and_tampering(){
         let mut r=[0;16];openssl::rand::rand_bytes(&mut r).unwrap();
         let p=std::env::temp_dir().join(format!("filelock-verified-{}.lock",r.iter().map(|x|format!("{x:02x}")).collect::<String>()));
         let bytes=fixture();fs::write(&p,&bytes).unwrap();
         assert!(ArchiveGuard::hold_verified(&p,b"wrong password").is_err());
-        {let (_guard,v)=ArchiveGuard::hold_verified(&p,"Fixture-mật-khẩu-2026".as_bytes()).unwrap();assert_eq!(v.plaintext_bytes,10240);assert!(fs::remove_file(&p).is_err());}
+        {let (_guard,v)=ArchiveGuard::hold_verified(&p,b"FileLock-test-only-03").unwrap();assert_eq!(v.plaintext_bytes,10240);assert!(fs::remove_file(&p).is_err());}
         let mut broken=bytes.to_vec();let last=broken.len()-1;broken[last]^=1;fs::write(&p,broken).unwrap();
-        assert!(ArchiveGuard::hold_verified(&p,"Fixture-mật-khẩu-2026".as_bytes()).is_err());fs::remove_file(p).unwrap();
+        assert!(ArchiveGuard::hold_verified(&p,b"FileLock-test-only-03").is_err());fs::remove_file(p).unwrap();
     }
     #[test]fn deny_delete_and_write_until_drop(){let mut r=[0;16];openssl::rand::rand_bytes(&mut r).unwrap();let p=std::env::temp_dir().join(format!("filelock-guard-{}.lock",r.iter().map(|x|format!("{x:02x}")).collect::<String>()));fs::write(&p,fixture()).unwrap();{let _guard=ArchiveGuard::hold(&p).unwrap();assert!(fs::remove_file(&p).is_err());assert!(fs::OpenOptions::new().write(true).open(&p).is_err());assert!(fs::File::open(&p).is_ok());}fs::remove_file(p).unwrap();}
 }

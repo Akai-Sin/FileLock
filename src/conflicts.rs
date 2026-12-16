@@ -1,4 +1,4 @@
-//! On-demand source-file conflict management matching the Python reference.
+//! On-demand source-file conflict management.
 //! No process enumeration on ordinary lock, no forced termination, no
 //! shutdown without explicit consent, no retries after publication.
 use crate::win_fs;

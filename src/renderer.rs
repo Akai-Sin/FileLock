@@ -85,7 +85,7 @@ pub unsafe fn horizontal_gradient(dc:g::HDC,r:Rect,a:u32,b:u32){
     }
 }
 
-// Original Python random.Random(1728) sequence: position, tint, level,
+// Fixed particle initialization sequence: position, tint, level,
 // speed. Keep this as data so Rust does not substitute another RNG.
 const PARTICLES:[(f32,f32,u32,u8,f32);75]=[
 (0.3754560,0.4485728,GREEN,2,0.0065003),(0.2668105,0.2495157,GREEN,4,0.0051311),(0.6837301,0.7080015,GREEN,3,0.0077222),

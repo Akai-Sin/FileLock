@@ -1,4 +1,4 @@
-//! Same current-user, UI-forbidden DPAPI format as FileLock.py. No database
+//! Current-user DPAPI with UI forbidden. No database
 //! writes or automatic migration are performed by these primitives.
 use std::{io, ptr::{null,null_mut}};
 use zeroize::{Zeroize,Zeroizing};

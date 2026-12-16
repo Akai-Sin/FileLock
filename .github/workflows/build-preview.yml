@@ -1,8 +1,8 @@
 name: FileLock Windows preview
 on:
   push:
-    branches: [main, native-setup-validation, python-lock-engine-validation, native-fast-engine-validation, rust-engine-validation]
-    paths: ['.github/workflows/build-preview.yml', 'src/**', 'tests/**', 'installer/**', 'assets/**', 'Cargo.toml', 'Cargo.lock', 'build.rs', 'legacy/**']
+    branches: [main, native-setup-validation, native-fast-engine-validation, rust-engine-validation]
+    paths: ['.github/workflows/build-preview.yml', 'src/**', 'tests/**', 'installer/**', 'assets/**', 'Cargo.toml', 'Cargo.lock', 'build.rs']
   workflow_dispatch:
     inputs:
       publish:

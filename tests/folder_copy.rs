@@ -1,9 +1,10 @@
 #![cfg(windows)]
+mod support;
 use filelock::{folder::{backup,restore_copy},crypto::{authenticate_file,encode_tar}};
 use std::{fs,io::Cursor,path::{Path,PathBuf}};
 const PW:&[u8]="Mật-khẩu-kiểm-thử-2026".as_bytes();
 fn native_fixture()->Vec<u8>{
-    let mut b=Vec::new();encode_tar(&mut Cursor::new(include_bytes!("fixtures/python-v1.tar")),&mut b,"Fixture-mật-khẩu-2026".as_bytes()).unwrap();b
+    let mut b=Vec::new();encode_tar(&mut Cursor::new(support::sample_tar()),&mut b,support::PASSWORD).unwrap();b
 }
 struct Fixture(PathBuf);
 impl Fixture{fn new()->Self{let mut r=[0u8;16];openssl::rand::rand_bytes(&mut r).unwrap();let p=std::env::temp_dir().join(format!("filelock-test-{}",r.iter().map(|x|format!("{x:02x}")).collect::<String>()));fs::create_dir(&p).unwrap();Self(p)}fn path(&self)->&Path{&self.0}}
@@ -14,7 +15,7 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     fs::rename(&src,t.path().join("original")).unwrap();assert!(restore_copy(&archive,b"wrong password").is_err());assert!(!src.exists());
     assert_eq!(restore_copy(&archive,PW).unwrap(),src);assert!(archive.exists());assert_eq!(fs::read(src.join("nhánh").join("dữ liệu.txt")).unwrap(),b"sample");assert_eq!(fs::read(src.join("large.bin")).unwrap(),vec![0xa5;4*1024*1024+27]);assert!(src.join("rỗng").is_dir());assert!(!t.path().join("Thư mục 日本語.lock-journal").exists());
 }
-#[test]fn restore_native_tar_fixture(){let t=Fixture::new();let p=t.path().join("fixture.lock");fs::write(&p,native_fixture()).unwrap();let dest=restore_copy(&p,"Fixture-mật-khẩu-2026".as_bytes()).unwrap();assert!(dest.is_dir());assert!(p.is_file());assert_eq!(fs::read(dest.join("Tiếng Việt.txt")).unwrap().len(),19);assert_eq!(fs::read(dest.join("hello.txt")).unwrap().len(),46);}
+#[test]fn restore_native_tar_fixture(){let t=Fixture::new();let p=t.path().join("fixture.lock");fs::write(&p,native_fixture()).unwrap();let dest=restore_copy(&p,support::PASSWORD).unwrap();assert!(dest.is_dir());assert!(p.is_file());assert_eq!(fs::read(dest.join("Tiếng Việt.txt")).unwrap().len(),19);assert_eq!(fs::read(dest.join("hello.txt")).unwrap().len(),46);}
 #[test]fn refuses_hardlinks(){let t=Fixture::new();let src=t.path().join("folder");fs::create_dir(&src).unwrap();fs::write(src.join("a"),b"sample").unwrap();fs::hard_link(src.join("a"),src.join("b")).unwrap();assert!(backup(&src,PW).is_err());assert!(src.join("a").exists());assert!(!t.path().join("folder.lock").exists());}
 #[test]fn refuses_ads(){let t=Fixture::new();let src=t.path().join("folder");fs::create_dir(&src).unwrap();fs::write(src.join("a"),b"sample").unwrap();let mut stream=src.join("a").into_os_string();stream.push(":extra");let stream=PathBuf::from(stream);fs::write(&stream,b"ads").unwrap();assert!(backup(&src,PW).is_err());assert_eq!(fs::read(&stream).unwrap(),b"ads");}
 #[test]fn rejects_authenticated_traversal(){let t=Fixture::new();let archive=t.path().join("bad.lock");let mut bytes=Vec::new();{let mut builder=tar::Builder::new(&mut bytes);let mut h=tar::Header::new_gnu();h.set_size(3);h.set_mode(0o600);h.set_entry_type(tar::EntryType::Regular);builder.append_pax_extensions([("path",b"../escape.txt".as_slice())]).unwrap();builder.append_data(&mut h,"entry",&b"bad"[..]).unwrap();builder.finish().unwrap();}let mut out=fs::File::create(&archive).unwrap();encode_tar(&mut Cursor::new(bytes),&mut out,PW).unwrap();drop(out);assert!(restore_copy(&archive,PW).is_err());assert!(archive.is_file());assert!(!t.path().join("escape.txt").exists());assert!(!t.path().join("bad").exists());assert!(t.path().join("bad.lock-journal").is_file());}
@@ -45,7 +46,7 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     fs::write(&archive,native_fixture()).unwrap();
     let dest=archive.with_extension("");let marker=t.path().join("legacy.lock-journal");
     let body=format!("FileLock-Rust journal\naction=restore-copy\nfolder={:?}\narchive={:?}\nstage={:?}\n",dest.as_os_str(),archive.as_os_str(),t.path().join("not-followed").as_os_str());
-    let pw="Fixture-mật-khẩu-2026".as_bytes();
+    let pw=support::PASSWORD;
     fs::write(&marker,&body).unwrap();
     assert!(reconcile_completed(&archive,pw).is_err());assert!(marker.exists());assert!(archive.exists());assert!(!dest.exists());
     fs::remove_file(&marker).unwrap();restore_copy(&archive,pw).unwrap();
@@ -62,7 +63,7 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     let body=format!("FileLock-Rust journal\naction=restore-copy\nfolder={:?}\narchive={:?}\nstage={:?}\n",dest.as_os_str(),archive.as_os_str(),stage.as_os_str());
     fs::write(&marker,&body).unwrap();
     assert!(restore_copy(&archive,b"wrong password").is_err());assert_eq!(fs::read_to_string(&marker).unwrap(),body);
-    let pw="Fixture-mật-khẩu-2026".as_bytes();
+    let pw=support::PASSWORD;
     assert_eq!(restore_copy(&archive,pw).unwrap(),dest);
     assert!(!marker.exists());assert!(archive.exists());assert_eq!(fs::read(stage.join("partial")).unwrap(),b"keep");
     let histories:Vec<_>=fs::read_dir(t.path()).unwrap().filter_map(Result::ok).filter(|e|e.file_name().to_string_lossy().starts_with(".lock-journal-history-")).collect();
@@ -74,7 +75,7 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     let dest=archive.with_extension("");let marker=t.path().join("retry.lock-journal");
     let body=format!("FileLock-Rust journal\naction=backup-copy\nfolder={:?}\narchive={:?}\nstage={:?}\n",dest.as_os_str(),archive.as_os_str(),t.path().join("ignored").as_os_str());
     fs::write(&marker,&body).unwrap();
-    let pw="Fixture-mật-khẩu-2026".as_bytes();
+    let pw=support::PASSWORD;
     assert!(restore_copy(&archive,pw).is_err());assert!(marker.exists());assert!(!dest.exists());
     fs::write(&marker,"forged marker").unwrap();assert!(restore_copy(&archive,pw).is_err());assert!(marker.exists());assert!(archive.exists());
 }
@@ -103,7 +104,7 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     fs::write(&archive,native_fixture()).unwrap();
     let source=archive.with_extension("");fs::create_dir(&source).unwrap();fs::write(source.join("leftover"),b"keep").unwrap();
     let marker=t.path().join("partial.lock-journal");fs::write(&marker,"interrupted finalize-lock").unwrap();
-    let pw="Fixture-mật-khẩu-2026".as_bytes();
+    let pw=support::PASSWORD;
     assert!(restore_recovery_copy(&archive,b"wrong password").is_err());
     let dest=restore_recovery_copy(&archive,pw).unwrap();
     assert_ne!(dest,source);assert!(dest.file_name().unwrap().to_string_lossy().starts_with("FileLock-recovered-"));
@@ -162,10 +163,10 @@ impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 }
 
 
-#[test]fn original_python_format_restores_without_changing_archive(){
-    let t=Fixture::new();let p=t.path().join("old.lock");let bytes=include_bytes!("fixtures/python-v1.lock");
-    fs::write(&p,bytes).unwrap();
-    let dest=restore_copy(&p,"Fixture-mật-khẩu-2026".as_bytes()).unwrap();
+#[test]fn rust_revision_one_restores_without_changing_archive(){
+    let t=Fixture::new();let p=t.path().join("old.lock");let bytes=support::revision_one(&support::sample_tar());
+    fs::write(&p,&bytes).unwrap();
+    let dest=restore_copy(&p,support::PASSWORD).unwrap();
     assert_eq!(fs::read(&p).unwrap(),bytes.as_slice());
     assert_eq!(fs::read(dest.join("hello.txt")).unwrap().len(),46);
     assert_eq!(fs::read(dest.join("Tiếng Việt.txt")).unwrap().len(),19);

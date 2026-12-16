@@ -366,37 +366,14 @@ fn next_canvas_tab(order:&[i32],current:Option<i32>,reverse:bool)->Option<i32>{
     let i=current.and_then(|id|order.iter().position(|v|*v==id));
     Some(order[match (i,reverse){(Some(i),true)=>(i+order.len()-1)%order.len(),(Some(i),false)=>(i+1)%order.len(),(None,true)=>order.len()-1,(None,false)=>0}])
 }
-use windows::Security::Credentials::UI::{UserConsentVerificationResult as Consent,UserConsentVerifier};
-use windows::Win32::System::WinRT::{IUserConsentVerifierInterop,RoInitialize,RoUninitialize,RO_INIT_SINGLETHREADED};
-struct HelloApartment;
-impl Drop for HelloApartment{fn drop(&mut self){unsafe{RoUninitialize();}}}
-struct PendingRecovery{
-    path:PathBuf,
-    started:Instant,
-    op:windows_future::IAsyncOperation<Consent>,
-    _apartment:HelloApartment,
-}
-impl PendingRecovery{
-    unsafe fn begin(hwnd:HWND,path:PathBuf)->windows::core::Result<Self>{
-        RoInitialize(RO_INIT_SINGLETHREADED)?;
-        let apartment=HelloApartment;
-        let factory=windows::core::factory::<UserConsentVerifier,IUserConsentVerifierInterop>()?;
-        let message=windows::core::HSTRING::from("FileLock • Xác minh để điền mật khẩu đã lưu cho mục đang chọn.");
-        let op=factory.RequestVerificationForWindowAsync(windows::Win32::Foundation::HWND(hwnd),&message)?;
-        Ok(Self{path,started:Instant::now(),op,_apartment:apartment})
-    }
-}
-fn allow_recovery(result:Option<Consent>,requested:&std::path::Path,current:&std::path::Path)->bool{
-    result==Some(Consent::Verified) && requested.as_os_str()==current.as_os_str()
-}
-struct App{hwnd:HWND,pending_recovery:Option<PendingRecovery>,recovered_at:Option<Instant>,controls:Vec<(i32,HWND)>,buttons:Vec<MainCanvasButton>,canvas_focus:Option<i32>,canvas_pressed:Option<i32>,font:HFONT,log_font:HFONT,log_scroll:(i32,i32,i32),last_log_check:Instant,first_frame_ready:bool,label_fonts:BTreeMap<(i32,bool,i32),HFONT>,scene:Option<SceneCache>,frame:Option<SceneCache>,particles:crate::renderer::Particles,header:Option<Vec<u8>>,last_motion:Instant,hover:Option<i32>,wheel_remainder:i32,renderer:Renderer,icon:HICON,scroll:i32,moving:bool,show_pw:bool,busy:bool,active_action:i32,rx:Option<mpsc::Receiver<Result<WorkerResult,String>>>,conflict_rx:Option<mpsc::Receiver<ConflictEvent>>,guards:BTreeMap<PathBuf,ArchiveGuard>,status:String,detail:String,current:String,saved_label:String,saved_color:u32,path_dirty:Option<Instant>,footer:String,logs:Vec<String>,start:Instant,force_gdi:bool}
+struct App{hwnd:HWND,recovered_at:Option<Instant>,controls:Vec<(i32,HWND)>,buttons:Vec<MainCanvasButton>,canvas_focus:Option<i32>,canvas_pressed:Option<i32>,font:HFONT,log_font:HFONT,log_scroll:(i32,i32,i32),last_log_check:Instant,first_frame_ready:bool,label_fonts:BTreeMap<(i32,bool,i32),HFONT>,scene:Option<SceneCache>,frame:Option<SceneCache>,particles:crate::renderer::Particles,header:Option<Vec<u8>>,last_motion:Instant,hover:Option<i32>,wheel_remainder:i32,renderer:Renderer,icon:HICON,scroll:i32,moving:bool,show_pw:bool,busy:bool,active_action:i32,rx:Option<mpsc::Receiver<Result<WorkerResult,String>>>,conflict_rx:Option<mpsc::Receiver<ConflictEvent>>,guards:BTreeMap<PathBuf,ArchiveGuard>,status:String,detail:String,current:String,saved_label:String,saved_color:u32,path_dirty:Option<Instant>,footer:String,logs:Vec<String>,start:Instant,force_gdi:bool}
 impl App{
     unsafe fn new(hwnd:HWND,icon:HICON)->Self{Self::new_with_restore(hwnd,icon,true)}
     // A hidden test window uses the actual controls but no saved user paths,
     // credentials, or archive handles. Production always restores settings.
     unsafe fn new_with_restore(hwnd:HWND,icon:HICON,restore_ui:bool)->Self{
         let font=font(14,false,scale(hwnd));
-        let mut a=Self{hwnd,controls:vec![],buttons:vec![],canvas_focus:None,canvas_pressed:None,font,log_font:null_mut(),log_scroll:(-1,-1,-1),last_log_check:Instant::now(),first_frame_ready:false,label_fonts:BTreeMap::new(),scene:None,frame:None,particles:crate::renderer::Particles::new(),header:crate::renderer::header_rgba(),last_motion:Instant::now(),hover:None,wheel_remainder:0,renderer:Renderer::new(),icon,scroll:0,moving:false,pending_recovery:None,recovered_at:None,show_pw:false,busy:false,active_action:0,rx:None,conflict_rx:None,guards:BTreeMap::new(),status:"● CHƯA CHỌN THƯ MỤC".into(),detail:"Chọn đường dẫn thư mục hoặc tệp .lock để kiểm tra.".into(),current:"Chưa chọn đường dẫn".into(),saved_label:"Chưa lưu mật khẩu".into(),saved_color:SOFT,path_dirty:None,footer:"Sẵn sàng".into(),logs:vec![],start:Instant::now(),force_gdi:std::env::args().any(|x|x=="--gdi")};
+        let mut a=Self{hwnd,controls:vec![],buttons:vec![],canvas_focus:None,canvas_pressed:None,font,log_font:null_mut(),log_scroll:(-1,-1,-1),last_log_check:Instant::now(),first_frame_ready:false,label_fonts:BTreeMap::new(),scene:None,frame:None,particles:crate::renderer::Particles::new(),header:crate::renderer::header_rgba(),last_motion:Instant::now(),hover:None,wheel_remainder:0,renderer:Renderer::new(),icon,scroll:0,moving:false,recovered_at:None,show_pw:false,busy:false,active_action:0,rx:None,conflict_rx:None,guards:BTreeMap::new(),status:"● CHƯA CHỌN THƯ MỤC".into(),detail:"Chọn đường dẫn thư mục hoặc tệp .lock để kiểm tra.".into(),current:"Chưa chọn đường dẫn".into(),saved_label:"Chưa lưu mật khẩu".into(),saved_color:SOFT,path_dirty:None,footer:"Sẵn sàng".into(),logs:vec![],start:Instant::now(),force_gdi:std::env::args().any(|x|x=="--gdi")};
         for (id,secret) in [(ID_FOLDER,false),(ID_PW,true),(ID_PROFILE,false),(ID_CHROME,false)]{let h=child(hwnd,"EDIT","",WS_TABSTOP|ES_AUTOHSCROLL as u32|if secret{ES_PASSWORD as u32}else{0},id);SendMessageW(h,EM_SETLIMITTEXT,if secret{1024}else{32767},0);a.add(id,h);init_flat_edit(h,secret);if secret{set_password_visibility(h,false);}}
         let h=child(hwnd,"EDIT","",ES_MULTILINE as u32|ES_AUTOVSCROLL as u32|ES_READONLY as u32,ID_LOG);a.add(ID_LOG,h);
         SendMessageW(h,EM_SETMARGINS,3,0);
@@ -539,50 +516,44 @@ impl App{
         }
         if !p.is_dir()||!p.is_absolute(){self.log("Chọn thư mục đã mở khóa để đổi mật khẩu lưu.");return;}
         let Some(values)=password_dialog(self.hwnd,PasswordMode::Change)else{return;};
+        let Some(code)=self.confirm_backup()else{return;};
         let _=self.read_password();self.busy=true;self.active_action=CHANGE;self.refresh();
         let(tx,rx)=mpsc::channel();self.rx=Some(rx);std::thread::spawn(move||{
-            let r=password_store::change(&p,&values[0],&values[1]).map(|_|WorkerResult{message:"Đã đổi mật khẩu cho lần khóa tiếp theo.".into(),guard:None,selection:Some(p)}).map_err(|e|e.to_string());let _=tx.send(r);
+            let r=password_store::change(&p,&values[0],&values[1],&code).map(|_|WorkerResult{message:"Đã đổi mật khẩu cho lần khóa tiếp theo.".into(),guard:None,selection:Some(p)}).map_err(|e|e.to_string());let _=tx.send(r);
         });
     }
     unsafe fn recovery_notice(&self,body:&str){
         themed_message(self.hwnd,wide(body).as_ptr(),wide("Quên mật khẩu").as_ptr(),MB_OK|MB_ICONINFORMATION);
     }
+    unsafe fn confirm_backup(&self)->Option<password_store::BackupCode>{
+        let Ok(code)=password_store::BackupCode::generate() else{
+            self.recovery_notice("Không tạo được mã dự phòng. Thao tác đã dừng.");return None;
+        };
+        let display=code.display_once();
+        let prompt=Zeroizing::new(format!("Ghi lại mã này và cất riêng ngoài thư mục sẽ khóa. FileLock không hiển thị lại mã sau khi xác nhận.\n\n{}\n\nCần giữ cả mã và bản lưu trong %LOCALAPPDATA%\\FileLock. Bấm Tiếp tục để nhập lại mã.",display.as_str()));
+        let body=Zeroizing::new(wide(&prompt));
+        loop{
+            if themed_message_action(self.hwnd,body.as_ptr(),wide("Lưu mã dự phòng").as_ptr(),MB_YESNO|MB_ICONINFORMATION|MB_DEFBUTTON2,Some("Tiếp tục"))!=IDYES{return None;}
+            let values=password_dialog(self.hwnd,PasswordMode::ConfirmCode)?;
+            if code.matches(&values[0]){return Some(code);}
+            self.recovery_notice("Mã nhập lại không khớp. Kiểm tra mã và thử lại hoặc chọn Hủy.");
+        }
+    }
     unsafe fn recover_password(&mut self){
         if self.busy{return;}
         let path=self.path(ID_FOLDER);
-        if !path.is_absolute() {
+        if !path.is_absolute(){
             self.recovery_notice("Chọn thư mục hoặc tệp .lock tại đường dẫn ban đầu rồi thử lại.");return;
         }
-        match password_store::has_record(&path){
+        match password_store::has_backup(&path){
             Ok(true)=>{},
-            Ok(false)=>{self.recovery_notice("Không có mật khẩu đã lưu cho đường dẫn này. Hãy thử đúng tài khoản Windows và đường dẫn ban đầu. Nếu đã xóa bản lưu, bạn cần mật khẩu gốc để mở tệp .lock.");return;},
-            Err(e)=>{self.recovery_notice(&format!("Không truy cập được kho mật khẩu. {e}"));return;}
+            Ok(false)=>{self.recovery_notice("Không có mã dự phòng cho đường dẫn này. Nếu đã khóa trước khi có mã, hãy mở bằng mật khẩu gốc rồi dùng ĐỔI MẬT KHẨU để tạo mã.");return;},
+            Err(e)=>{self.recovery_notice(&format!("Không đọc được kho mật khẩu. {e}"));return;}
         }
-        match PendingRecovery::begin(self.hwnd,path){
-            Ok(request)=>{self.pending_recovery=Some(request);self.busy=true;self.refresh();}
-            Err(_)=>self.recovery_notice("Không thể mở Windows Hello. Kiểm tra tùy chọn đăng nhập Windows hoặc nhập mật khẩu FileLock gốc."),
-        }
-    }
-    unsafe fn poll_recovery(&mut self){
-        use windows_future::AsyncStatus;
-        let Some(request)=self.pending_recovery.as_ref() else{return;};
-        let result=match request.op.Status(){
-            Ok(AsyncStatus::Started) if request.started.elapsed().as_secs()<120=>return,
-            Ok(AsyncStatus::Completed) if request.started.elapsed().as_secs()<120=>request.op.GetResults().ok(),
-            _=>{let _=request.op.Cancel();None}
-        };
-        let permitted=allow_recovery(result,&request.path,&self.path(ID_FOLDER));
-        let path=request.path.clone();
-        self.pending_recovery=None;
-        self.busy=false;self.refresh();
-        if !permitted{
-            if result!=Some(Consent::Canceled){
-                self.recovery_notice("Chưa xác minh được danh tính. Hãy kiểm tra Windows Hello và đường dẫn đã chọn.");
-            }
-            return;
-        }
-        let Ok(Some(secret))=password_store::load(&path) else{
-            self.recovery_notice("Không đọc được bản lưu trên tài khoản Windows này. Mật khẩu và tệp .lock vẫn được giữ nguyên.");return;
+        let Some(values)=password_dialog(self.hwnd,PasswordMode::Recover) else{return;};
+        if path.as_os_str()!=self.path(ID_FOLDER).as_os_str(){return;}
+        let secret=match password_store::recover(&path,&values[0]){
+            Ok(v)=>v,Err(e)=>{self.recovery_notice(&e.to_string());return;}
         };
         let Ok(value)=std::str::from_utf8(&secret) else{return;};
         if value.contains('\0'){self.recovery_notice("Bản lưu không hợp lệ.");return;}
@@ -603,7 +574,7 @@ impl App{
     unsafe fn forget_password(&mut self){
         if self.busy{return;}let _=self.read_password();let selected=self.path(ID_FOLDER);let p=if selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!selected.is_dir(){selected.with_extension("")}else{selected};
         if !p.is_absolute(){self.log("Chọn đường dẫn trước khi xóa mật khẩu lưu.");return;}
-        if themed_message(self.hwnd,wide("Thao tác này chỉ xóa mật khẩu đã lưu trong FileLock, không đổi mật khẩu của tệp đã khóa. Hãy chắc chắn rằng bạn vẫn nhớ mật khẩu.").as_ptr(),wide("Xóa mật khẩu đã lưu?").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES{return;}
+        if themed_message(self.hwnd,wide("Xóa bản lưu cũng vô hiệu hóa mã dự phòng tại đây. Mật khẩu tệp .lock không thay đổi. Hãy chắc chắn rằng bạn vẫn nhớ mật khẩu.").as_ptr(),wide("Xóa mật khẩu đã lưu?").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES{return;}
         match password_store::forget(&p){Ok(())=>{self.log("Đã xóa mật khẩu đã lưu.");self.refresh();},Err(e)=>self.log(&format!("Không xóa được mật khẩu lưu: {e}"))}
     }
     unsafe fn launch_chrome(&mut self){
@@ -680,6 +651,7 @@ impl App{
             }else{false}
         }else{false};
         let Some(mut pwd)=self.read_password() else{return;};
+        let mut backup_code=None;
         if id==LOCK&&existing_archive{
             // Resume an existing archive with its actual password, never the
             // new-password dialog. An explicitly entered password takes priority.
@@ -692,6 +664,8 @@ impl App{
                 Ok(Some(saved))=>{pwd=saved;},
                 Ok(None)=>{
                     let Some(mut values)=password_dialog(self.hwnd,PasswordMode::Create)else{return;};
+                    let Some(code)=self.confirm_backup()else{return;};
+                    backup_code=Some(code);
                     pwd=values.remove(0);
                 },
                 Err(e)=>{self.log(&format!("Không đọc được mật khẩu lưu: {e}. Không tạo bản mã hóa."));return;}
@@ -740,7 +714,11 @@ impl App{
                         let v=if finalize&&existing_archive{let a=archive_path(&p);filelock::crypto::authenticate_file(&a,&pwd)?;a}
                             else if finalize{let tx=folder::prepare_lock_interactive(&p,&pwd,&mut ask,&mut report)?;let path=tx.path().to_path_buf();prepared=Some(tx);path}
                             else{folder::backup_interactive(&p,&pwd,false,&mut ask,&mut report)?};
-                        let saved=match password_store::remember(&p,&pwd){
+                        let persisted=match backup_code.as_ref(){
+                            Some(code)=>password_store::remember_with_backup(&p,&pwd,code),
+                            None=>password_store::remember(&p,&pwd),
+                        };
+                        let saved=match persisted{
                             Ok(())=>"Đã lưu mật khẩu khi khóa.".into(),
                             Err(e) if finalize=>return Err(std::io::Error::other(format!("Đã tạo archive {}, nhưng không lưu được mật khẩu: {e}. Không xóa nguồn.",v.display()))),
                             Err(e)=>format!("Không lưu được mật khẩu: {e}")
@@ -794,7 +772,6 @@ impl App{
         });
     }
     unsafe fn tick(&mut self){
-        self.poll_recovery();
         if self.recovered_at.is_some_and(|t|t.elapsed().as_secs()>=60){
             self.recovered_at=None;
             let h=self.control(ID_PW);set_text(h,"");SendMessageW(h,EM_EMPTYUNDOBUFFER,0,0);
@@ -855,7 +832,7 @@ impl App{
         if self.scene.as_ref().map(|c|c.key)!=Some(key){self.scene=None;let bgdc=CreateCompatibleDC(dc);if !bgdc.is_null(){let b=CreateCompatibleBitmap(dc,w,h);if !b.is_null(){let o=SelectObject(bgdc,b);self.renderer.background(bgdc,w,h,l,s,top,self.scroll,self.force_gdi);self.scene=Some(SceneCache{dc:bgdc,bmp:b,old:o,key,pixels:null_mut()});}else{DeleteDC(bgdc);}}}
         if let Some(c)=&self.scene{BitBlt(mem,0,0,w,h,c.dc,0,0,SRCCOPY);}else{self.renderer.background(mem,w,h,l,s,top,self.scroll,self.force_gdi);}
         GdiFlush();
-        // The frame is a top-down 32-bit DIB. Composite the exact Python
+        // The frame is a top-down 32-bit DIB. Composite the cached
         // Gaussian particle masks against the already-rendered background.
         let pixels=std::slice::from_raw_parts_mut(self.frame.as_ref().unwrap().pixels,w as usize*h as usize);
         self.particles.paint(pixels,w,h,s,top-self.scroll,!self.moving&&self.last_motion.elapsed().as_millis()>250);
@@ -900,8 +877,8 @@ impl App{
 }
 unsafe fn font(size:i32,bold:bool,s:f32)->HFONT{CreateFontW(-px(size,s),0,0,0,if bold{700}else{400},0,0,0,DEFAULT_CHARSET as u32,0,0,CLEARTYPE_QUALITY as u32,0,wide("Segoe UI").as_ptr())}
 unsafe fn log_font(s:f32)->HFONT{CreateFontW(-px(12,s),0,0,0,400,0,0,0,DEFAULT_CHARSET as u32,0,0,CLEARTYPE_QUALITY as u32,0,wide("Consolas").as_ptr())}
-unsafe fn draw_label(dc:HDC,b:Rect,txt:&str,f:HFONT,color:u32){let old=SelectObject(dc,f);SetBkMode(dc,TRANSPARENT as i32);SetTextColor(dc,rgb(color));let mut r=RECT{left:b.x,top:b.y,right:b.x+b.w,bottom:b.y+b.h};let t=wide(txt);DrawTextW(dc,t.as_ptr() as *mut u16,t.len() as i32-1,&mut r,DT_LEFT|DT_WORDBREAK|DT_NOPREFIX);SelectObject(dc,old);}
-// Match legacy CanvasButton: flat opaque horizontal gradient, centered bold
+unsafe fn draw_label(dc:HDC,b:Rect,txt:&str,f:HFONT,color:u32){let old=SelectObject(dc,f);SetBkMode(dc,TRANSPARENT as i32);SetTextColor(dc,rgb(color));let mut r=RECT{left:b.x,top:b.y,right:b.x+b.w,bottom:b.y+b.h};let t=Zeroizing::new(wide(txt));DrawTextW(dc,t.as_ptr() as *mut u16,t.len() as i32-1,&mut r,DT_LEFT|DT_WORDBREAK|DT_NOPREFIX);SelectObject(dc,old);}
+// CanvasButton: flat opaque horizontal gradient, centered bold
 // text, hover palette, muted disabled state; keyboard focus does not alter the caption.
 // Keep native BUTTON input semantics (keyboard, accessibility and safe dialog
 // activation); only the visual surface is custom, with no system focus box.
@@ -1070,7 +1047,7 @@ unsafe fn paint_main_checkbox(dc:HDC,r:RECT,sc:f32,disabled:bool,checked:bool,te
     let mut rr=RECT{left:x+sz+px(5,sc),top:r.top,right:r.right,bottom:r.bottom};let mut t=canvas_button_text(text,focus);
     DrawTextW(dc,t.as_mut_ptr(),t.len()as i32,&mut rr,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);SelectObject(dc,old);
 }
-// Original Python log has a thumb-only 15px scrollbar, separate from the
+// The log has a thumb-only 15px scrollbar, separate from the
 // text control. Keep native EDIT wrapping/selection and synchronize lines.
 unsafe fn log_metrics(log:HWND)->(i32,i32,i32){
     if log.is_null(){return(0,1,1);}
@@ -1142,7 +1119,7 @@ unsafe extern "system" fn log_bar_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRE
 // A standard Win32 modal dialog with a FileLock palette and native controls.
 // Dialog manager owns the modal loop, owner disabling and keyboard navigation.
 // Confirmation semantics are identical to the replaced MessageBox calls.
-struct DialogState{body:Vec<u16>,title:String,action:Option<String>,flags:u32,font:HFONT,brush:HBRUSH,initialized:bool,scroll_body:bool}
+struct DialogState{body:Zeroizing<Vec<u16>>,title:String,action:Option<String>,flags:u32,font:HFONT,brush:HBRUSH,initialized:bool,scroll_body:bool}
 fn dialog_choices(flags:u32)->(&'static[(i32,&'static str)],i32){
     match flags&0xf{
         3=>(&[(IDYES,"Có"),(IDNO,"Không"),(IDCANCEL,"HỦY")],IDCANCEL),
@@ -1159,7 +1136,7 @@ unsafe extern "system" fn themed_dialog_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM
         let st=&mut *state;st.initialized=true;
         let sc=scale(hwnd);st.font=font(13,false,sc);st.brush=CreateSolidBrush(rgb(FIELD));
         if st.font.is_null()||st.brush.is_null(){EndDialog(hwnd,-1);return 1;}
-        // Original Python canvas: 470 px, body at (28,82), height measured
+        // Dialog layout: 470 px, body at (28,82), height measured
         // from wrapped text. Keep scrollable body only for oversized messages.
         let dc=GetDC(hwnd);let old=SelectObject(dc,st.font);
         let mut measure=RECT{left:0,top:0,right:px(414,sc),bottom:0};
@@ -1208,7 +1185,7 @@ unsafe extern "system" fn themed_dialog_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM
             let f=font(20,true,sc);draw_label(dc,Rect::new(px(72,sc),px(30,sc),px(370,sc),px(50,sc)),&st.title,f,WHITE);
             let mark=if confirm{"?"}else if tone==ORANGE{"!"}else if tone==GREEN{"✓"}else{"×"};
             let old=SelectObject(dc,f);SetBkMode(dc,TRANSPARENT as i32);SetTextColor(dc,rgb(if tone==RED||tone==ACCENT{WHITE}else{BG}));let mut mr=RECT{left:px(28,sc),top:px(34,sc),right:px(56,sc),bottom:px(62,sc)};let text=wide(mark);DrawTextW(dc,text.as_ptr()as *mut u16,1,&mut mr,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);SelectObject(dc,old);DeleteObject(f);
-            if !st.scroll_body{draw_label(dc,Rect::new(px(28,sc),px(82,sc),px(414,sc),r.bottom-px(162,sc)),&String::from_utf16_lossy(&st.body[..st.body.len().saturating_sub(1)]),st.font,MUTED);}
+            if !st.scroll_body{draw_label(dc,Rect::new(px(28,sc),px(82,sc),px(414,sc),r.bottom-px(162,sc)),&Zeroizing::new(String::from_utf16_lossy(&st.body[..st.body.len().saturating_sub(1)])),st.font,MUTED);}
             EndPaint(hwnd,&ps);return 1;
         },
         WM_CTLCOLORDLG=>return st.brush as isize,
@@ -1254,7 +1231,7 @@ unsafe fn themed_message_action(owner:HWND,body:*const u16,title:*const u16,flag
         if p.is_null(){return vec![0];}
         let mut n=0usize;while *p.add(n)!=0{n+=1;}std::slice::from_raw_parts(p,n+1).to_vec()
     }
-    let title_text=copy_wide(title);let mut st=DialogState{body:copy_wide(body),title:String::from_utf16_lossy(&title_text[..title_text.len().saturating_sub(1)]),action:action.map(str::to_owned),flags,font:null_mut(),brush:null_mut(),initialized:false,scroll_body:false};
+    let title_text=copy_wide(title);let mut st=DialogState{body:Zeroizing::new(copy_wide(body)),title:String::from_utf16_lossy(&title_text[..title_text.len().saturating_sub(1)]),action:action.map(str::to_owned),flags,font:null_mut(),brush:null_mut(),initialized:false,scroll_body:false};
     let title_words=wide("FileLock");
     // Standard DLGTEMPLATE: DWORD style/exstyle, WORD item count,
     // signed DLU geometry, no menu, default dialog class, title string.
@@ -1271,16 +1248,16 @@ unsafe fn themed_message_action(owner:HWND,body:*const u16,title:*const u16,flag
     if choices.iter().any(|(id,_)|*id==result){result}else{safe}
 }
 
-// Password dialogs follow the Python reference dimensions, labels and
+// Password dialogs follow the shared layout dimensions, labels and
 // password entry flow. Plaintext stays in zeroizing buffers; cancel and
 // successful submit clear the native edit contents and undo history.
 #[derive(Clone,Copy)]
-enum PasswordMode{Create,Unlock,Change}
+enum PasswordMode{Create,Unlock,Change,ConfirmCode,Recover}
 impl PasswordMode{
-    fn geometry(self)->(i32,i32){match self{Self::Create=>(456,268),Self::Unlock=>(456,220),Self::Change=>(480,412)}}
-    fn title(self)->&'static str{match self{Self::Create=>"Tạo mật khẩu mới",Self::Unlock=>"Mở khóa FileLock",Self::Change=>"ĐỔI MẬT KHẨU"}}
-    fn body(self)->&'static str{match self{Self::Create=>"Thiết lập mật khẩu cho thư mục này. Mật khẩu sẽ được lưu lại để những lần khóa sau không cần nhập lại.",Self::Unlock=>"Nhập mật khẩu để giải mã và khôi phục thư mục.",Self::Change=>"Mật khẩu mới sẽ được dùng cho lần khóa tiếp theo."}}
-    fn fields(self)->&'static[(&'static str,i32)]{match self{Self::Create=>&[("Mật khẩu mới",98),("Nhập lại mật khẩu",150)],Self::Unlock=>&[("Mật khẩu",104)],Self::Change=>&[("Mật khẩu hiện tại",106),("Mật khẩu mới (ít nhất 8 ký tự)",176),("Nhập lại mật khẩu mới",246)]}}
+    fn geometry(self)->(i32,i32){match self{Self::Create=>(456,268),Self::ConfirmCode|Self::Recover=>(500,240),Self::Unlock=>(456,220),Self::Change=>(480,412)}}
+    fn title(self)->&'static str{match self{Self::Create=>"Tạo mật khẩu mới",Self::ConfirmCode=>"Xác nhận mã dự phòng",Self::Recover=>"Quên mật khẩu",Self::Unlock=>"Mở khóa FileLock",Self::Change=>"ĐỔI MẬT KHẨU"}}
+    fn body(self)->&'static str{match self{Self::Create=>"Thiết lập mật khẩu cho thư mục này. Mật khẩu sẽ được lưu lại để những lần khóa sau không cần nhập lại.",Self::ConfirmCode=>"Nhập lại mã vừa lưu. Chọn Hủy để dừng thao tác.",Self::Recover=>"Nhập mã dự phòng đã lưu để điền lại mật khẩu ở dạng ẩn.",Self::Unlock=>"Nhập mật khẩu để giải mã và khôi phục thư mục.",Self::Change=>"Mật khẩu mới sẽ được dùng cho lần khóa tiếp theo."}}
+    fn fields(self)->&'static[(&'static str,i32)]{match self{Self::Create=>&[("Mật khẩu mới",98),("Nhập lại mật khẩu",150)],Self::Recover|Self::ConfirmCode=>&[("Mã dự phòng (32 ký tự, có thể bỏ dấu gạch nối)",104)],Self::Unlock=>&[("Mật khẩu",104)],Self::Change=>&[("Mật khẩu hiện tại",106),("Mật khẩu mới (ít nhất 8 ký tự)",176),("Nhập lại mật khẩu mới",246)]}}
 }
 struct PasswordState{mode:PasswordMode,entries:Vec<HWND>,font:HFONT,brush:HBRUSH,visible:bool,error:String,result:Option<Vec<Zeroizing<Vec<u8>>>>}
 unsafe fn clear_password_entries(st:&PasswordState){
@@ -1331,10 +1308,10 @@ unsafe fn password_dialog_proc_inner(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->isize
             let title=font(20,true,sc);
             let change=matches!(st.mode,PasswordMode::Change);let left=if change{26}else{28};draw_label(dc,Rect::new(px(left,sc),px(if change{24}else{22},sc),px(width-2*left,sc),px(30,sc)),st.mode.title(),title,WHITE);DeleteObject(title);
             draw_label(dc,Rect::new(px(left,sc),px(if change{58}else{50},sc),px(width-2*left,sc),px(48,sc)),st.mode.body(),st.font,MUTED);
-            for &(label,y) in st.mode.fields(){let ly=if change{y-22}else if matches!(st.mode,PasswordMode::Unlock){82}else{y-16};draw_label(dc,Rect::new(px(left,sc),px(ly,sc),px(width-2*left,sc),px(20,sc)),label,st.font,SOFT);}
+            for &(label,y) in st.mode.fields(){let ly=if change{y-22}else if matches!(st.mode,PasswordMode::Unlock|PasswordMode::Recover|PasswordMode::ConfirmCode){82}else{y-16};draw_label(dc,Rect::new(px(left,sc),px(ly,sc),px(width-2*left,sc),px(20,sc)),label,st.font,SOFT);}
             let entry_width=if change{width-52}else{width-124};
             for (idx,&(_,y)) in st.mode.fields().iter().enumerate(){if let Some(&h)=st.entries.get(idx){draw_edit_box(dc,scaled_rect(Rect::new(left,y,entry_width,if change{36}else{38}),sc,0),h,sc);}}
-            let ey=match st.mode{PasswordMode::Create=>202,PasswordMode::Unlock=>154,PasswordMode::Change=>296};
+            let ey=match st.mode{PasswordMode::Create=>202,PasswordMode::Unlock|PasswordMode::Recover|PasswordMode::ConfirmCode=>154,PasswordMode::Change=>296};
             draw_label(dc,Rect::new(px(28,sc),px(ey,sc),px(width-56,sc),px(40,sc)),&st.error,st.font,RED);
             EndPaint(hwnd,&ps);return 1;
         },
@@ -1368,7 +1345,8 @@ unsafe fn password_dialog_proc_inner(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->isize
                 let n=values.len();
                 let new_idx=if matches!(st.mode,PasswordMode::Change){1}else{0};
                 let valid_len=std::str::from_utf8(&values[new_idx]).map(|s|s.chars().count()).unwrap_or(0);
-                let failure=if values[0].is_empty(){Some((if n==3{"Hãy nhập mật khẩu hiện tại."}else{"Hãy nhập mật khẩu."},0))}
+                let failure=if matches!(st.mode,PasswordMode::Recover|PasswordMode::ConfirmCode)&&password_store::BackupCode::parse(&values[0]).is_none(){Some(("Mã gồm 32 ký tự 0–9 và A–F.",0))}
+                    else if values[0].is_empty(){Some((if n==3{"Hãy nhập mật khẩu hiện tại."}else{"Hãy nhập mật khẩu."},0))}
                     else if n>1&&valid_len<8{Some((if n==3{"Mật khẩu mới phải có ít nhất 8 ký tự."}else{"Mật khẩu phải có ít nhất 8 ký tự."},new_idx))}
                     else if n>1&&values[new_idx].as_slice()!=values[n-1].as_slice(){Some((if n==3{"Hai mật khẩu mới không khớp."}else{"Hai mật khẩu không khớp."},n-1))}
                     else if n==3&&values[0].as_slice()==values[1].as_slice(){Some(("Mật khẩu mới phải khác mật khẩu hiện tại.",1))}
@@ -1446,7 +1424,7 @@ unsafe fn pick_native(owner:HWND,kind:PickKind)->windows::core::Result<Option<Pa
     if !valid{return Err(Error::from_hresult(HRESULT(0x80070057u32 as i32)));}
     Ok(Some(path))
 }
-// The Python browser uses IFileDialogCustomize.AddPushButton and the
+// The folder picker uses IFileDialogCustomize.AddPushButton and the
 // IFileDialogEvents/IFileDialogControlEvents callback pair. Reproduce it
 // using typed COM interfaces rather than handwritten vtable pointers.
 mod combined_browse {
@@ -1711,12 +1689,7 @@ mod paint_regression_tests{
         assert!(!b.hit(110,49));assert!(!b.hit(109,50));
         b.enabled=false;assert!(!b.hit(10,20));
     }
-    #[test]fn recovery_requires_verified_consent_and_same_selection(){
-        let p=std::path::Path::new(r"C:\Example.lock");
-        assert!(!allow_recovery(None,p,p));
-        assert!(!allow_recovery(Some(Consent::Canceled),p,p));
-        assert!(!allow_recovery(Some(Consent::Verified),p,std::path::Path::new(r"C:\Other.lock")));
-        assert!(allow_recovery(Some(Consent::Verified),p,p));
+    #[test]fn recovery_follows_show_in_keyboard_order(){
         assert_eq!(next_canvas_tab(&MAIN_TAB_ORDER,Some(SHOW),false),Some(RECOVER_PASSWORD));
     }
     #[test]fn canvas_tab_order_wraps_and_skips_omitted_disabled_items(){
@@ -1728,7 +1701,7 @@ mod paint_regression_tests{
         assert_eq!(next_canvas_tab(&order,Some(ID_FOLDER),true),Some(UNLOCK));
         assert_eq!(next_canvas_tab(&[],None,false),None);
     }
-    #[test]fn canvas_button_matches_legacy_gradient_states(){
+    #[test]fn canvas_button_matches_gradient_states(){
         assert_eq!(canvas_button_colors(GREEN,GREEN_HOVER,BG,false,false),(blend(GREEN,WHITE,0.07),blend(GREEN,BG,0.15),BG));
         assert_eq!(canvas_button_colors(GREEN,GREEN_HOVER,BG,false,true),(blend(GREEN_HOVER,WHITE,0.07),blend(GREEN_HOVER,BG,0.15),BG));
         let disabled=canvas_button_colors(GREEN,GREEN_HOVER,BG,true,true);

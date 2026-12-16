@@ -683,7 +683,7 @@ fn finalize_lock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::Arc
     report(&format!("Xác thực archive trước khi khóa: {:.2}s",started.elapsed().as_secs_f64()));
     let started=std::time::Instant::now();
     win_fs::guard_user_data(&source)?;win_fs::guard_user_data(archive)?;
-    // Normal lock follows Python: after authentication and durable ACL
+    // Normal lock: after authentication and durable ACL
     // protection, move the source to a named recovery sibling. No original
     // entry is removed until every entry is pinned and SHA-256 checked.
     let stage=if stage_fresh||resume_recovery{&recovery}else{&source};

@@ -10,9 +10,9 @@ use std::{io::{self,Read,Seek,SeekFrom,Write},path::Path,fs::OpenOptions};
 use zeroize::{Zeroize,Zeroizing};
 
 pub const MAGIC:&[u8;10]=b"FILELOCK\0\x03";
-const PYTHON_MAGIC:&[u8;10]=b"FILELOCK\0\x01";
-const PYTHON_HEADER:usize=38;
-const PYTHON_MAX_STREAM:u64=60*1024*1024*1024;
+const V1_MAGIC:&[u8;10]=b"FILELOCK\0\x01";
+const V1_HEADER:usize=38;
+const V1_MAX_STREAM:u64=60*1024*1024*1024;
 const OLD_RUST_MAGIC:&[u8;10]=b"FILELOCK\0\x02";
 const PREFIX:usize=62; // magic, salt32, frame nonce prefix8, wrapping nonce12
 pub const HEADER:usize=110; // prefix + wrapped DEK32 + GCM tag16
@@ -220,10 +220,10 @@ impl V3Session{
     }
 }
 
-// Revision 01 is the original Python wire format. Full-stream GCM, no
+// Early Rust builds used revision 01. Full-stream GCM, no
 // compression, header authenticated as AAD, random 16-byte salt and 12-byte IV.
 // Keep the password-derived key only in the operation's locked Secret.
-fn python_key(password:&[u8],salt:&[u8])->io::Result<Secret>{
+fn v1_key(password:&[u8],salt:&[u8])->io::Result<Secret>{
     if password.is_empty()||password.len()>4096{return Err(invalid("Mật khẩu không hợp lệ"));}
     static KDF:std::sync::Mutex<()>=std::sync::Mutex::new(());
     let _guard=KDF.lock().map_err(|_|invalid("scrypt worker bị gián đoạn"))?;
@@ -231,28 +231,28 @@ fn python_key(password:&[u8],salt:&[u8])->io::Result<Secret>{
     openssl::pkcs5::scrypt(password,salt,1<<17,8,1,256*1024*1024,key.get_mut()).map_err(crypto)?;
     Ok(key)
 }
-fn python_header<R:Read+Seek>(input:&mut R)->io::Result<([u8;PYTHON_HEADER],u64)>{
+fn v1_header<R:Read+Seek>(input:&mut R)->io::Result<([u8;V1_HEADER],u64)>{
     let total=input.seek(SeekFrom::End(0))?;input.seek(SeekFrom::Start(0))?;
-    if total<(PYTHON_HEADER+TAG)as u64||total>(PYTHON_HEADER+TAG)as u64+PYTHON_MAX_STREAM{return Err(invalid("Kích thước archive Python không hợp lệ"));}
-    let mut header=[0;PYTHON_HEADER];input.read_exact(&mut header)?;
-    if &header[..10]!=PYTHON_MAGIC{return Err(invalid("Định dạng Python không hợp lệ"));}
-    Ok((header,total-(PYTHON_HEADER+TAG)as u64))
+    if total<(V1_HEADER+TAG)as u64||total>(V1_HEADER+TAG)as u64+V1_MAX_STREAM{return Err(invalid("Kích thước archive V1 không hợp lệ"));}
+    let mut header=[0;V1_HEADER];input.read_exact(&mut header)?;
+    if &header[..10]!=V1_MAGIC{return Err(invalid("Định dạng V1 không hợp lệ"));}
+    Ok((header,total-(V1_HEADER+TAG)as u64))
 }
-fn python_crypter(header:&[u8;PYTHON_HEADER],key:&Secret,mode:openssl::symm::Mode)->io::Result<openssl::symm::Crypter>{
+fn v1_crypter(header:&[u8;V1_HEADER],key:&Secret,mode:openssl::symm::Mode)->io::Result<openssl::symm::Crypter>{
     let mut c=openssl::symm::Crypter::new(openssl::symm::Cipher::aes_256_gcm(),mode,key.get(),Some(&header[26..])).map_err(crypto)?;
     c.pad(false);c.aad_update(header).map_err(crypto)?;Ok(c)
 }
-struct PythonSession{header:[u8;PYTHON_HEADER],key:Secret,verified:bool}
-impl PythonSession{
+struct V1Session{header:[u8;V1_HEADER],key:Secret,verified:bool}
+impl V1Session{
     fn open<R:Read+Seek>(input:&mut R,password:&[u8])->io::Result<Self>{
-        let (header,_)=python_header(input)?;let key=python_key(password,&header[10..26])?;
+        let (header,_)=v1_header(input)?;let key=v1_key(password,&header[10..26])?;
         Ok(Self{header,key,verified:false})
     }
     fn pass<R:Read+Seek,W:Write>(&self,input:&mut R,output:&mut W)->io::Result<Verified>{
-        let (header,size)=python_header(input)?;
+        let (header,size)=v1_header(input)?;
         if header!=self.header{return Err(invalid("Header archive đã thay đổi trong giao dịch"));}
-        let mut c=python_crypter(&header,&self.key,openssl::symm::Mode::Decrypt)?;
-        let mut tag=[0;TAG];input.seek(SeekFrom::End(-(TAG as i64)))?;input.read_exact(&mut tag)?;input.seek(SeekFrom::Start(PYTHON_HEADER as u64))?;
+        let mut c=v1_crypter(&header,&self.key,openssl::symm::Mode::Decrypt)?;
+        let mut tag=[0;TAG];input.seek(SeekFrom::End(-(TAG as i64)))?;input.read_exact(&mut tag)?;input.seek(SeekFrom::Start(V1_HEADER as u64))?;
         c.set_tag(&tag).map_err(crypto)?;
         let mut raw=vec![0u8;BLOCK];let mut plain=Zeroizing::new(vec![0u8;BLOCK+16]);
         let mut h=Hasher::new(MessageDigest::sha256()).map_err(crypto)?;
@@ -267,7 +267,7 @@ impl PythonSession{
         h.update(&plain[..got]).map_err(crypto)?;output.write_all(&plain[..got])?;
         count+=got as u64;if count!=size{return Err(invalid("Kích thước luồng GCM không khớp"));}
         let mut last=[0;TAG];input.read_exact(&mut last)?;
-        if last!=tag||input.seek(SeekFrom::End(0))?!=size+(PYTHON_HEADER+TAG)as u64{return Err(invalid("Archive đã thay đổi"));}
+        if last!=tag||input.seek(SeekFrom::End(0))?!=size+(V1_HEADER+TAG)as u64{return Err(invalid("Archive đã thay đổi"));}
         digest(h,count)
     }
     fn verify<R:Read+Seek>(&mut self,input:&mut R)->io::Result<Verified>{
@@ -281,7 +281,7 @@ impl PythonSession{
         self.verified=false;let value=self.pass(input,out)?;self.verified=true;Ok(value)
     }
 }
-enum SessionKind{V3(V3Session),Python(PythonSession)}
+enum SessionKind{V3(V3Session),V1(V1Session)}
 pub(crate) struct ArchiveSession{kind:SessionKind}
 impl ArchiveSession{
     // Only native revision 03 authenticates each frame before releasing bytes.
@@ -306,14 +306,14 @@ impl ArchiveSession{
     }
     pub(crate) fn open<R:Read+Seek>(input:&mut R,password:&[u8])->io::Result<Self>{
         input.seek(SeekFrom::Start(0))?;let mut magic=[0;10];input.read_exact(&mut magic)?;
-        let kind=if &magic==PYTHON_MAGIC{SessionKind::Python(PythonSession::open(input,password)?)}else{SessionKind::V3(V3Session::open(input,password)?)};
+        let kind=if &magic==V1_MAGIC{SessionKind::V1(V1Session::open(input,password)?)}else{SessionKind::V3(V3Session::open(input,password)?)};
         Ok(Self{kind})
     }
-    pub(crate) fn verify<R:Read+Seek>(&mut self,input:&mut R)->io::Result<Verified>{match &mut self.kind{SessionKind::V3(s)=>s.verify(input),SessionKind::Python(s)=>s.verify(input)}}
-    pub(crate) fn decrypt<R:Read+Seek,W:Write>(&mut self,input:&mut R,out:&mut W)->io::Result<Verified>{match &mut self.kind{SessionKind::V3(s)=>s.decrypt(input,out),SessionKind::Python(s)=>s.decrypt(input,out)}}
+    pub(crate) fn verify<R:Read+Seek>(&mut self,input:&mut R)->io::Result<Verified>{match &mut self.kind{SessionKind::V3(s)=>s.verify(input),SessionKind::V1(s)=>s.verify(input)}}
+    pub(crate) fn decrypt<R:Read+Seek,W:Write>(&mut self,input:&mut R,out:&mut W)->io::Result<Verified>{match &mut self.kind{SessionKind::V3(s)=>s.decrypt(input,out),SessionKind::V1(s)=>s.decrypt(input,out)}}
 }
 pub(crate) fn supported_archive_shape(magic:&[u8;10],len:u64)->bool{
-    (magic==MAGIC&&len>=MIN_ARCHIVE as u64)||(magic==PYTHON_MAGIC&&len>=(PYTHON_HEADER+TAG)as u64&&len<=(PYTHON_HEADER+TAG)as u64+PYTHON_MAX_STREAM)
+    (magic==MAGIC&&len>=MIN_ARCHIVE as u64)||(magic==V1_MAGIC&&len>=(V1_HEADER+TAG)as u64&&len<=(V1_HEADER+TAG)as u64+V1_MAX_STREAM)
 }
 pub fn authenticate_file(path: &Path, password: &[u8]) -> io::Result<Verified> {
     // Reject junctions/symlinks. On Windows deny write/delete sharing during
@@ -476,14 +476,15 @@ mod batch_tests{
     }
 }
 
-#[cfg(test)]mod legacy_recovery_tests{
+#[cfg(test)] #[path="../tests/support/mod.rs"] mod support;
+#[cfg(test)]mod revision_one_tests{
     use super::*;use std::io::Cursor;
-    const PASS:&[u8]="Fixture-mật-khẩu-2026".as_bytes();
+    const PASS:&[u8]=support::PASSWORD;
     #[test]fn authenticates_legacy_revision_01_fixture(){
-        let input=include_bytes!("../tests/fixtures/python-v1.lock");
-        let tar=include_bytes!("../tests/fixtures/python-v1.tar");
-        let mut out=Vec::new();let v=decrypt_into(&mut Cursor::new(input),PASS,&mut out).unwrap();
-        assert_eq!(out.as_slice(),tar);assert_eq!(v.tar_sha256,openssl::sha::sha256(tar));
+        let input=support::revision_one(&support::sample_tar());
+        let tar=support::sample_tar();
+        let mut out=Vec::new();let v=decrypt_into(&mut Cursor::new(&input),PASS,&mut out).unwrap();
+        assert_eq!(out,tar);assert_eq!(v.tar_sha256,openssl::sha::sha256(&tar));
         let mut damaged=input.to_vec();let last=damaged.len()-1;damaged[last]^=1;
         let mut out=Vec::new();assert!(decrypt_into(&mut Cursor::new(damaged),PASS,&mut out).is_err());assert!(out.is_empty());
     }
