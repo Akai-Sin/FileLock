@@ -374,8 +374,8 @@ impl App{
         let font=font(14,false,scale(hwnd));
         let mut a=Self{hwnd,controls:vec![],buttons:vec![],canvas_focus:None,canvas_pressed:None,font,log_font:null_mut(),log_scroll:(-1,-1,-1),last_log_check:Instant::now(),first_frame_ready:false,label_fonts:BTreeMap::new(),scene:None,frame:None,particles:crate::renderer::Particles::new(),header:crate::renderer::header_rgba(),last_motion:Instant::now(),hover:None,wheel_remainder:0,renderer:Renderer::new(),icon,scroll:0,moving:false,show_pw:false,busy:false,active_action:0,rx:None,conflict_rx:None,guards:BTreeMap::new(),status:"● CHƯA CHỌN THƯ MỤC".into(),detail:"Chọn đường dẫn thư mục hoặc tệp .lock để kiểm tra.".into(),current:"Chưa chọn đường dẫn".into(),saved_label:"Chưa lưu mật khẩu".into(),saved_color:SOFT,path_dirty:None,footer:"Sẵn sàng".into(),logs:vec![],start:Instant::now(),force_gdi:std::env::args().any(|x|x=="--gdi")};
         for (id,secret) in [(ID_FOLDER,false),(ID_PW,true),(ID_PROFILE,false),(ID_CHROME,false)]{let h=child(hwnd,"EDIT","",WS_TABSTOP|ES_AUTOHSCROLL as u32|if secret{ES_PASSWORD as u32}else{0},id);SendMessageW(h,EM_SETLIMITTEXT,if secret{1024}else{32767},0);a.add(id,h);init_flat_edit(h,secret);if secret{set_password_visibility(h,false);}}
-        let h=child(hwnd,"EDIT","",WS_BORDER|ES_MULTILINE as u32|ES_AUTOVSCROLL as u32|ES_READONLY as u32,ID_LOG);a.add(ID_LOG,h);
-        SendMessageW(h,EM_SETMARGINS,3,((px(9,scale(hwnd))as isize)<<16)|px(9,scale(hwnd))as isize);
+        let h=child(hwnd,"EDIT","",ES_MULTILINE as u32|ES_AUTOVSCROLL as u32|ES_READONLY as u32,ID_LOG);a.add(ID_LOG,h);
+        SendMessageW(h,EM_SETMARGINS,3,0);
         a.log_font=log_font(scale(hwnd));if !a.log_font.is_null(){SendMessageW(h,WM_SETFONT,a.log_font as usize,0);}
         let bar=child(hwnd,"FileLockLogBar","",0,LOG_BAR);a.add(LOG_BAR,bar);
         for (id,t,enabled) in [(OPEN,"↗  MỞ THƯ MỤC",true),(LOCK,if FINALIZE{"🔒  KHÓA THƯ MỤC"}else{"🔒  TẠO BẢN MÃ HÓA"},true),(REFRESH,"↻  LÀM MỚI TRẠNG THÁI",true),(CLEAR,"Xóa nhật ký",true),(BROWSE,"DUYỆT",true),(CHANGE,"ĐỔI MẬT KHẨU",true),(FORGET,"XÓA ĐÃ LƯU",true),(SHOW,"HIỆN",true),(UNLOCK,if FINALIZE{"▣  MỞ KHÓA FILELOCK"}else{"▣  KHÔI PHỤC BẢN SAO"},true),(BROWSE_PROFILE,"DUYỆT",true),(BROWSE_CHROME,"DUYỆT",true),(CACHE,"DỌN CACHE",true),(LAUNCH,"▶  MỞ CHROME PROFILE",true)]{a.buttons.push(MainCanvasButton::new(id,t,enabled));}
@@ -500,7 +500,7 @@ impl App{
         }
     }
     unsafe fn layout(&mut self){if IsIconic(self.hwnd)!=0{return;}let mut r:RECT=std::mem::zeroed();GetClientRect(self.hwnd,&mut r);let s=scale(self.hwnd);let top=if custom(){px(34,s)}else{0};let l=Layout::new((r.right as f32/s).round() as i32);let full=px(HEIGHT,s)+top;self.scroll=self.scroll.clamp(0,(full-r.bottom).max(0));
-        let x=l.left;let p=x+21;let rgt=l.right;let q=rgt+21;let lw=l.lw;let rw=l.rw;let placements=[(OPEN,Rect::new(p-3,386,lw-36,36)),(LOCK,Rect::new(p-3,432,lw-36,36)),(REFRESH,Rect::new(p-3,478,lw-36,36)),(CLEAR,Rect::new(x+lw-116,640,96,23)),(ID_LOG,Rect::new(p-3,669,lw-51,193)),(LOG_BAR,Rect::new(x+lw-37,669,15,193)),(BROWSE,Rect::new(rgt+rw-94,191,74,39)),(CHANGE,Rect::new(rgt+rw-254,323,136,31)),(FORGET,Rect::new(rgt+rw-110,323,90,31)),(SHOW,Rect::new(rgt+rw-94,388,74,37)),(UNLOCK,Rect::new(q,465,rw-42,37)),(BROWSE_PROFILE,Rect::new(rgt+rw-94,621,74,36)),(BROWSE_CHROME,Rect::new(rgt+rw-94,698,74,36)),(AUTO,Rect::new(q,747,rw-42,24)),(CACHE,Rect::new(rgt+rw-140,773,119,27)),(LAUNCH,Rect::new(q,841,rw-42,37))];
+        let x=l.left;let p=x+21;let rgt=l.right;let q=rgt+21;let lw=l.lw;let rw=l.rw;let placements=[(OPEN,Rect::new(p-3,386,lw-36,36)),(LOCK,Rect::new(p-3,432,lw-36,36)),(REFRESH,Rect::new(p-3,478,lw-36,36)),(CLEAR,Rect::new(x+lw-116,640,96,23)),(ID_LOG,Rect::new(p+7,678,lw-71,175)),(LOG_BAR,Rect::new(x+lw-33,669,15,193)),(BROWSE,Rect::new(rgt+rw-94,191,74,39)),(CHANGE,Rect::new(rgt+rw-254,323,136,31)),(FORGET,Rect::new(rgt+rw-110,323,90,31)),(SHOW,Rect::new(rgt+rw-94,388,74,37)),(UNLOCK,Rect::new(q,465,rw-42,37)),(BROWSE_PROFILE,Rect::new(rgt+rw-94,621,74,36)),(BROWSE_CHROME,Rect::new(rgt+rw-94,698,74,36)),(AUTO,Rect::new(q,747,rw-42,24)),(CACHE,Rect::new(rgt+rw-140,773,119,27)),(LAUNCH,Rect::new(q,841,rw-42,37))];
         let mut defer=BeginDeferWindowPos(placements.len() as i32+4);for (id,b) in placements.into_iter().chain(main_edit_boxes(l)) {let outer=scaled_rect(b,s,top-self.scroll);if let Some(button)=self.button_mut(id){button.rect=outer;button.visible=(!custom()||outer.y>=top)&&outer.y+outer.h>top&&outer.y<r.bottom;continue;}let h=self.control(id);let inner=if [ID_FOLDER,ID_PW,ID_PROFILE,ID_CHROME].contains(&id){centered_edit_rect(h,outer)}else{outer};let (xx,yy,ww,hh)=(inner.x,inner.y,inner.w,inner.h);if custom(){ShowWindow(h,if outer.y<top{SW_HIDE}else{SW_SHOWNA});}if !defer.is_null(){defer=DeferWindowPos(defer,h,null_mut(),xx,yy,ww,hh,SWP_NOZORDER|SWP_NOACTIVATE);}else{MoveWindow(h,xx,yy,ww,hh,1);}}if !defer.is_null(){EndDeferWindowPos(defer);}self.canvas_pressed=None;self.hover=self.hover_at_cursor();InvalidateRect(self.hwnd,null(),0);
     }
     unsafe fn read_password(&mut self)->Option<Zeroizing<Vec<u8>>>{
@@ -776,6 +776,8 @@ impl App{
         if let Some(header)=&self.header{
             crate::renderer::overlay_rgba(pixels,w,h,px(25,s),top+px(21,s)-self.scroll,px(56,s),px(56,s),header,56,56);
         }else{DrawIconEx(mem,px(25,s),top+px(21,s)-self.scroll,self.icon,px(56,s),px(56,s),0,null_mut(),DI_NORMAL);}
+        // Frame the log on the canvas, keeping the native text area inset like Tk Text.
+        draw_edit_box(mem,scaled_rect(Rect::new(l.left+18,669,l.lw-51,193),s,top-self.scroll),null_mut(),s);
         for (id,r) in main_edit_boxes(l){draw_edit_box(mem,scaled_rect(r,s,top-self.scroll),self.control(id),s);}
         let p=l.left+21;let q=l.right+21;
         for y in [527,625]{fill(mem,Rect::new(px(p-3,s),top+px(y,s)-self.scroll,px(l.lw-36,s),1),BORDER);}
@@ -870,6 +872,44 @@ unsafe extern "system" fn canvas_button_proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM,id
     }
     result
 }
+// Design coordinates are 16 x 16. Leave the keyhole transparent to the gradient.
+fn lock_ink(x:f32,y:f32)->bool{
+    let dx=(x-8.0).abs();
+    let dy=(5.0-y).max(0.0);
+    let radius2=dx*dx+dy*dy;
+    let shackle=y<=7.5 && (6.25..=20.25).contains(&radius2);
+    let corner_x=(dx-4.5).max(0.0);
+    let corner_y=((y-11.0).abs()-2.5).max(0.0);
+    let body=corner_x*corner_x+corner_y*corner_y<=4.0;
+    let hole=dx*dx+(y-10.5)*(y-10.5)<=2.25 || (dx<=0.85 && (10.5..=13.5).contains(&y));
+    shackle || (body && !hole)
+}
+unsafe fn draw_lock_mark(dc:HDC,r:RECT,left:i32,top:i32,n:i32,colors:(u32,u32,u32)){
+    // Cache coverage across animation frames, not the button's hover/disabled colors.
+    thread_local!{static MASK:RefCell<(i32,Vec<u8>)>=RefCell::new((0,Vec::new()));}
+    MASK.with(|cache|{
+        let mut mask=cache.borrow_mut();
+        if mask.0!=n{
+            let step=4.0/n as f32;
+            let mut coverage=Vec::with_capacity((n*n) as usize);
+            for y in 0..n{for x in 0..n{
+                let mut count=0u8;
+                for j in 0..4{for i in 0..4{
+                    count+=lock_ink(((4*x+i) as f32+0.5)*step,((4*y+j) as f32+0.5)*step) as u8;
+                }}
+                coverage.push(count);
+            }}
+            *mask=(n,coverage);
+        }
+        for x in 0..n{
+            let bg=blend(colors.0,colors.1,(left+x-r.left) as f32/(r.right-r.left).max(1) as f32);
+            for y in 0..n{
+                let a=mask.1[(y*n+x) as usize];
+                if a!=0{SetPixelV(dc,left+x,top+y,rgb(blend(bg,colors.2,a as f32/16.0)));}
+            }
+        }
+    });
+}
 unsafe fn paint_canvas_button(dc:HDC,r:RECT,text:&[u16],f:HFONT,colors:(u32,u32,u32),focus:bool){
     crate::renderer::horizontal_gradient(dc,Rect::new(r.left,r.top,r.right-r.left,r.bottom-r.top),colors.0,colors.1);
     let mut rr=r;let old=SelectObject(dc,f);
@@ -879,21 +919,10 @@ unsafe fn paint_canvas_button(dc:HDC,r:RECT,text:&[u16],f:HFONT,colors:(u32,u32,
     if let Some(label)=lock_caption(&t){
         let mut measured:SIZE=std::mem::zeroed();
         GetTextExtentPoint32W(dc,label.as_ptr(),label.len() as i32,&mut measured);
-        let icon=(measured.cy*3/4).max(9);let gap=(icon/2).max(3);
+        let icon=measured.cy.clamp(12,96).min((r.bottom-r.top).max(1));
+        let gap=(icon*3/8).max(3);
         let left=r.left+((r.right-r.left-measured.cx-icon-gap)/2).max(0);
-        let y=r.top+(r.bottom-r.top-icon)/2;
-        let pen=CreatePen(PS_SOLID,(icon/7).max(1),rgb(colors.2));
-        if !pen.is_null(){
-            let previous=SelectObject(dc,pen);
-            MoveToEx(dc,left+icon/4,y+icon/2,null_mut());
-            LineTo(dc,left+icon/4,y+icon/4);
-            LineTo(dc,left+icon/3,y+1);
-            LineTo(dc,left+icon*2/3,y+1);
-            LineTo(dc,left+icon*3/4,y+icon/4);
-            LineTo(dc,left+icon*3/4,y+icon/2);
-            SelectObject(dc,previous);DeleteObject(pen);
-        }
-        fill(dc,Rect::new(left,y+icon/2,icon,icon-icon/2),colors.2);
+        draw_lock_mark(dc,r,left,r.top+(r.bottom-r.top-icon)/2,icon,colors);
         rr.left=left+icon+gap;
         DrawTextW(dc,label.as_ptr() as *mut u16,label.len() as i32,&mut rr,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
     }else{DrawTextW(dc,t.as_mut_ptr(),t.len()as i32,&mut rr,flags);}
@@ -945,16 +974,28 @@ fn thumb(h:i32,first:i32,total:i32,page:i32)->(i32,i32){
     let size=((h as i64*page as i64/total.max(1)as i64)as i32).clamp(12.min(h),h);
     let top=((h-size)as i64*first.clamp(0,max)as i64/max as i64)as i32;(top,size)
 }
+fn log_grip(width:i32,y:i32,size:i32)->Rect{
+    let inset=((width*2+7)/15).min((width-1).max(0)/2);
+    Rect::new(inset,y,(width-2*inset).max(1),size)
+}
 unsafe extern "system" fn log_bar_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
     let log=GetDlgItem(GetParent(hwnd),ID_LOG);
     match msg{
         WM_ERASEBKGND=>return 1,
         WM_PAINT=>{let mut ps:PAINTSTRUCT=std::mem::zeroed();let dc=BeginPaint(hwnd,&mut ps);let mut r:RECT=std::mem::zeroed();GetClientRect(hwnd,&mut r);let(first,total,page)=log_metrics(log);let(y,size)=thumb(r.bottom,first,total,page);
-            fill(dc,Rect::new(0,0,r.right,r.bottom),FIELD);let mut cursor:POINT=std::mem::zeroed();let hover=GetCursorPos(&mut cursor)!=0&&WindowFromPoint(cursor)==hwnd&&ScreenToClient(hwnd,&mut cursor)!=0&&cursor.y>=y&&cursor.y<y+size;let c=if GetCapture()==hwnd{ACCENT}else if hover{BORDER}else{RAISED};fill(dc,Rect::new(0,y,r.right.max(1),size),c);EndPaint(hwnd,&ps);return 0;},
+            fill(dc,Rect::new(0,0,r.right,r.bottom),FIELD);let mut cursor:POINT=std::mem::zeroed();let hover=GetCursorPos(&mut cursor)!=0&&WindowFromPoint(cursor)==hwnd&&ScreenToClient(hwnd,&mut cursor)!=0&&cursor.y>=y&&cursor.y<y+size;let c=if GetCapture()==hwnd{ACCENT}else if hover{BORDER}else{RAISED};let grip=log_grip(r.right,y,size);
+            fill(dc,grip,if c==RAISED{BORDER}else{blend(c,ACCENT,0.35)});
+            if grip.w>2 && size>2{fill(dc,Rect::new(grip.x+1,y+1,grip.w-2,size-2),c);}EndPaint(hwnd,&ps);return 0;},
         WM_LBUTTONDOWN|WM_MOUSEMOVE=>{
             if msg==WM_MOUSEMOVE&&GetCapture()!=hwnd{let mut track=TRACKMOUSEEVENT{cbSize:std::mem::size_of::<TRACKMOUSEEVENT>()as u32,dwFlags:TME_LEAVE,hwndTrack:hwnd,dwHoverTime:0};TrackMouseEvent(&mut track);InvalidateRect(hwnd,null(),0);return 0;}
             let mut r:RECT=std::mem::zeroed();GetClientRect(hwnd,&mut r);let(first,total,page)=log_metrics(log);let(y,size)=thumb(r.bottom,first,total,page);let pos=((l>>16)as i16)as i32;
-            if msg==WM_LBUTTONDOWN{let offset=if pos>=y&&pos<y+size{pos-y}else{size/2};SetWindowLongPtrW(hwnd,GWLP_USERDATA,(offset+1)as isize);SetCapture(hwnd);}
+            if msg==WM_LBUTTONDOWN{if total<=page{return 0;}
+                if pos<y || pos>=y+size{
+                    let lines=if pos<y{-page}else{page};
+                    SendMessageW(log,EM_LINESCROLL,0,lines as isize);
+                    InvalidateRect(hwnd,null(),0);return 0;
+                }
+                let offset=pos-y;SetWindowLongPtrW(hwnd,GWLP_USERDATA,(offset+1)as isize);SetCapture(hwnd);}
             let offset=(GetWindowLongPtrW(hwnd,GWLP_USERDATA)as i32-1).max(0);let track=(r.bottom-size).max(1);let target=((pos-offset).clamp(0,track)as i64*(total-page).max(0)as i64/track as i64)as i32;
             SendMessageW(log,EM_LINESCROLL,0,(target-first)as isize);InvalidateRect(hwnd,null(),0);return 0;
         },
@@ -965,7 +1006,20 @@ unsafe extern "system" fn log_bar_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRE
         _=>{}
     }DefWindowProcW(hwnd,msg,w,l)
 }
-#[cfg(test)]mod scroll_tests{use super::*;#[test]fn thumb_bounds(){assert_eq!(thumb(193,0,1,10),(0,193));let(t,n)=thumb(193,90,100,10);assert_eq!(t+n,193);assert_eq!(thumb(3,5,10,1).1,3);}}
+#[cfg(test)]mod scroll_tests{use super::*;
+    #[test]fn lock_silhouette_and_keyhole(){
+        assert!(lock_ink(8.0,1.5) && lock_ink(4.5,6.0) && lock_ink(11.5,6.0));
+        assert!(!lock_ink(8.0,4.0) && !lock_ink(8.0,10.5) && !lock_ink(8.0,13.0));
+        assert!(lock_ink(5.0,11.0) && lock_ink(8.0,14.5));
+    }
+    #[test]fn log_track_has_symmetric_gutters(){
+        for w in [15,19,23,30]{
+            let g=log_grip(w,7,40);
+            assert_eq!(g.x*2+g.w,w);assert_eq!((g.y,g.h),(7,40));
+        }
+        assert_eq!(log_grip(15,0,193).w,11);
+    }
+    #[test]fn thumb_bounds(){assert_eq!(thumb(193,0,1,10),(0,193));let(t,n)=thumb(193,90,100,10);assert_eq!(t+n,193);assert_eq!(thumb(3,5,10,1).1,3);}}
 // A standard Win32 modal dialog with a FileLock palette and native controls.
 // Dialog manager owns the modal loop, owner disabling and keyboard navigation.
 // Confirmation semantics are identical to the replaced MessageBox calls.
