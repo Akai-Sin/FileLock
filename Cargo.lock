@@ -201,6 +201,7 @@ dependencies = [
  "tar",
  "windows",
  "windows-core",
+ "windows-future",
  "windows-sys",
  "zeroize",
 ]

@@ -77,6 +77,7 @@ pub fn private_dir(path:&Path)->io::Result<File>{
     #[cfg(windows)] {win::private_dir(path,true,true)}
     #[cfg(not(windows))] {let _=path;Err(io::Error::new(io::ErrorKind::Unsupported,"Cần NTFS DACL trên Windows"))}
 }
+#[cfg(windows)] pub(crate) fn movable_store_dir(path:&Path)->io::Result<File>{win::private_dir(path,false,true)}
 #[cfg(windows)] pub(crate) fn private_store_dir(path:&Path,create:bool)->io::Result<File>{win::private_dir(path,create,false)}
 #[cfg(windows)] pub(crate) fn delete_marker(f:&File)->io::Result<()> {win::delete_marker(f)}
 // Cache deletion is restricted to a pre-opened exclusive regular-file handle.

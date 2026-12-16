@@ -8,7 +8,9 @@ Sử dụng: chọn thư mục, nhập mật khẩu tối thiểu 8 ký tự và
 
 Build: cargo build --release --target x86_64-pc-windows-msvc. CI đóng gói FileLock.zip. Bản mặc định bật khóa/mở khóa thật; --no-default-features chỉ sao lưu/khôi phục bản sao. Chưa nghiệm thu đầy đủ Windows.
 
-Lần khóa đầu: nhập mật khẩu và xác nhận lại. Những lần khóa sau: để trống ô mật khẩu, FileLock tự dùng mật khẩu đã lưu bằng DPAPI. Mở khóa và KIỂM TRA .lock luôn yêu cầu nhập mật khẩu. Sau khi khôi phục thành công, lưu mật khẩu đã xác thực cho đúng thư mục khôi phục. ĐỔI MẬT KHẨU khi đã mở khóa; XÓA ĐÃ LƯU để thiết lập lại lần khóa sau. DPAPI không chống được mã độc chạy dưới cùng tài khoản Windows. Không dùng lại archive 02 trong app mới.
+Lần khóa đầu: nhập mật khẩu và xác nhận lại. Những lần khóa sau: để trống ô mật khẩu, FileLock tự dùng mật khẩu đã lưu bằng DPAPI. Mở khóa và KIỂM TRA .lock vẫn xác thực mật khẩu của tệp. Nếu quên, chọn đúng đường dẫn gốc, bấm Quên mật khẩu dưới HIỆN và xác minh Windows Hello. FileLock điền bản lưu ở dạng ẩn trong 60 giây hoặc đến khi bạn chỉnh sửa. Bấm MỞ KHÓA FILELOCK để mở. Không tự mở hoặc đổi mật khẩu. Tính năng này cần bản lưu DPAPI còn đọc được của tài khoản Windows hiện tại. Nếu đã mất bản lưu, cần mật khẩu gốc. Không chia sẻ PIN Windows với người khác.
+
+Dữ liệu ứng dụng nằm tại %LOCALAPPDATA%\FileLock\Vault. Đóng các bản cũ trước lần chạy đầu. Kho FileLock-Rust-passwords được di chuyển nguyên thư mục, giữ mật khẩu, hồ sơ ACL và cài đặt. FileLock không nhập settings.json của Python. Nếu có cả hai kho, ứng dụng không trộn hoặc ghi đè. Hãy sao lưu cả hai và kiểm tra trước khi tiếp tục. Sau khi khôi phục thành công, lưu mật khẩu đã xác thực cho đúng thư mục khôi phục. ĐỔI MẬT KHẨU khi đã mở khóa; XÓA ĐÃ LƯU để thiết lập lại lần khóa sau. DPAPI không chống được mã độc chạy dưới cùng tài khoản Windows. Không dùng lại archive 02 trong app mới.
 
 Anti-Delete bổ sung chặn ghi thuộc tính/EA của archive. Nếu thư mục cha có DELETE_CHILD, app cảnh báo có thể bị vượt qua khi đóng app; không tự sửa ACL thư mục cha. Giữ bản sao dự phòng.
 

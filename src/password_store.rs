@@ -35,7 +35,41 @@ fn unpack(k:&str,b:&[u8])->io::Result<Zeroizing<Vec<u8>>>{
     if n!=k.len()||b.get(4..4+n)!=Some(k.as_bytes()){return Err(invalid("Mật khẩu đã lưu không thuộc đường dẫn này"));}
     let p=b.get(4+n..).ok_or_else(||invalid("Thiếu mật khẩu"))?;if p.is_empty()||p.len()>4096||std::str::from_utf8(p).is_err(){return Err(invalid("Mật khẩu đã lưu không hợp lệ"));}Ok(Zeroizing::new(p.to_vec()))
 }
-fn root()->io::Result<PathBuf>{let p=std::env::var_os("LOCALAPPDATA").ok_or_else(||invalid("Không tìm thấy LOCALAPPDATA"))?;Ok(PathBuf::from(p).join("FileLock-Rust-passwords"))}
+fn present(p:&Path)->io::Result<bool>{
+    match fs::symlink_metadata(p){
+        Ok(_)=>Ok(true),
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(false),
+        Err(e)=>Err(e),
+    }
+}
+fn open_at(base:&Path)->io::Result<Store>{
+    // Python may already own FileLock/settings.json. Never alter its parent ACL.
+    let _base=win_fs::pin_parents(base)?;
+    let app=base.join("FileLock");
+    if !present(&app)?{
+        match fs::create_dir(&app){
+            Ok(())=>{},
+            Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},
+            Err(e)=>return Err(e),
+        }
+    }
+    let _app=win_fs::pin_parents(&app)?;
+    let old=base.join("FileLock-Rust-passwords");
+    let vault=app.join("Vault");
+    if present(&old)?{
+        if present(&vault)?{
+            return Err(invalid("Có cả kho cũ và FileLock\\Vault. Giữ nguyên cả hai để kiểm tra, không tự ghi đè."));
+        }
+        // An active Store holds a directory handle denying DELETE, which
+        // blocks this move. Validate owner, protected DACL and guard first.
+        let dir=win_fs::movable_store_dir(&old)?;
+        let marker=win_fs::pin(&old.join("store.guard"),false)?;
+        drop(marker);
+        win_fs::rename_held(&dir,&vault)?;
+        drop(dir);
+    }
+    Store::open(vault)
+}
 struct Store{root:PathBuf,_parents:Vec<File>,_dir:File,_lock:File}
 impl Store{
     fn open(root:PathBuf)->io::Result<Self>{
@@ -77,7 +111,10 @@ impl Store{
         let p=self.path(k);let f=match win_fs::pin_for_verified_removal(&p,false){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e)};win_fs::remove_verified_entry(&f,false)?;drop(f);Ok(())
     }
 }
-fn open()->io::Result<Store>{Store::open(root()?)}
+fn open()->io::Result<Store>{
+    let base=std::env::var_os("LOCALAPPDATA").ok_or_else(||invalid("Không tìm thấy LOCALAPPDATA"))?;
+    open_at(Path::new(&base))
+}
 // Only explicitly selected paths are persisted. No password, log, command
 // line, or auto-execution state is included in this separate DPAPI record.
 const UI_MAGIC:&[u8]=b"FileLock-Rust-ui\0";
@@ -146,6 +183,29 @@ pub fn change(path:&Path,old:&[u8],new:&[u8])->io::Result<()> {
     }
     #[test]fn key_suffix_and_case(){assert_eq!(key(Path::new(r"c:\Test\Folder.lock")).unwrap(),key(Path::new(r"C:\Test\Folder")).unwrap());assert_ne!(key(Path::new(r"C:\Test\Folder")).unwrap(),key(Path::new(r"C:\Test\folder")).unwrap());assert!(key(Path::new("relative")).is_err());}
     #[test]fn bound_record(){let b=pack("path",b"some-password").unwrap();assert_eq!(unpack("path",&b).unwrap().as_slice(),b"some-password");assert!(unpack("other",&b).is_err());assert!(unpack("path",&b[..MAGIC.len()+2]).is_err());}
+    #[test]fn migrate_private_vault_without_overwriting_python_or_another_store(){
+        let mut rnd=[0;16];openssl::rand::rand_bytes(&mut rnd).unwrap();
+        let base=std::env::temp_dir().join(format!("fl-vault-{:032x}",u128::from_le_bytes(rnd)));
+        let app=base.join("FileLock");fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("settings.json"),b"legacy").unwrap();
+        let old=base.join("FileLock-Rust-passwords");
+        let store=Store::open(old.clone()).unwrap();
+        store.write("test",b"synthetic-password").unwrap();
+        store.write_ui(&["folder".into(),"profile".into(),"chrome".into()]).unwrap();
+        assert!(open_at(&base).is_err());
+        drop(store);
+        for _ in 0..2{
+            let migrated=open_at(&base).unwrap();
+            assert_eq!(migrated.read("test").unwrap().unwrap().as_slice(),b"synthetic-password");
+            assert_eq!(migrated.read_ui().unwrap().unwrap()[0],"folder");
+        }
+        assert!(!old.exists());
+        assert_eq!(fs::read(app.join("settings.json")).unwrap(),b"legacy");
+        Store::open(old.clone()).unwrap().write("test",b"other").unwrap();
+        assert!(open_at(&base).is_err());
+        assert!(old.exists()&&app.join("Vault").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
     #[test]fn store_roundtrip(){let mut rnd=[0;16];openssl::rand::rand_bytes(&mut rnd).unwrap();let p=std::env::temp_dir().join(format!("filelock-pw-test-{}",rnd.iter().map(|x|format!("{x:02x}")).collect::<String>()));{let s=Store::open(p.clone()).unwrap();assert!(s.read("a").unwrap().is_none());s.write("a",b"test-password").unwrap();assert_eq!(s.read("a").unwrap().unwrap().as_slice(),b"test-password");assert!(Store::open(p.clone()).is_err());s.write("a",b"new-password").unwrap();assert_eq!(s.read("a").unwrap().unwrap().as_slice(),b"new-password");fs::copy(s.path("a"),s.path("b")).unwrap();assert!(s.read("b").is_err());s.forget("a").unwrap();assert!(s.read("a").unwrap().is_none());let paths=["folder".to_owned(),"profile".to_owned(),"chrome".to_owned()];s.write_ui(&paths).unwrap();assert_eq!(s.read_ui().unwrap(),Some(paths));} {let s=Store::open(p.clone()).unwrap();assert!(s.read("a").unwrap().is_none());assert_eq!(s.read_ui().unwrap().unwrap()[1],"profile");}fs::remove_dir_all(p).unwrap();}
 }
 
