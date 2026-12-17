@@ -192,8 +192,8 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'workflow_dispatch' && inputs.publish) ||
-       (github.event_name == 'push' && github.event.before == 'c2eb3c9ee3cda3412ec4c03bc404f29858bc4056' &&
-        github.event.head_commit.message == 'Merge portable folder fix and publish FileLock for Windows'))
+       (github.event_name == 'push' && github.event.before == '4e0d5813ad0bd3b6b7d5abe2626fd2836648be26' &&
+        github.event.head_commit.message == 'Merge activity log fixes and publish FileLock for Windows'))
     concurrency: filelock-publish
     needs: [build, audit]
     runs-on: ubuntu-24.04

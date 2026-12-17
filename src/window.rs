@@ -390,7 +390,7 @@ impl App{
         let bar=child(hwnd,"FileLockLogBar","",0,LOG_BAR);a.add(LOG_BAR,bar);
         for (id,t,enabled) in [(OPEN,"📂  MỞ THƯ MỤC",true),(LOCK,if FINALIZE{"🔒  KHÓA THƯ MỤC"}else{"🔒  TẠO BẢN MÃ HÓA"},true),(REFRESH,"↻  LÀM MỚI TRẠNG THÁI",true),(CLEAR,"Xóa nhật ký",true),(BROWSE,"DUYỆT",true),(CHANGE,"ĐỔI MẬT KHẨU",true),(FORGET,"XÓA ĐÃ LƯU",true),(SHOW,"HIỆN",true),(RECOVER_PASSWORD,"Quên mật khẩu",true),(UNLOCK,if FINALIZE{"▣  MỞ KHÓA FILELOCK"}else{"▣  KHÔI PHỤC BẢN SAO"},true),(BROWSE_PROFILE,"DUYỆT",true),(BROWSE_CHROME,"DUYỆT",true),(CACHE,"DỌN CACHE",true),(LAUNCH,"▶  MỞ CHROME PROFILE",true)]{a.buttons.push(MainCanvasButton::new(id,t,enabled));}
         a.buttons.push(MainCanvasButton::new(AUTO,"Tự mở Chrome Profile sau khi mở khóa",FINALIZE));
-        a.log(if FINALIZE{"Giao diện đã sẵn sàng. Chọn thư mục và bắt đầu."}else{"Rust preview: tạo bản mã hóa và khôi phục bản sao; không xóa thư mục gốc hoặc tệp .lock."});
+        a.log(if FINALIZE{"Giao diện đã sẵn sàng. Chọn thư mục và bắt đầu."}else{"Chế độ thử nghiệm chỉ tạo bản sao và giữ nguyên dữ liệu gốc."});
         if restore_ui{
             match password_store::load_ui_paths(){
                 Ok(Some(paths))=>{for (id,path) in [ID_FOLDER,ID_PROFILE,ID_CHROME].into_iter().zip(paths){set_text(a.control(id),&path);}},
@@ -504,9 +504,9 @@ impl App{
         let p=if selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!selected.is_dir(){selected}else{archive_path(&selected)};
         if !p.is_file()||self.guards.contains_key(&p){return;}
         match ArchiveGuard::hold_protected(&p){
-            Ok(Some(g))=>{self.guards.insert(p,g);self.log("Đã giữ lại bảo vệ chống xóa/ghi của tệp .lock. Không xác thực nội dung hoặc mở khóa.");},
+            Ok(Some(g))=>{self.guards.insert(p,g);self.log("Đang chặn ghi và xóa tệp .lock. Chưa xác thực nội dung.");},
             Ok(None)=>{},
-            Err(e)=>self.log(&format!("Không khôi phục được handle chống xóa: {e}"))
+            Err(e)=>self.log(&format!("Không thể bật lại chế độ chống xóa tệp .lock: {e}"))
         }
     }
     unsafe fn layout(&mut self){if IsIconic(self.hwnd)!=0{return;}let mut r:RECT=std::mem::zeroed();GetClientRect(self.hwnd,&mut r);let s=scale(self.hwnd);let top=if custom(){px(34,s)}else{0};let l=Layout::new((r.right as f32/s).round() as i32);let full=px(HEIGHT,s)+top;self.scroll=self.scroll.clamp(0,(full-r.bottom).max(0));
@@ -523,10 +523,10 @@ impl App{
         if archive_path(&p).is_file(){
             themed_message(self.hwnd,wide("Thư mục đang được khóa. Vui lòng mở khóa bằng mật khẩu hiện tại trước khi đổi mật khẩu.").as_ptr(),wide("Yêu cầu mở khóa").as_ptr(),MB_OK|MB_ICONWARNING);return;
         }
-        if !p.is_dir()||!p.is_absolute(){self.log("Chọn thư mục đã mở khóa để đổi mật khẩu lưu.");return;}
+        if !p.is_dir()||!p.is_absolute(){self.log("Chọn thư mục đã mở khóa để đổi mật khẩu đã lưu.");return;}
         let Some(values)=password_dialog(self.hwnd,PasswordMode::Change)else{return;};
         let Some(code)=self.confirm_backup()else{return;};
-        let _=self.read_password();self.busy=true;self.active_action=CHANGE;self.refresh();
+        let _=self.read_password();self.busy=true;self.active_action=CHANGE;self.refresh();self.log("Đang đổi mật khẩu đã lưu…");
         let(tx,rx)=mpsc::channel();self.rx=Some(rx);std::thread::spawn(move||{
             let r=password_store::change(&p,&values[0],&values[1],&code).map(|_|WorkerResult{message:"Đã đổi mật khẩu cho lần khóa tiếp theo.".into(),guard:None,selection:Some(p)}).map_err(|e|e.to_string());let _=tx.send(r);
         });
@@ -582,9 +582,9 @@ impl App{
     }
     unsafe fn forget_password(&mut self){
         if self.busy{return;}let _=self.read_password();let selected=self.path(ID_FOLDER);let p=if selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!selected.is_dir(){selected.with_extension("")}else{selected};
-        if !p.is_absolute(){self.log("Chọn đường dẫn trước khi xóa mật khẩu lưu.");return;}
+        if !p.is_absolute(){self.log("Chọn đường dẫn trước khi xóa mật khẩu đã lưu.");return;}
         if themed_message(self.hwnd,wide("Xóa bản lưu cũng vô hiệu hóa mã dự phòng tại đây. Mật khẩu tệp .lock không thay đổi. Hãy chắc chắn rằng bạn vẫn nhớ mật khẩu.").as_ptr(),wide("Xóa mật khẩu đã lưu?").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES{return;}
-        match password_store::forget(&p){Ok(())=>{self.log("Đã xóa mật khẩu đã lưu.");self.refresh();},Err(e)=>self.log(&format!("Không xóa được mật khẩu lưu: {e}"))}
+        match password_store::forget(&p){Ok(())=>{self.log("Đường dẫn này không còn mật khẩu đã lưu.");self.refresh();},Err(e)=>self.log(&format!("Không xóa được mật khẩu đã lưu: {e}"))}
     }
     unsafe fn launch_chrome(&mut self){
         if self.busy{return;}let profile=self.path(ID_PROFILE);let exe=self.path(ID_CHROME);self.busy=true;self.active_action=LAUNCH;self.refresh();
@@ -615,10 +615,10 @@ impl App{
         let archive=if selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!selected.is_dir(){selected}else{archive_path(&selected)};
         if !archive.is_absolute(){self.log("Chọn đường dẫn tuyệt đối.");return;}
         if themed_message(self.hwnd,wide("Chỉ lưu journal hoàn tất mở khóa sang lịch sử nếu thư mục gốc còn và archive/.lock-recovery đều không tồn tại. Không thể xác minh dữ liệu với archive đã mất. Hãy kiểm tra nội dung và sao lưu độc lập trước khi xác nhận. Không xóa hoặc sửa dữ liệu. Tiếp tục?").as_ptr(),wide("Lưu journal lịch sử").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
-        self.busy=true;self.active_action=ACK_UNLOCK;self.refresh();
+        self.busy=true;self.active_action=ACK_UNLOCK;self.refresh();self.log("Đang kiểm tra nhật ký giao dịch mở khóa…");
         let(tx,rx)=mpsc::channel();self.rx=Some(rx);
         std::thread::spawn(move||{
-            let r=folder::archive_orphaned_unlock_journal(&archive).map(|history|WorkerResult{message:format!("Đã lưu journal lịch sử: {}. Chưa xác minh được tính toàn vẹn vì archive không còn; hãy giữ bản sao độc lập.",history.display()),guard:None,selection:Some(archive.with_extension(""))}).map_err(|e|e.to_string());
+            let r=folder::archive_orphaned_unlock_journal(&archive).map(|history|WorkerResult{message:format!("Đã lưu nhật ký giao dịch tại {}. Thiếu tệp .lock để đối chiếu. Hãy giữ bản sao độc lập.",history.display()),guard:None,selection:Some(archive.with_extension(""))}).map_err(|e|e.to_string());
             let _=tx.send(r);
         });
     }
@@ -665,7 +665,7 @@ impl App{
             // Resume an existing archive with its actual password, never the
             // new-password dialog. An explicitly entered password takes priority.
             if pwd.is_empty(){
-                match password_store::load(&p){Ok(Some(saved))=>pwd=saved,Ok(None)=>{},Err(e)=>self.log(&format!("Không đọc được mật khẩu lưu: {e}; nhập mật khẩu archive."))}
+                match password_store::load(&p){Ok(Some(saved))=>pwd=saved,Ok(None)=>{},Err(e)=>self.log(&format!("Không đọc được mật khẩu đã lưu: {e}. Hãy nhập mật khẩu của tệp .lock."))}
             }
             if pwd.is_empty(){let Some(mut values)=password_dialog(self.hwnd,PasswordMode::Unlock)else{return;};pwd=values.remove(0);}
         }else if id==LOCK{
@@ -677,7 +677,7 @@ impl App{
                     backup_code=Some(code);
                     pwd=values.remove(0);
                 },
-                Err(e)=>{self.log(&format!("Không đọc được mật khẩu lưu: {e}. Không tạo bản mã hóa."));return;}
+                Err(e)=>{self.log(&format!("Không đọc được mật khẩu đã lưu: {e}. Không tạo bản mã hóa."));return;}
             }
         }else if pwd.is_empty(){
             let Some(mut values)=password_dialog(self.hwnd,PasswordMode::Unlock)else{return;};
@@ -691,7 +691,7 @@ impl App{
             if (existing_archive||existing_source)&&themed_message(self.hwnd,wide(prompt).as_ptr(),wide("FileLock — xác nhận thao tác").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return;}
             // ACL consent is automatic for every selected lock target, not
             // only Chrome. The explicit operation confirmation remains.
-            self.log("ACL: tự động chấp thuận quyền riêng cho dữ liệu được FileLock xử lý; không khôi phục ACL tùy chỉnh cũ.");
+            self.log("FileLock không khôi phục các quyền truy cập tùy chỉnh cũ.");
             if id==UNLOCK{
                 // Drop only handles for this archive, including paths selected
                 // earlier through a different spelling of the same file.
@@ -700,20 +700,31 @@ impl App{
             }
         }
         self.busy=true;self.active_action=id;self.refresh();
-        self.log(match id{LOCK if finalize=>"Đang tạo archive và đối chiếu nguồn trước khi khóa…",UNLOCK if finalize=>"Đang khôi phục, đối chiếu và hoàn tất mở khóa…",LOCK=>"Đang tạo bản mã hóa; giữ nguyên thư mục nguồn…",UNLOCK=>"Đang xác thực và khôi phục bản sao; giữ nguyên tệp .lock và bản tạm trước đó…",_=>"Đang xác thực AES-256-GCM; không ghi dữ liệu đã giải mã…"});
+        let start=match id{
+            LOCK if finalize&&existing_archive=>"Tiếp tục khóa bằng tệp .lock hiện có",
+            LOCK if finalize=>"Bắt đầu khóa thư mục",
+            LOCK=>"Tạo bản mã hóa và giữ nguyên thư mục nguồn",
+            UNLOCK if recovery=>"Khôi phục bản sao riêng và giữ nguyên dữ liệu cũ",
+            UNLOCK if finalize&&existing_source=>"Tiếp tục mở khóa bằng cách đối chiếu thư mục hiện có",
+            UNLOCK if finalize=>"Bắt đầu mở khóa",
+            UNLOCK=>"Khôi phục bản sao và giữ nguyên tệp .lock",
+            _=>"Kiểm tra tính toàn vẹn của tệp .lock",
+        };
+        self.log(&format!("{start}: {}",p.display()));
         let(tx,rx)=mpsc::channel();self.rx=Some(rx);
         let(events,requests)=mpsc::channel();self.conflict_rx=Some(requests);
         std::thread::spawn(move||{
+            let started=Instant::now();
             let mut ask=|prompt|{let(reply,answer)=mpsc::sync_channel(1);if events.send(ConflictEvent::Ask(prompt,reply)).is_err(){return false;}answer.recv().unwrap_or(false)};
             let mut report=|text:&str|{let _=events.send(ConflictEvent::Log(text.into()));};
             let result=(||->std::io::Result<WorkerResult>{
                 if id==VERIFY{
                     let (guard,v)=ArchiveGuard::hold_verified(&p,&pwd)?;
-                    let mut message=format!("Xác thực thành công: {} byte TAR; SHA-256 {}. Đang giữ handle chống ghi/xóa tới khi thoát FileLock.",v.plaintext_bytes,v.tar_sha256.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""));
+                    let mut message=format!("Xác thực thành công: {} byte TAR; SHA-256 {}. Đang chặn ghi và xóa tệp .lock.",v.plaintext_bytes,v.tar_sha256.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""));
                     match folder::reconcile_completed(&p,&pwd){
-                        Ok(true)=>message.push_str(" Hai bản dữ liệu khớp; đã dọn journal hoàn tất, không xóa dữ liệu."),
+                        Ok(true)=>message.push_str(" Hai bản dữ liệu khớp. Đã dọn nhật ký giao dịch và giữ nguyên dữ liệu."),
                         Ok(false)=>{},
-                        Err(e)=>message.push_str(&format!(" Không thể đối chiếu journal: {e}. Giữ nguyên dữ liệu."))
+                        Err(e)=>message.push_str(&format!(" Không thể đối chiếu nhật ký giao dịch: {e}. Giữ nguyên dữ liệu."))
                     }
                     return Ok(WorkerResult{message,guard:Some((p.clone(),guard)),selection:None});
                 }
@@ -724,18 +735,20 @@ impl App{
                             else if finalize{let tx=folder::prepare_lock_interactive(&p,&pwd,&mut ask,&mut report)?;let path=tx.path().to_path_buf();prepared=Some(tx);path}
                             else{folder::backup_interactive(&p,&pwd,false,&mut ask,&mut report)?};
                         let persisted=match backup_code.as_ref(){
-                            Some(code)=>password_store::remember_with_backup(&p,&pwd,code),
-                            None=>password_store::remember(&p,&pwd),
+                            Some(code)=>password_store::remember_with_backup(&p,&pwd,code).map(|_|password_store::SaveStatus::Saved),
+                            None=>password_store::remember_status(&p,&pwd),
                         };
                         let saved=match persisted{
-                            Ok(())=>"Đã lưu mật khẩu khi khóa.".into(),
-                            Err(e) if finalize=>return Err(std::io::Error::other(format!("Đã tạo archive {}, nhưng không lưu được mật khẩu: {e}. Không xóa nguồn.",v.display()))),
+                            Ok(password_store::SaveStatus::Saved)=>String::from("Đã lưu mật khẩu."),
+                            Ok(password_store::SaveStatus::Unchanged)=>String::from("Giữ nguyên mật khẩu đã lưu."),
+                            Err(e) if finalize=>return Err(std::io::Error::other(format!("Không lưu được mật khẩu: {e}. Đã dừng trước bước xóa nguồn. Giữ tệp {}.",v.display()))),
                             Err(e)=>format!("Không lưu được mật khẩu: {e}")
                         };
                         if finalize{
-                            report("Đang đối chiếu archive và hoàn tất khóa…");
-                            let guard=match prepared{Some(tx)=>tx.finish_interactive(&mut report)?,None=>folder::finalize_lock_guarded(&v,&pwd)?};
-                            let message=format!("Đã khóa thư mục: {}. {saved} ACL: tự động xử lý. Đang giữ handle chống ghi/xóa tới khi thoát FileLock.",v.display());
+                            report(&saved);
+                            report("Đang xác thực tệp .lock và đối chiếu nguồn…");
+                            let guard=match prepared{Some(tx)=>tx.finish_interactive(&mut report)?,None=>folder::resume_lock_interactive(&v,&pwd,&mut report)?};
+                            let message=format!("Đã khóa thư mục. Tệp mã hóa: {}. Đang chặn ghi và xóa tệp .lock.",v.display());
                             return Ok(WorkerResult{message,guard:Some((v.clone(),guard)),selection:Some(v)});
                         }
                         let msg=format!("Đã tạo bản mã hóa; thư mục nguồn vẫn còn: {}. {saved}",v.display());
@@ -743,21 +756,23 @@ impl App{
                     },
                     UNLOCK=>{
                         let mut prepared=None;
-                        let v=if recovery{folder::restore_recovery_copy(&p,&pwd)?}
+                        let v=if recovery{folder::restore_recovery_interactive(&p,&pwd,&mut report)?}
                             else if finalize&&existing_source{filelock::crypto::authenticate_file(&p,&pwd)?;p.with_extension("")}
                             else if finalize{let tx=folder::prepare_restore_interactive(&p,&pwd,&mut report)?;let path=tx.path().to_path_buf();prepared=Some(tx);path}
                             else{folder::restore_copy(&p,&pwd)?};
                         // A recovered copy uses its own folder password record. Never
                         // overwrite the original path's record during a separate recovery.
-                        let saved=match password_store::remember(&v,&pwd){
-                            Ok(())=>"Đã lưu mật khẩu cho lần khóa tiếp theo.".into(),
-                            Err(e) if finalize=>return Err(std::io::Error::other(format!("Đã khôi phục {}, nhưng không lưu được mật khẩu: {e}. Giữ archive.",v.display()))),
+                        let saved=match password_store::remember_status(&v,&pwd){
+                            Ok(password_store::SaveStatus::Saved)=>String::from("Đã lưu mật khẩu."),
+                            Ok(password_store::SaveStatus::Unchanged)=>String::from("Giữ nguyên mật khẩu đã lưu."),
+                            Err(e) if finalize=>return Err(std::io::Error::other(format!("Không lưu được mật khẩu cho {}: {e}. Đã dừng trước bước xóa tệp .lock.",v.display()))),
                             Err(e)=>format!("Không lưu được mật khẩu: {e}")
                         };
                         if finalize{
-                            report("Đang đối chiếu dữ liệu khôi phục và hoàn tất mở khóa…");
-                            match prepared{Some(tx)=>tx.finish_interactive(&mut report)?,None=>folder::finalize_unlock_verified(&p,&pwd)?};
-                            let mut message=format!("Đã mở khóa: {}. {saved}",v.display());
+                            report(&saved);
+                            report("Đang đối chiếu thư mục đích với tệp .lock…");
+                            match prepared{Some(tx)=>tx.finish_interactive(&mut report)?,None=>folder::resume_unlock_interactive(&p,&pwd,&mut report)?};
+                            let mut message=format!("Đã mở khóa thư mục: {}.",v.display());
                             if auto{
                                 match chrome::launch_restored(&v,&profile,&exe){
                                     Ok(())=>message.push_str(" Đã gửi lệnh mở Chrome Profile."),
@@ -769,23 +784,20 @@ impl App{
                         if recovery{
                             // Select the independent verified copy for the user;
                             // keep the old archive and its protection untouched.
-                            return Ok(WorkerResult{message:format!("Đã khôi phục riêng: {}. Giữ nguyên archive, journal và mọi bản cũ. {saved}",v.display()),guard:None,selection:Some(v)});
+                            return Ok(WorkerResult{message:format!("Đã khôi phục riêng: {}. Giữ nguyên tệp .lock và các bản cũ. {saved}",v.display()),guard:None,selection:Some(v)});
                         }
                         (p.clone(),format!("Đã khôi phục bản sao: {}. Tệp .lock vẫn còn. {saved}",v.display()))
                     },
                     _=>return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Thao tác không hợp lệ"))
                 };
-                let guard=match ArchiveGuard::hold_verified(&archive,&pwd){Ok((g,_))=>{message.push_str(" Đang giữ handle chống ghi/xóa tới khi thoát FileLock.");Some((archive,g))},Err(e)=>{message.push_str(&format!(" Không giữ được handle bảo vệ: {e}"));None}};
+                let guard=match ArchiveGuard::hold_verified(&archive,&pwd){Ok((g,_))=>{message.push_str(" Đang chặn ghi và xóa tệp .lock.");Some((archive,g))},Err(e)=>{message.push_str(&format!(" Không thể chặn ghi và xóa tệp .lock: {e}"));None}};
                 Ok(WorkerResult{message,guard,selection:if finalize&&id==LOCK{Some(p.clone())}else{None}})
-            })().map_err(|e|e.to_string());let _=tx.send(result);
+            })().map_err(|e|e.to_string());
+            report(&format!("Tổng thời gian xử lý: {:.2} giây.",started.elapsed().as_secs_f64()));
+            let _=tx.send(result);
         });
     }
-    unsafe fn tick(&mut self){
-        if self.recovered_at.is_some_and(|t|t.elapsed().as_secs()>=60){
-            self.recovered_at=None;
-            let h=self.control(ID_PW);set_text(h,"");SendMessageW(h,EM_EMPTYUNDOBUFFER,0,0);
-            self.show_pw=false;set_password_visibility(h,false);self.button_text(SHOW,"HIỆN");
-        }
+    unsafe fn drain_progress(&mut self){
         while let Some(event)=self.conflict_rx.as_ref().and_then(|r|r.try_recv().ok()){
             match event{
                 ConflictEvent::Log(text)=>self.log(&text),
@@ -795,6 +807,14 @@ impl App{
                 }
             }
         }
+    }
+    unsafe fn tick(&mut self){
+        if self.recovered_at.is_some_and(|t|t.elapsed().as_secs()>=60){
+            self.recovered_at=None;
+            let h=self.control(ID_PW);set_text(h,"");SendMessageW(h,EM_EMPTYUNDOBUFFER,0,0);
+            self.show_pw=false;set_password_visibility(h,false);self.button_text(SHOW,"HIỆN");
+        }
+        self.drain_progress();
         if !self.busy&&self.path_dirty.is_some_and(|t|t.elapsed().as_millis()>=75){self.refresh();self.reattach_protection();}
         let finished=match self.rx.as_ref().map(|r|r.try_recv()){
             Some(Ok(v))=>Some(v),
@@ -802,6 +822,8 @@ impl App{
             _=>None
         };
         if let Some(v)=finished{
+            // The worker may have queued progress between the two channel polls.
+            self.drain_progress();
             self.rx=None;self.conflict_rx=None;self.busy=false;let action=std::mem::take(&mut self.active_action);
             match v{
                 Ok(v)=>{
@@ -814,8 +836,8 @@ impl App{
                 Err(e)=>{
                     self.refresh();self.reattach_protection();
                     if e=="Đã hủy do xung đột truy cập."{self.log("Đã hủy khóa do xung đột truy cập.");return;}
-                    self.log(&format!("Lỗi: {e}"));
-                    let title=match action{LOCK=>"Không thể khóa",UNLOCK=>"Không thể mở khóa",CHANGE=>"Không thể hoàn tất đổi mật khẩu",LAUNCH=>"Không thể mở Chrome Profile",CACHE=>"Dừng dọn cache",_=>"Lỗi FileLock"};
+                    let title=match action{LOCK=>"Không thể khóa",UNLOCK=>"Không thể mở khóa",CHANGE=>"Không thể hoàn tất đổi mật khẩu",LAUNCH=>"Không thể mở Chrome Profile",CACHE=>"Dừng dọn cache",VERIFY=>"Không thể xác thực tệp .lock",ACK_UNLOCK=>"Không thể lưu nhật ký giao dịch",_=>"Lỗi FileLock"};
+                    self.log(&format!("{title}: {e}"));
                     let body=if action==LOCK||action==UNLOCK{format!("{e}\n\nNếu còn bản .lock-recovery hoặc cả thư mục và tệp mã hóa, hãy giữ lại tất cả để kiểm tra.")}else if action==CACHE{format!("{e}\n\nMột phần cache có thể đã được dọn trước khi dừng.")}else{e};
                     themed_message(self.hwnd,wide(&body).as_ptr(),wide(title).as_ptr(),MB_OK|MB_ICONERROR);
                 }
@@ -1547,7 +1569,7 @@ fn app_mut<T>(f:impl FnOnce(&mut App)->T)->Option<T>{APP.with(|a|{let mut b=a.tr
 unsafe fn command(hwnd:HWND,id:i32){
     if !app_mut(|a|!a.busy&&!MODAL.with(|m|m.get())&&a.button(id).map_or(true,|b|b.enabled)).unwrap_or(false){return;}
     if [BROWSE,BROWSE_ARCHIVE,BROWSE_PROFILE,BROWSE_CHROME].contains(&id){if app_mut(|a|a.busy).unwrap_or(true){return;}let kind=match id{BROWSE=>PickKind::Combined,BROWSE_PROFILE=>PickKind::Folder,BROWSE_ARCHIVE=>PickKind::Archive,_=>PickKind::Chrome};let picked=match pick_native(hwnd,kind){Ok(v)=>v,Err(e)=>{app_mut(|a|a.log(&format!("Không mở được hộp thoại hoặc đường dẫn không hợp lệ: {e}")));return;}};if let Some(path)=picked{app_mut(|a|{let field=match id{BROWSE|BROWSE_ARCHIVE=>ID_FOLDER,BROWSE_PROFILE=>ID_PROFILE,_=>ID_CHROME};let wide:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).chain(Some(0)).collect();SetWindowTextW(a.control(field),wide.as_ptr());if field==ID_FOLDER{set_text(a.control(ID_PW),"");SendMessageW(a.control(ID_PW),EM_EMPTYUNDOBUFFER,0,0);a.show_pw=false;set_password_visibility(a.control(ID_PW),false);a.button_text(SHOW,"HIỆN");}a.refresh();if field==ID_FOLDER{a.reattach_protection();}});}return;}
-    app_mut(|a|match id{AUTO=>{if !a.busy&&FINALIZE{AUTO_CHECKED.with(|c|c.set(!c.get()));invalidate_canvas(hwnd);}},REFRESH=>{a.refresh();a.reattach_protection();},CLEAR=>{a.logs.clear();set_text(a.control(ID_LOG),"");InvalidateRect(hwnd,null(),0);},SHOW=>{a.show_pw=!a.show_pw;set_password_visibility(a.control(ID_PW),a.show_pw);a.button_text(SHOW,if a.show_pw{"ẨN"}else{"HIỆN"});},RECOVER_PASSWORD=>a.recover_password(),CHANGE=>a.change_password(),FORGET=>a.forget_password(),LAUNCH=>a.launch_chrome(),CACHE=>a.clean_cache(),LOCK|UNLOCK|VERIFY=>a.operation(id),ACK_UNLOCK=>a.acknowledge_unlock_journal(),OPEN=>{let selected=a.path(ID_FOLDER);let p=if selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!selected.is_dir(){selected.with_extension("")}else{selected};if p.is_dir()&&p.is_absolute(){let path:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain(Some(0)).collect();let ret=ShellExecuteW(hwnd,wide("open").as_ptr(),path.as_ptr(),null(),null(),SW_SHOWNORMAL);if ret as usize<=32{a.log("Không mở được thư mục.");}}else{a.log("Hãy chọn thư mục hiện có.");}},_=>{}});
+    app_mut(|a|match id{AUTO=>{if !a.busy&&FINALIZE{AUTO_CHECKED.with(|c|c.set(!c.get()));invalidate_canvas(hwnd);}},REFRESH=>{a.refresh();a.reattach_protection();},CLEAR=>{a.logs.clear();set_text(a.control(ID_LOG),"");InvalidateRect(hwnd,null(),0);},SHOW=>{a.show_pw=!a.show_pw;set_password_visibility(a.control(ID_PW),a.show_pw);a.button_text(SHOW,if a.show_pw{"ẨN"}else{"HIỆN"});},RECOVER_PASSWORD=>a.recover_password(),CHANGE=>a.change_password(),FORGET=>a.forget_password(),LAUNCH=>a.launch_chrome(),CACHE=>a.clean_cache(),LOCK|UNLOCK|VERIFY=>a.operation(id),ACK_UNLOCK=>a.acknowledge_unlock_journal(),OPEN=>{let selected=a.path(ID_FOLDER);let p=if selected.extension().is_some_and(|x|x.eq_ignore_ascii_case("lock"))&&!selected.is_dir(){selected.with_extension("")}else{selected};if p.is_dir()&&p.is_absolute(){let path:Vec<u16>=std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain(Some(0)).collect();let ret=ShellExecuteW(hwnd,wide("open").as_ptr(),path.as_ptr(),null(),null(),SW_SHOWNORMAL);if ret as usize<=32{a.log("Không mở được thư mục.");}else{a.log("Đã gửi yêu cầu mở thư mục.");}}else{a.log("Hãy chọn thư mục hiện có.");}},_=>{}});
 }
 unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
     if custom()&&[WM_NCHITTEST,WM_NCMOUSEMOVE,WM_NCMOUSELEAVE,WM_NCLBUTTONDOWN,WM_NCLBUTTONUP].contains(&msg){let mut out=0;if DwmDefWindowProc(hwnd,msg,w,l,&mut out)!=0{return out;}}

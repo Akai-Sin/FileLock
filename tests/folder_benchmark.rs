@@ -54,8 +54,8 @@ fn complete_folder_transaction(){
     let mut used_volume=false;let mut used_fallback=false;
     let start=Instant::now();let tx=prepare_restore_interactive(&archive,PW,&mut |s|{
         println!("Unlock: {s}");
-        if s.contains("(flush: Volume NTFS)"){used_volume=true;}
-        if s.contains("(flush: Từng tệp)"){used_fallback=true;}
+        if s.contains("(đồng bộ theo ổ đĩa NTFS)"){used_volume=true;}
+        if s.contains("(đồng bộ theo từng tệp)"){used_fallback=true;}
     }).unwrap();let prepared=start.elapsed();
     assert!(used_volume||used_fallback,"missing actual durability mode");
     if force_file_flush{assert!(used_fallback&&!used_volume,"forced fallback did not run");}
