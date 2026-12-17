@@ -13,6 +13,10 @@ FileLock mã hóa thư mục trên Windows x64 thành một tệp `.lock`. Ứng
 - **Mở khóa** bằng cách chọn tệp `.lock`, nhập mật khẩu và bấm **MỞ KHÓA FILELOCK**. Nút **HIỆN** cho phép xem mật khẩu đang nhập.
 - **Đổi mật khẩu** khi thư mục đang mở và không có giao dịch dở dang. Lưu mã mới trước khi khóa lại. Bản sao tệp đã khóa từ trước vẫn cần mật khẩu tương ứng lúc tạo.
 
+### Khi ứng dụng còn chạy
+
+Trước khi khóa, FileLock kiểm tra các tiến trình có tệp thực thi trong thư mục đã chọn và các thư mục con. Nếu có cảnh báo, hãy lưu công việc, thoát ứng dụng được liệt kê rồi bấm THỬ LẠI. HỦY dừng lần khóa này. FileLock cũng kiểm tra tệp đang mở, kể cả khi chỉ đọc. Windows có thể hạn chế việc nhận diện một số tiến trình. FileLock không cưỡng chế tắt ứng dụng.
+
 ## Mã dự phòng
 
 Trong **Lưu mã dự phòng**, bấm **Sao chép** để lấy đủ 8 nhóm ký tự hoặc chọn văn bản rồi nhấn **Ctrl+C**. Lưu mã trong trình quản lý mật khẩu bên ngoài thư mục cần khóa. Bấm **Tiếp tục** và dán bằng **Ctrl+V** để xác nhận. Sau đó xóa mã khỏi clipboard và lịch sử sao chép nếu có.

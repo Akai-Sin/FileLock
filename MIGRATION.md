@@ -70,3 +70,5 @@ Dùng thư mục mẫu và bản sao riêng. Kiểm thử tự động dừng ti
 - Kiểm tra **Sao chép**, chọn mã bằng chuột, Ctrl+C, Ctrl+V, trường hợp clipboard bận, mã sai và Hủy. Đảm bảo sao chép không tự xác nhận.
 - Khởi động lại, thử mã đúng ở đường dẫn gốc, xác nhận mật khẩu được che và tự xóa sau 60 giây khi chưa chỉnh sửa. Kiểm tra lại sau khi đổi mật khẩu và khóa lại.
 - Kiểm tra Chrome đang dùng hồ sơ, quyền xóa trong Explorer, phục hồi sang thư mục riêng và đối chiếu SHA-256. Không dùng dữ liệu duy nhất để thử Delete hoặc Shift+Delete.
+
+- Chạy ứng dụng từ thư mục con hoặc mở tệp bằng ứng dụng khác. Kiểm tra cảnh báo khi khóa, bấm **THỬ LẠI** khi tiến trình còn chạy rồi **HỦY**. Xác minh nguồn còn nguyên và chưa có tệp .lock mới. Thoát ứng dụng rồi thử khóa lại. Kiểm tra riêng trường hợp ứng dụng khởi động giữa lúc mã hóa.

@@ -1,5 +1,5 @@
 //! On-demand source-file conflict management.
-//! No process enumeration on ordinary lock, no forced termination, no
+//! Check running images before lock. No forced termination, no
 //! shutdown without explicit consent, no retries after publication.
 use crate::win_fs;
 use std::{collections::BTreeSet,fs,io,os::windows::ffi::{OsStrExt,OsStringExt},path::{Path,PathBuf},ptr::{null,null_mut},thread,time::Duration};
@@ -76,6 +76,81 @@ fn request_chrome_shutdown(rows:&[RM_PROCESS_INFO])->io::Result<bool>{
     if reason!=0||!approved_subset(&approved,&ids)||!current.iter().all(verified_chrome){return Ok(false);}
     session.shutdown()?;Ok(true)
 }
+
+fn folded_path(path:&Path)->PathBuf{
+    let s=path.as_os_str().to_string_lossy();
+    PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_lowercase())
+}
+
+fn running_images(root:&Path)->io::Result<Vec<(u32,String)>>{
+    use windows_sys::Win32::{Foundation::{INVALID_HANDLE_VALUE,GetLastError,ERROR_NO_MORE_FILES},
+        System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot,Process32FirstW,Process32NextW,PROCESSENTRY32W,TH32CS_SNAPPROCESS}};
+    let canonical=folded_path(&fs::canonicalize(root)?);
+    let selected=folded_path(root);
+    let mut found=Vec::new();
+    let mut buf=vec![0u16;32768];
+    unsafe{
+        let snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+        if snapshot==INVALID_HANDLE_VALUE{return Err(io::Error::last_os_error());}
+        let _snapshot=Handle(snapshot);
+        let mut entry:PROCESSENTRY32W=std::mem::zeroed();
+        entry.dwSize=std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snapshot,&mut entry)==0{return Err(io::Error::last_os_error());}
+        loop{
+            let pid=entry.th32ProcessID;
+            // Inaccessible system processes and already exited tasks are common.
+            // Keep the independent file sharing and final removal checks.
+            if pid!=0&&pid!=std::process::id(){
+                let h=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,0,pid);
+                if !h.is_null(){
+                    let _held=Handle(h);
+                    let mut n=buf.len() as u32;
+                    if QueryFullProcessImageNameW(h,0,buf.as_mut_ptr(),&mut n)!=0 && n as usize<=buf.len(){
+                        let image=PathBuf::from(std::ffi::OsString::from_wide(&buf[..n as usize]));
+                        let path=folded_path(&image);
+                        if path.starts_with(&canonical)||path.starts_with(&selected){
+                            let name=image.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                            found.push((pid,name));
+                        }
+                    }
+                }
+            }
+            if Process32NextW(snapshot,&mut entry)==0{
+                let err=GetLastError();
+                if err==ERROR_NO_MORE_FILES{break;}
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn warning(rows:&[(u32,String)])->String{
+    let mut message=String::from("Chưa thể khóa vì các tiến trình sau đang chạy từ thư mục đã chọn hoặc thư mục con:\n\n");
+    for (pid,name) in rows.iter().take(6){
+        message.push_str(&format!("• {name} (PID {pid})\n"));
+    }
+    if rows.len()>6{message.push_str(&format!("… và {} tiến trình khác.\n",rows.len()-6));}
+    message.push_str("\nHãy lưu công việc và thoát ứng dụng, rồi bấm THỬ LẠI để kiểm tra lại. FileLock không tự đóng các tiến trình này.");
+    message
+}
+
+pub(crate) fn wait_for_apps(root:&Path,ask:&mut dyn FnMut(Prompt)->bool)->io::Result<()>{
+    loop{
+        let rows=running_images(root)?;
+        if rows.is_empty(){return Ok(());}
+        if !ask(Prompt{title:"Ứng dụng vẫn đang chạy".into(),message:warning(&rows),button:"THỬ LẠI".into()}){
+            return Err(cancelled());
+        }
+    }
+}
+
+pub(crate) fn ensure_idle(root:&Path)->io::Result<()>{
+    let rows=running_images(root)?;
+    if rows.is_empty(){return Ok(());}
+    Err(denied(&warning(&rows).replace("rồi bấm THỬ LẠI để kiểm tra lại","rồi kiểm tra trạng thái trước khi tiếp tục")))
+}
+
 fn safe_file(root:&Path,p:&Path)->io::Result<Vec<fs::File>>{
     if !root.is_absolute()||p==root||!p.starts_with(root)||p.components().any(|c|matches!(c,std::path::Component::ParentDir)){return Err(denied("Tệp nằm ngoài phạm vi khóa"));}
     let pins=win_fs::pin_parents(p.parent().ok_or_else(||denied("Thiếu thư mục cha"))?)?;
@@ -83,9 +158,9 @@ fn safe_file(root:&Path,p:&Path)->io::Result<Vec<fs::File>>{
 }
 fn probe(root:&Path,p:&Path)->io::Result<()>{
     let _pins=safe_file(root,p)?;
-    // Read access + read-only sharing (deny existing/new writers/deleters).
+    // Match the exclusive access needed for final removal, including readers.
     // This is a short-lived test; transaction verification is still required.
-    let _file=win_fs::pin(p,false)?;Ok(())
+    let _file=win_fs::pin_exclusive_read(p)?;Ok(())
 }
 fn candidates(root:&Path)->io::Result<Vec<PathBuf>>{
     fn regular(p:&Path)->bool{fs::symlink_metadata(p).ok().is_some_and(|m|win_fs::check(&m,false).is_ok())}
@@ -100,10 +175,13 @@ fn candidates(root:&Path)->io::Result<Vec<PathBuf>>{
     Ok(out)
 }
 pub(crate) fn recheck(root:&Path)->io::Result<()>{
+    ensure_idle(root)?;
     for p in candidates(root)?{probe(root,&p).map_err(|e|source_error(&p,e))?;}Ok(())
 }
 pub(crate) fn prepare(root:&Path,ask:&mut dyn FnMut(Prompt)->bool,report:&mut dyn FnMut(&str))->io::Result<()>{
     let _pins=win_fs::pin_parents(root)?;win_fs::guard_user_data(root)?;
+    report("Đang kiểm tra ứng dụng và tiến trình trong thư mục…");
+    wait_for_apps(root,ask)?;
     let mut handled=0;
     for p in candidates(root)?{
         match probe(root,&p){Ok(())=>{},Err(e)if access_conflict(&e)&&handled<3=>{handled+=1;resolve(root,&p,ask,report)?;},Err(e)=>return Err(source_error(&p,e))}
@@ -135,6 +213,65 @@ pub(crate) fn resolve(root:&Path,p:&Path,ask:&mut dyn FnMut(Prompt)->bool,report
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]
+    fn nested_process_blocks_until_closed(){
+        use std::process::{Command,Stdio};
+        let root=std::env::temp_dir().join(format!("filelock-running-{}",std::process::id()));
+        let nested=root.join("tools");
+        fs::create_dir_all(&nested).unwrap();
+        let exe=nested.join("cmd.exe");
+        fs::copy(std::env::var_os("ComSpec").unwrap(),&exe).unwrap();
+        let mut child=Command::new(&exe).args(["/D","/Q"]).stdin(Stdio::piped())
+            .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let pid=child.id();
+        let mut asked=false;
+        let err=wait_for_apps(&root,&mut |p|{
+            asked=true;
+            assert_eq!(p.button,"THỬ LẠI");
+            assert!(p.message.contains(&format!("cmd.exe (PID {pid})")));
+            false
+        }).unwrap_err();
+        assert!(asked&&is_cancelled(&err));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(ensure_idle(&root).is_err());
+        let mut count=0;
+        wait_for_apps(&root,&mut |_|{
+            count+=1;
+            assert!(count<=2);
+            if count==2{
+                drop(child.stdin.take());
+                child.wait().unwrap();
+            }
+            true
+        }).unwrap();
+        assert_eq!(count,2);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn process_paths_respect_directory_boundaries(){
+        let root=folded_path(Path::new(r"\\?\C:\Data\Game"));
+        assert!(folded_path(Path::new(r"C:\DATA\Game\bin\app.exe")).starts_with(&root));
+        assert!(!folded_path(Path::new(r"C:\Data\Games\app.exe")).starts_with(&root));
+    }
+    #[test]
+    fn shared_reader_cancels_lock_before_publication(){
+        let root=std::env::temp_dir().join(format!("filelock-reader-{}",std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let file=root.join("ordinary.txt");
+        fs::write(&file,b"sample").unwrap();
+        let reader=fs::File::open(&file).unwrap();
+        let mut asked=false;
+        let result=crate::folder::prepare_lock_interactive(&root,b"sample-pass",&mut |p|{
+            asked=true;
+            assert!(p.message.contains("ordinary.txt"));
+            false
+        },&mut |_|{});
+        assert!(asked&&result.as_ref().err().is_some_and(is_cancelled));
+        assert!(!root.with_extension("lock").exists());
+        assert_eq!(fs::read(&file).unwrap(),b"sample");
+        drop(reader);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]fn approved_pid_and_creation_time_must_match(){let a=BTreeSet::from([(10,1,2),(20,3,4)]);assert!(approved_subset(&a,&BTreeSet::from([(10,1,2)])));assert!(!approved_subset(&a,&BTreeSet::from([(10,1,3)])));assert!(!approved_subset(&a,&BTreeSet::new()));}
     #[test]fn unrelated_chrome_does_not_block_plain_folder(){
         let p=std::env::temp_dir().join(format!("filelock-conflict-{}",std::process::id()));fs::create_dir(&p).unwrap();

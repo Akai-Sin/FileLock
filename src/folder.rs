@@ -53,15 +53,20 @@ const MAX_DEFERRED_RESTORE_HANDLES:usize=8192;
 // Bounded fresh scan waves, with original ancestor directory handles retained
 // until each file has been inspected. No cached digest or path-only validation.
 type ScanJob=(String,PathBuf,Vec<Arc<File>>);
+#[derive(Clone,Copy)]
+struct ScanMode{hash:bool,exclusive:bool}
 fn scan_root(root:&Path,existing:Option<&File>,hash_contents:bool)->io::Result<BTreeMap<String,Entry>>{
-    fn inspect(p:&Path,hash_contents:bool)->io::Result<Entry>{
-        let mut held=win_fs::pin(p,false).map_err(|e|crate::conflicts::source_error(p,e))?;
+    scan_with_mode(root,existing,ScanMode{hash:hash_contents,exclusive:false})
+}
+fn scan_with_mode(root:&Path,existing:Option<&File>,mode:ScanMode)->io::Result<BTreeMap<String,Entry>>{
+    fn inspect(p:&Path,mode:ScanMode)->io::Result<Entry>{
+        let mut held=(if mode.exclusive{win_fs::pin_exclusive_read(p)}else{win_fs::pin(p,false)}).map_err(|e|crate::conflicts::source_error(p,e))?;
         let m=held.metadata()?;let modified=m.modified()?;let size=m.len();
-        let digest=if hash_contents{Some(hash_reader(&mut held)?)}else{None};let after=held.metadata()?;
+        let digest=if mode.hash{Some(hash_reader(&mut held)?)}else{None};let after=held.metadata()?;
         if after.modified()?!=modified||after.len()!=size{return Err(invalid("Nguồn thay đổi trong lúc đọc"));}
         Ok(Entry{dir:false,size,modified,digest})
     }
-    fn flush(jobs:&mut Vec<ScanJob>,out:&mut BTreeMap<String,Entry>,sum:&mut u64,hash_contents:bool)->io::Result<()>{
+    fn flush(jobs:&mut Vec<ScanJob>,out:&mut BTreeMap<String,Entry>,sum:&mut u64,mode:ScanMode)->io::Result<()>{
         if jobs.is_empty(){return Ok(());}
         // Dynamic work distribution avoids one worker receiving every large
         // file while the others finish tiny files and sit idle.
@@ -73,7 +78,7 @@ fn scan_root(root:&Path,existing:Option<&File>,hash_contents:bool)->io::Result<B
                 let mut rows=Vec::new();
                 loop{let i=next.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                     let Some((name,p,_pins))=jobs.get(i)else{break;};
-                    rows.push((name.clone(),inspect(p,hash_contents)?));
+                    rows.push((name.clone(),inspect(p,mode)?));
                 }Ok(rows)
             }));}
             let mut rows=Vec::new();for task in tasks{rows.extend(task.join().map_err(|_|invalid("Worker kiểm tra bị gián đoạn"))??);}Ok(rows)
@@ -81,17 +86,17 @@ fn scan_root(root:&Path,existing:Option<&File>,hash_contents:bool)->io::Result<B
         for (name,e) in results{*sum=sum.checked_add(e.size).filter(|n|*n<=MAX_STREAM).ok_or_else(||invalid("Vượt giới hạn 1 TiB"))?;out.insert(name,e);}
         jobs.clear();Ok(())
     }
-    fn walk(p:&Path,name:String,dir:bool,out:&mut BTreeMap<String,Entry>,sum:&mut u64,count:&mut usize,existing:Option<&File>,pins:&mut Vec<Arc<File>>,jobs:&mut Vec<ScanJob>,hash_contents:bool)->io::Result<()>{
+    fn walk(p:&Path,name:String,dir:bool,out:&mut BTreeMap<String,Entry>,sum:&mut u64,count:&mut usize,existing:Option<&File>,pins:&mut Vec<Arc<File>>,jobs:&mut Vec<ScanJob>,mode:ScanMode)->io::Result<()>{
         if *count>=MAX_ENTRIES||name.matches('/').count()>128{return Err(invalid("Quá nhiều tệp"));}*count+=1;
-        if !dir{jobs.push((name,p.to_owned(),pins.clone()));if jobs.len()>=256{flush(jobs,out,sum,hash_contents)?;}return Ok(());}
+        if !dir{jobs.push((name,p.to_owned(),pins.clone()));if jobs.len()>=256{flush(jobs,out,sum,mode)?;}return Ok(());}
         let held=Arc::new(match existing{Some(f)=>f.try_clone()?,None=>win_fs::pin(p,true)?});let modified=held.metadata()?.modified()?;
         out.insert(name.clone(),Entry{dir:true,size:0,modified,digest:None});pins.push(held);
         let mut children=fs::read_dir(p)?.collect::<Result<Vec<_>,_>>()?;children.sort_by_key(|e|e.file_name());
-        for c in children{let part=c.file_name().into_string().map_err(|_|invalid("Tên không phải Unicode"))?;if safe_member(&part)?.len()!=1{return Err(invalid("Tên tệp không hợp lệ"));}let full=if name.is_empty(){part}else{format!("{name}/{part}")};let path=c.path();let m=fs::symlink_metadata(&path)?;walk(&path,full,m.is_dir(),out,sum,count,None,pins,jobs,hash_contents)?;}
+        for c in children{let part=c.file_name().into_string().map_err(|_|invalid("Tên không phải Unicode"))?;if safe_member(&part)?.len()!=1{return Err(invalid("Tên tệp không hợp lệ"));}let full=if name.is_empty(){part}else{format!("{name}/{part}")};let path=c.path();let m=fs::symlink_metadata(&path)?;walk(&path,full,m.is_dir(),out,sum,count,None,pins,jobs,mode)?;}
         pins.pop();Ok(())
     }
     let mut out=BTreeMap::new();let mut sum=0;let mut count=0;let mut jobs=Vec::new();let mut pins=Vec::new();
-    walk(root,String::new(),true,&mut out,&mut sum,&mut count,existing,&mut pins,&mut jobs,hash_contents)?;flush(&mut jobs,&mut out,&mut sum,hash_contents)?;
+    walk(root,String::new(),true,&mut out,&mut sum,&mut count,existing,&mut pins,&mut jobs,mode)?;flush(&mut jobs,&mut out,&mut sum,mode)?;
     let mut names=std::collections::BTreeSet::new();for n in out.keys(){if !names.insert(n.to_lowercase()){return Err(invalid("Trùng tên không phân biệt hoa thường"));}}Ok(out)
 }
 struct HashingReader<R>{r:R,h:Hasher}
@@ -178,13 +183,25 @@ fn backup_inner(folder:&Path,password:&[u8],finalize:bool,defer_verify:bool,mut 
     let mut name=folder.file_name().ok_or_else(||invalid("Thiếu tên thư mục"))?.to_os_string();name.push(".lock");let dest=parent.join(name);available(&dest)?;reject_legacy_recovery(folder)?;
     if let Some((ask,report))=interaction.as_mut(){crate::conflicts::prepare(folder,*ask,*report)?;report("Đang kiểm tra tính toàn vẹn dữ liệu…");}
     let started=std::time::Instant::now();
-    let mut before=match scan_root(folder,None,!defer_verify){
-        Ok(v)=>v,
-        Err(e)=>{
-            let path=e.get_ref().and_then(|e|e.downcast_ref::<crate::conflicts::SourceConflict>()).map(|e|e.path.clone());
-            match (path,interaction.as_mut()){
-                (Some(p),Some((ask,report)))=>{report("Phát hiện xung đột truy cập; đang kiểm tra tiến trình…");crate::conflicts::resolve(folder,&p,*ask,*report)?;report("Đang thực hiện lại từ bước kiểm tra dữ liệu…");scan_root(folder,None,!defer_verify)?},
-                _=>return Err(e)
+    // Detect even shared readers before creating a journal or a temporary archive.
+    // A retry always starts from a fresh tree, including files opened meanwhile.
+    let mode=ScanMode{hash:!defer_verify,exclusive:finalize&&interaction.is_some()};
+    let mut retries=0;
+    let mut before=loop{
+        match scan_with_mode(folder,None,mode){
+            Ok(v)=>break v,
+            Err(e)=>{
+                let path=e.get_ref().and_then(|e|e.downcast_ref::<crate::conflicts::SourceConflict>()).map(|e|e.path.clone());
+                match (path,interaction.as_mut()){
+                    (Some(p),Some((ask,report))) if retries<8=>{
+                        retries+=1;
+                        report("Phát hiện xung đột truy cập. Đang kiểm tra tiến trình…");
+                        crate::conflicts::resolve(folder,&p,*ask,*report)?;
+                        crate::conflicts::wait_for_apps(folder,*ask)?;
+                        report("Đang kiểm tra lại thư mục…");
+                    },
+                    _=>return Err(e)
+                }
             }
         }
     };
@@ -686,6 +703,8 @@ fn finalize_lock_inner(archive:&Path,password:&[u8],prepared:Option<(crypto::Arc
     // Normal lock: after authentication and durable ACL
     // protection, move the source to a named recovery sibling. No original
     // entry is removed until every entry is pinned and SHA-256 checked.
+    let active_root=if resume_recovery{&recovery}else{&source};
+    if present(active_root)?{crate::conflicts::ensure_idle(active_root)?;}
     let stage=if stage_fresh||resume_recovery{&recovery}else{&source};
     let marker=match existing{
         Some(j) if resume=>j,

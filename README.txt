@@ -8,6 +8,8 @@ Chạy FileLock-Setup.exe để cài ngoại tuyến cho tài khoản hiện t�
 
 KHÓA THƯ MỤC
 
+Trước khi khóa, FileLock kiểm tra các tiến trình có tệp thực thi trong thư mục đã chọn và các thư mục con. Nếu có cảnh báo, hãy lưu công việc, thoát ứng dụng được liệt kê rồi bấm THỬ LẠI. HỦY dừng lần khóa này. FileLock cũng kiểm tra tệp đang mở, kể cả khi chỉ đọc. Windows có thể hạn chế việc nhận diện một số tiến trình. FileLock không cưỡng chế tắt ứng dụng.
+
 1. Bấm DUYỆT để chọn thư mục. Đóng ứng dụng đang dùng tệp bên trong. Không đặt ứng dụng hoặc bản sao lưu trong thư mục sẽ khóa.
 2. Bấm KHÓA THƯ MỤC. Lần đầu, nhập và xác nhận mật khẩu tối thiểu 8 ký tự. Các lần khóa sau có thể dùng lại mật khẩu đã lưu cho đường dẫn đó.
 3. Khi thấy Lưu mã dự phòng, bấm Sao chép để lấy đủ 8 nhóm, mỗi nhóm 4 ký tự từ 0–9 và A–F. Nếu thấy Thử lại, bấm lại hoặc chọn toàn bộ mã rồi nhấn Ctrl+C.
