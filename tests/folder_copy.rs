@@ -9,6 +9,37 @@ fn native_fixture()->Vec<u8>{
 struct Fixture(PathBuf);
 impl Fixture{fn new()->Self{let mut r=[0u8;16];openssl::rand::rand_bytes(&mut r).unwrap();let p=std::env::temp_dir().join(format!("filelock-test-{}",r.iter().map(|x|format!("{x:02x}")).collect::<String>()));fs::create_dir(&p).unwrap();Self(p)}fn path(&self)->&Path{&self.0}}
 impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+#[test]
+fn activity_tracks_completed_stages_and_rejects_wrong_password(){
+    use filelock::folder::{prepare_lock_interactive,prepare_restore_interactive};
+    let fixture=Fixture::new();
+    let src=fixture.path().join("source");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("sample"),b"sample").unwrap();
+    let mut log=Vec::new();
+    let tx=prepare_lock_interactive(&src,PW,&mut |_|false,&mut |s|log.push(s.to_owned())).unwrap();
+    let archive=tx.path().to_owned();
+    assert!(log.iter().any(|s|s.starts_with("Đã quét 1 mục ")));
+    assert!(!log.iter().any(|s|s.starts_with("Đã hoàn tất dọn")));
+    drop(tx.finish_interactive(&mut |s|log.push(s.to_owned())).unwrap());
+    assert!(log.last().unwrap().starts_with("Đã hoàn tất dọn"));
+    assert!(!src.exists()&&archive.is_file());
+
+    log.clear();
+    assert!(prepare_restore_interactive(&archive,b"wrong-password",&mut |s|log.push(s.to_owned())).is_err());
+    assert!(!log.iter().any(|s|s.starts_with("Đã ")));
+    assert!(!src.exists()&&archive.is_file());
+
+    log.clear();
+    let tx=prepare_restore_interactive(&archive,PW,&mut |s|log.push(s.to_owned())).unwrap();
+    assert_eq!(log.iter().filter(|s|s.contains("(đồng bộ theo ")).count(),1);
+    assert!(!log.iter().any(|s|s.starts_with("Đã xóa")));
+    tx.finish_interactive(&mut |s|log.push(s.to_owned())).unwrap();
+    assert!(log.last().unwrap().starts_with("Đã xóa tệp .lock"));
+    assert!(!archive.exists());
+    assert_eq!(fs::read(src.join("sample")).unwrap(),b"sample");
+}
+
 #[test]fn backup_and_restore_unicode(){
     let t=Fixture::new();let src=t.path().join("Thư mục 日本語");fs::create_dir(&src).unwrap();fs::create_dir(src.join("rỗng")).unwrap();fs::create_dir(src.join("nhánh")).unwrap();fs::write(src.join("nhánh").join("dữ liệu.txt"),b"sample").unwrap();fs::write(src.join("large.bin"),vec![0xa5;4*1024*1024+27]).unwrap();
     let archive=backup(&src,PW).unwrap();assert!(src.is_dir());assert!(archive.is_file());assert!(!t.path().join("Thư mục 日本語.lock-journal").exists());authenticate_file(&archive,PW).unwrap();assert!(backup(&src,PW).is_err());assert!(restore_copy(&archive,PW).is_err());
@@ -401,7 +432,7 @@ const CRASH_PHASE_ENV:&str="FILELOCK_TEST_CRASH_PHASE";
     assert_eq!(fs::read(root.join("test-only")).unwrap(),b"FileLock synthetic crash fixture");
     let source=root.join("source");
     let archive=root.join("source.lock");
-    let checkpoint=if phase=="lock"{"Đối chiếu nguồn và bảo vệ ACL:"}else if phase=="unlock"{"Journal và gỡ ACL:"}else{panic!("unknown crash phase")};
+    let checkpoint=if phase=="lock"{"Đã kiểm tra nguồn và quyền truy cập trong"}else if phase=="unlock"{"Đã chuẩn bị xóa tệp .lock trong"}else{panic!("unknown crash phase")};
     let mut report=|message:&str|{
         if message.starts_with(checkpoint){
             fs::write(root.join("checkpoint"),phase.as_bytes()).unwrap();

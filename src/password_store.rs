@@ -188,13 +188,13 @@ impl Store{
         if *actual!=bytes||self.read(k)?.as_deref().map(Vec::as_slice)!=Some(password){return Err(invalid("Không xác minh được bản lưu"));}
         Ok(())
     }
-    fn write(&self,k:&str,password:&[u8])->io::Result<()>{
+    fn write(&self,k:&str,password:&[u8])->io::Result<SaveStatus>{
         // Preserve the existing backup across lock / unlock with the same password.
         if let Ok(Some(old))=self.read(k){
-            if old.len()==password.len()&&openssl::memcmp::eq(&old,password){return Ok(());}
+            if old.len()==password.len()&&openssl::memcmp::eq(&old,password){return Ok(SaveStatus::Unchanged);}
         }
         self.write_blob(&self.path(k),&pack(k,password)?)?;
-        if self.read(k)?.as_ref().map(|x|x.as_slice())!=Some(password){return Err(invalid("Không xác minh được mật khẩu đã lưu"));}Ok(())
+        if self.read(k)?.as_ref().map(|x|x.as_slice())!=Some(password){return Err(invalid("Không xác minh được mật khẩu đã lưu"));}Ok(SaveStatus::Saved)
     }
     fn forget(&self,k:&str)->io::Result<()> {
         let p=self.path(k);let f=match win_fs::pin_for_verified_removal(&p,false){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e)};win_fs::remove_verified_entry(&f,false)?;drop(f);Ok(())
@@ -252,7 +252,10 @@ pub fn load(path:&Path)->io::Result<Option<Zeroizing<Vec<u8>>>>{open()?.read(&ke
 pub fn remember_with_backup(path:&Path,password:&[u8],code:&BackupCode)->io::Result<()>{
     open()?.enroll(&key(path)?,password,code)
 }
-pub fn remember(path:&Path,password:&[u8])->io::Result<()>{open()?.write(&key(path)?,password)}
+#[derive(Debug,PartialEq,Eq)]
+pub enum SaveStatus{Saved,Unchanged}
+pub fn remember_status(path:&Path,password:&[u8])->io::Result<SaveStatus>{open()?.write(&key(path)?,password)}
+pub fn remember(path:&Path,password:&[u8])->io::Result<()>{remember_status(path,password).map(drop)}
 pub fn forget(path:&Path)->io::Result<()>{open()?.forget(&key(path)?)}
 fn require_open(path:&Path)->io::Result<()> {
     let p=PathBuf::from(key(path)?);let _parents=win_fs::pin_parents(p.parent().ok_or_else(||invalid("Thiếu thư mục cha"))?)?;let _dir=win_fs::pin(&p,true)?;
@@ -316,7 +319,7 @@ pub fn change(path:&Path,old:&[u8],new:&[u8],code:&BackupCode)->io::Result<()> {
         let b=seal_record("A",b"changed-password",&other).unwrap();
         assert!(open_recovery("A",&b,&code).is_err());
     }
-    #[test]fn store_roundtrip(){let mut rnd=[0;16];openssl::rand::rand_bytes(&mut rnd).unwrap();let p=std::env::temp_dir().join(format!("filelock-pw-test-{}",rnd.iter().map(|x|format!("{x:02x}")).collect::<String>()));{let s=Store::open(p.clone()).unwrap();assert!(s.read("a").unwrap().is_none());s.write("a",b"test-password").unwrap();assert_eq!(s.read("a").unwrap().unwrap().as_slice(),b"test-password");assert!(Store::open(p.clone()).is_err());s.write("a",b"new-password").unwrap();assert_eq!(s.read("a").unwrap().unwrap().as_slice(),b"new-password");fs::copy(s.path("a"),s.path("b")).unwrap();assert!(s.read("b").is_err());s.forget("a").unwrap();assert!(s.read("a").unwrap().is_none());let paths=["folder".to_owned(),"profile".to_owned(),"chrome".to_owned()];s.write_ui(&paths).unwrap();assert_eq!(s.read_ui().unwrap(),Some(paths));} {let s=Store::open(p.clone()).unwrap();assert!(s.read("a").unwrap().is_none());assert_eq!(s.read_ui().unwrap().unwrap()[1],"profile");}fs::remove_dir_all(p).unwrap();}
+    #[test]fn store_roundtrip(){let mut rnd=[0;16];openssl::rand::rand_bytes(&mut rnd).unwrap();let p=std::env::temp_dir().join(format!("filelock-pw-test-{}",rnd.iter().map(|x|format!("{x:02x}")).collect::<String>()));{let s=Store::open(p.clone()).unwrap();assert!(s.read("a").unwrap().is_none());assert_eq!(s.write("a",b"test-password").unwrap(),SaveStatus::Saved);assert_eq!(s.write("a",b"test-password").unwrap(),SaveStatus::Unchanged);assert_eq!(s.read("a").unwrap().unwrap().as_slice(),b"test-password");assert!(Store::open(p.clone()).is_err());s.write("a",b"new-password").unwrap();assert_eq!(s.read("a").unwrap().unwrap().as_slice(),b"new-password");fs::copy(s.path("a"),s.path("b")).unwrap();assert!(s.read("b").is_err());s.forget("a").unwrap();assert!(s.read("a").unwrap().is_none());let paths=["folder".to_owned(),"profile".to_owned(),"chrome".to_owned()];s.write_ui(&paths).unwrap();assert_eq!(s.read_ui().unwrap(),Some(paths));} {let s=Store::open(p.clone()).unwrap();assert!(s.read("a").unwrap().is_none());assert_eq!(s.read_ui().unwrap().unwrap()[1],"profile");}fs::remove_dir_all(p).unwrap();}
 }
 
 
