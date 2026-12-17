@@ -475,3 +475,38 @@ fn terminate_at_transaction_checkpoint(root:&Path,phase:&str){
     assert!(!archive.exists());assert!(!marker.exists());
     assert_eq!(fs::read(source.join("a")).unwrap(),b"original payload");
 }
+
+#[test]
+fn portable_sibling_round_trip(){
+    use filelock::folder::{prepare_lock_interactive,prepare_restore};
+    let exe=std::env::current_exe().unwrap();
+    if std::env::var_os("FILELOCK_PORTABLE_TEST_CHILD").is_none(){
+        // Reproduce Documents/FileLock.exe beside Documents/Tien Profile
+        // in a disposable directory, never in the user's real Documents.
+        let fixture=Fixture::new();
+        let docs=fixture.path().join("Documents");
+        fs::create_dir(&docs).unwrap();
+        let app=docs.join("FileLock.exe");
+        fs::copy(&exe,&app).unwrap();
+        let result=std::process::Command::new(&app)
+            .args(["--exact","portable_sibling_round_trip","--nocapture"])
+            .env("FILELOCK_PORTABLE_TEST_CHILD","1").output().unwrap();
+        assert!(result.status.success(),"{result:?}");
+        assert_eq!(fs::read(docs.join("Tien Profile/sample.txt")).unwrap(),b"sample");
+        assert!(app.is_file());
+        return;
+    }
+    assert_eq!(exe.file_name().unwrap(),"FileLock.exe");
+    let docs=exe.parent().unwrap();
+    let src=docs.join("Tien Profile");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("sample.txt"),b"sample").unwrap();
+    let tx=prepare_lock_interactive(&src,PW,&mut |_|false,&mut |_|{}).unwrap();
+    let archive=tx.path().to_owned();
+    assert_eq!(archive,docs.join("Tien Profile.lock"));
+    drop(tx.finish().unwrap());
+    assert!(!src.exists()&&archive.is_file()&&exe.is_file());
+    prepare_restore(&archive,PW).unwrap().finish().unwrap();
+    assert!(!archive.exists()&&exe.is_file());
+    assert_eq!(fs::read(src.join("sample.txt")).unwrap(),b"sample");
+}
