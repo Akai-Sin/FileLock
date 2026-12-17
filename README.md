@@ -1,29 +1,39 @@
 # FileLock
 
-Native Rust Windows folder encryption. New archives use the native revision 03 format: Argon2id 2 GiB, independent AES-256-GCM frames, HKDF-SHA256 epoch keys and a 1 TiB TAR limit. Revision 01 is read-only for recovery of archives created by earlier Rust builds; revision 02 is not supported. See [FORMAT.md](FORMAT.md).
+FileLock mã hóa thư mục trên Windows x64 thành một tệp `.lock`. Ứng dụng và bộ cài đều viết bằng Rust. Bạn có thể quản lý thư mục thông thường hoặc mở Chrome với hồ sơ riêng sau khi giải mã.
 
-Features: lock/unlock, recovery, DPAPI password storage, NTFS archive protection, Chrome profile management. Default builds enable full locking. Use `--no-default-features` for copy-only mode.
+**Bản thử nghiệm.** Thao tác khóa có thể xóa thư mục gốc sau khi xác minh bản mã hóa. Hãy thử với bản sao và giữ một bản sao lưu độc lập trước khi dùng cho dữ liệu quan trọng.
 
-Development build: keep independent backups, Windows acceptance is not yet complete. See [usage](README.txt) and [Windows validation notes](MIGRATION.md). CI builds `FileLock-Setup.exe` (self-contained native Windows installer), `FileLock.zip` (portable app), and SHA-256 checksums. Setup runs offline without PowerShell or additional runtimes. Install per user, select a FileLock folder, optionally create a desktop shortcut, and uninstall from Windows Settings. Setup refuses to replace unregistered files and never recursively removes folders or personal data. Close FileLock before updating or uninstalling. Old preview installations must be removed separately via their original Windows Settings entry.
+[Hướng dẫn sử dụng](README.txt) · [Nâng cấp và kiểm thử](MIGRATION.md) · [Định dạng tệp](FORMAT.md) · [GitHub Actions](https://github.com/Akai-Sin/FileLock/actions/workflows/build-preview.yml)
 
-Native engine: the original revision 03 security parameters are restored for new locks. Native restore authenticates each frame before writing into private staging, requires the authenticated terminal frame before publication, checks restored hashes and compares the entire previously authenticated ciphertext on the final exclusive deletion handle. On a fixed NTFS volume, an already authorized process can batch durability via a volume flush; otherwise every file is flushed individually. No automatic elevation, raw volume writes or dismounts. The bounded restore writer pool supports up to 16 concurrent writers and at most 8192 deferred file handles for a volume barrier; hash workers remain capped at eight. Legacy revision 01 is never created and exists only as a read-only recovery path because earlier Rust builds used that same format.
+## Bắt đầu
 
-When setting or changing a password, save and re-enter the generated 32-digit hexadecimal backup code. Quên mật khẩu requires both the code and the matching local record for the original path. It fills a masked password field without automatically unlocking the archive. Existing records without a code require the original password until a password change. Changing the password rotates the code. Deleting the saved record also removes its recovery copy. Keep independent copies of the data and store the code separately.
+- **Cài đặt** bằng `FileLock-Setup.exe` cho tài khoản Windows hiện tại hoặc giải nén `FileLock.zip` và chạy `FileLock.exe`. Bộ cài hoạt động ngoại tuyến.
+- **Khóa** bằng cách chọn thư mục, đóng các ứng dụng đang sử dụng dữ liệu rồi bấm **KHÓA THƯ MỤC**. Lần đầu, đặt mật khẩu tối thiểu 8 ký tự và xác nhận mã dự phòng. FileLock có thể tự dùng lại mật khẩu đã lưu cho lần khóa sau.
+- **Mở khóa** bằng cách chọn tệp `.lock`, nhập mật khẩu và bấm **MỞ KHÓA FILELOCK**. Nút **HIỆN** cho phép xem mật khẩu đang nhập.
+- **Đổi mật khẩu** khi thư mục đang mở và không có giao dịch dở dang. Lưu mã mới trước khi khóa lại. Bản sao tệp đã khóa từ trước vẫn cần mật khẩu tương ứng lúc tạo.
 
-The per-user directory moves to `%LOCALAPPDATA%\FileLock` without merging existing stores. DPAPI still protects automatic reuse. Each enrolled record also includes a separate AES-128-GCM copy of the password with a random nonce, the normalized path as associated data and an independent random 128-bit recovery key. Anyone with the record and code can recover the password. The archive format is unchanged.
+## Mã dự phòng
 
-Anti-Delete denies file data, extended-attribute and attribute writes plus DELETE. The application reports current-token parent DELETE_CHILD rights; this can bypass a file-only ACL. It does not modify arbitrary parent directory permissions. Session handles block deletion while held, not after exit. Keep independent backups.
+Trong **Lưu mã dự phòng**, bấm **Sao chép** để lấy đủ 8 nhóm ký tự hoặc chọn văn bản rồi nhấn **Ctrl+C**. Lưu mã trong trình quản lý mật khẩu bên ngoài thư mục cần khóa. Bấm **Tiếp tục** và dán bằng **Ctrl+V** để xác nhận. Sau đó xóa mã khỏi clipboard và lịch sử sao chép nếu có.
 
-Anti-Delete scope: prevention of accidental direct deletion and modification of locked files, not parent deletion or administrator bypass. On NTFS, the readonly attribute and recorded deny ACE remain after exit. On startup or selection/refresh, FileLock reattaches a read-only no-write/no-delete-share handle to the selected archive only if its recorded ACL matches. This is not password verification. Other filesystems have session-only protection. Windows Explorer Delete/Shift+Delete behavior still needs real desktop validation.
+Khi quên mật khẩu, chọn đúng đường dẫn ban đầu rồi bấm **Quên mật khẩu** dưới nút **HIỆN**. Cần cả mã và bản ghi tương ứng trong `%LOCALAPPDATA%\FileLock`. FileLock điền mật khẩu ở dạng ẩn để bạn chủ động mở khóa. Ô chưa chỉnh sửa sẽ tự xóa sau 60 giây. Clipboard có thể vẫn còn mã.
 
-CI validates the extracted ZIP contents against original file SHA-256 hashes before uploading. Tests use the optimized release profile and report all test binaries even if one fails. The `benchmark` workflow input runs both a complete synthetic filesystem lock/unlock and a memory-backed crypto benchmark; synthetic timings do not guarantee performance on real user folders.
+**Ai có cả mã và bản ghi đều có thể khôi phục mật khẩu.** Cất riêng hai thứ này. Xóa bản ghi sẽ mất khả năng khôi phục từ bản ghi đó. Nếu chưa từng được cấp mã, bạn cần mật khẩu gốc.
 
-### Interrupted lock recovery
+## Bảo vệ dữ liệu
 
-If the status is `CẦN KIỂM TRA`, select the original `.lock` file. Use `KHÔI PHỤC GIAO DỊCH` to restore into a separate `FileLock-recovered-*` folder while preserving the archive, `.lock-recovery`, original folder and journal. `TIẾP TỤC KHÓA` is an explicit destructive finalization: for a named recovery folder it requires a matching finalize-lock journal, absent original path, authenticated archive and exact SHA-256 match of every remaining file before deleting any. If the journal is missing, invalid, or there is new/unmatched data, keep all copies and use separate recovery. Do not manually delete recovery data without verified backups. No automatic cleanup on startup.
+- Tệp mới dùng định dạng 03 với Argon2id cần 2 GiB bộ nhớ và AES-256-GCM xác thực từng khối. Bản 01 chỉ đọc để phục hồi. Bản 02 không được hỗ trợ.
+- Windows DPAPI bảo vệ mật khẩu dùng lại trên máy. Bản khôi phục riêng dùng AES-128-GCM với khóa ngẫu nhiên 128 bit và gắn với đường dẫn. Mã không nằm trong tệp `.lock`.
+- Trên NTFS, FileLock hạn chế ghi và xóa trực tiếp tệp. Quyền xóa từ thư mục cha, quản trị viên hoặc phần mềm độc hại chạy cùng tài khoản vẫn có thể gây mất dữ liệu. Trên hệ thống tệp khác, bảo vệ chỉ có hiệu lực trong phiên.
+- Nếu thấy **CẦN KIỂM TRA**, giữ nguyên tệp, thư mục và nhật ký giao dịch. Làm theo [hướng dẫn phục hồi](MIGRATION.md#phuc-hoi) trước khi thử lại.
 
-If only the original folder and a journal remain, `THỬ LẠI KHÓA` can retry an interrupted backup (the engine checks journal type). `XỬ LÝ JOURNAL` can explicitly preserve an orphaned `finalize-unlock` marker as history if the archive and `.lock-recovery` are absent. Inspect and independently back up the data first: this action does not prove that the restored contents match the missing archive. No data is deleted or modified.
+## Biên dịch
 
-If an unlock fails after removing FileLock's archive ACL, the engine attempts to restore the existing recorded protection only on the original file identity. If rollback fails, a warning is shown; retain the archive, restored folder and journal. An unrelated replacement file is never changed. This is best-effort recovery, not a guarantee against abrupt power loss.
+Dùng Windows x64, Rust stable MSVC, Visual Studio C++ Build Tools, Windows SDK, Perl và NASM cho OpenSSL đi kèm mã nguồn. Chạy từ thư mục gốc trong môi trường MSVC.
 
-Windows regression tests also exercise forced process termination at real lock and unlock checkpoints using isolated synthetic data. These tests verify explicit recovery after termination; they do not simulate loss of disk power or guarantee ACL rollback when a process is forcibly killed.
+```powershell
+cargo +stable build --release --locked --target x86_64-pc-windows-msvc --bin FileLock
+```
+
+Tệp thực thi nằm trong `target\x86_64-pc-windows-msvc\release`. Tính năng mặc định cho phép hoàn tất khóa và mở khóa. Dùng `--no-default-features` để thử chế độ tạo và phục hồi bản sao. Xem [quy trình CI](.github/workflows/build-preview.yml) để đóng gói bộ cài, chạy kiểm thử và tạo bảng SHA-256.
