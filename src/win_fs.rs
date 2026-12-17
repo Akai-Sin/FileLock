@@ -54,8 +54,12 @@ pub(crate) fn guard_user_data(path:&Path)->io::Result<()>{
         protected.push((p.join("FileLock-Rust-passwords"),true));
         protected.push((p.join("FileLock"),true));
     }
-    let exe=env::current_exe()?;
-    if let Some(p)=exe.parent(){protected.push((p.to_path_buf(),true));}
+    // Protect the running binary and every directory containing it. A portable
+    // executable beside a data folder must not reserve the entire subtree.
+    let exe=normalized(&fs::canonicalize(env::current_exe()?)?);
+    if exe.starts_with(&target){
+        return Err(invalid("Thư mục này chứa FileLock đang chạy. Hãy chạy FileLock từ ngoài thư mục cần khóa."));
+    }
     for (path,children) in protected{
         let actual=match canonical(&path){Ok(p)=>normalized(&p),Err(e)if e.kind()==io::ErrorKind::NotFound=>continue,Err(e)=>return Err(e)};
         if actual.starts_with(&target)||(children&&target.starts_with(&actual)){
@@ -231,6 +235,12 @@ mod protected_tests{
             assert!(guard_user_data(Path::new(&p)).is_err());
         }
         let exe=std::env::current_exe().unwrap();
-        assert!(guard_user_data(exe.parent().unwrap()).is_err());
+        assert!(guard_user_data(&exe).is_err());
+        let parent=exe.parent().unwrap();
+        assert!(guard_user_data(parent).is_err());
+        assert!(guard_user_data(parent.parent().unwrap()).is_err());
+        if let Some(local)=std::env::var_os("LOCALAPPDATA"){
+            assert!(guard_user_data(&Path::new(&local).join("FileLock")).is_err());
+        }
     }
 }

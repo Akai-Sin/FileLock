@@ -188,9 +188,15 @@ jobs:
           set "RUSTFLAGS=-C target-feature=+crt-static"
           cargo +stable test --release --locked --target x86_64-pc-windows-msvc --test crypto_benchmark -- --ignored --nocapture --test-threads=1 || exit /b 1
   publish:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    # One-time publication for this merge only. Other builds require manual dispatch.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.publish) ||
+       (github.event_name == 'push' && github.event.before == 'c2eb3c9ee3cda3412ec4c03bc404f29858bc4056' &&
+        github.event.head_commit.message == 'Merge portable folder fix and publish FileLock for Windows'))
+    concurrency: filelock-publish
     needs: [build, audit]
-    runs-on: windows-2022
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
@@ -198,30 +204,52 @@ jobs:
         with:
           name: FileLock-Windows
           path: dist
-      - name: Verify downloads and publish FileLock
-        shell: pwsh
+      - name: Verify, replace and check official Windows downloads
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          Set-Location dist
-          $files = @('FileLock.exe', 'FileLock-Setup.exe', 'FileLock.zip')
-          $sums = Get-Content -LiteralPath SHA256SUMS.txt
-          foreach ($file in $files) {
-            $digest = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
-            if ($sums -notcontains "$digest  $file") { throw "Checksum mismatch for $file" }
+          set -eEuo pipefail
+          api="repos/$GH_REPO"
+          files=(FileLock.exe FileLock-Setup.exe FileLock.zip SHA256SUMS.txt)
+          download() {
+            mkdir -p "$1"
+            gh release download FileLock --dir "$1" --pattern 'FileLock*.exe' --pattern 'FileLock.zip' --pattern 'SHA256SUMS.txt'
           }
-          $notes = @'
-          **Mã hóa thư mục và hồ sơ Chrome trên Windows x64.**
-
-          - **FileLock-Setup.exe** cài đặt ngoại tuyến cho tài khoản Windows hiện tại.
-          - **FileLock.zip** gồm ứng dụng, hướng dẫn tiếng Việt và tài liệu định dạng tệp.
-          - **FileLock.exe** chạy trực tiếp, không cần cài đặt.
-          - **SHA256SUMS.txt** dùng để đối chiếu tệp tải về.
-
-          **Trước khi khóa**, hãy lưu công việc, đóng ứng dụng đang dùng thư mục và giữ một bản sao độc lập. FileLock xóa thư mục gốc sau khi xác minh. Để khôi phục mật khẩu, cần giữ cả mã dự phòng và bản ghi tương ứng trong `%LOCALAPPDATA%\FileLock` ở hai nơi riêng biệt.
-
-          [Hướng dẫn sử dụng](https://github.com/Akai-Sin/FileLock/blob/FileLock/README.txt) · [Phục hồi dữ liệu](https://github.com/Akai-Sin/FileLock/blob/FileLock/MIGRATION.md#phuc-hoi)
-          '@
-          gh release create FileLock --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --latest --title FileLock --notes $notes @files SHA256SUMS.txt
-          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
+          verify() {
+            (
+              cd "$1"
+              for file in FileLock.exe FileLock-Setup.exe FileLock.zip; do
+                digest=$(sha256sum "$file" | cut -d' ' -f1)
+                tr -d '\r' < SHA256SUMS.txt | grep -Fix "$digest  $file"
+              done
+              unzip -p FileLock.zip FileLock.exe | cmp - FileLock.exe
+            )
+          }
+          verify dist
+          test "$(gh api "$api/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          old=$(gh api "$api/git/ref/tags/FileLock" --jq .object.sha)
+          test "$(gh api "$api/compare/$old...$GITHUB_SHA" --jq .behind_by)" = 0
+          test "$(gh api "$api/releases/tags/FileLock" --jq '.draft or .prerelease or (.immutable // false)')" = false
+          download previous
+          verify previous
+          restore() {
+            trap - ERR
+            echo 'Restoring previous release files'
+            (cd previous && gh release upload FileLock --clobber "${files[@]}")
+            exit 1
+          }
+          trap 'if [ "$BASH_SUBSHELL" = 0 ]; then restore; else exit 1; fi' ERR
+          (cd dist && gh release upload FileLock --clobber "${files[@]}")
+          download published
+          verify published
+          for file in "${files[@]}"; do
+            cmp "dist/$file" "published/$file"
+          done
+          test "$(gh api "$api/git/ref/tags/FileLock" --jq .object.sha)" = "$old"
+          gh api --method PATCH "$api/git/refs/tags/FileLock" -f sha="$GITHUB_SHA" -F force=false
+          trap - ERR
+          test "$(gh api "$api/git/ref/tags/FileLock" --jq .object.sha)" = "$GITHUB_SHA"
+          test "$(gh api "$api/releases/latest" --jq .tag_name)" = FileLock
+          gh release view FileLock --json url,assets --jq '.url, (.assets[] | [.name,.size,.digest] | @tsv)'
