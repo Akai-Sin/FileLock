@@ -43,7 +43,7 @@ Khi phục hồi, tối đa 16 luồng ghi và 8 luồng băm xử lý dữ li�
 
 [Workflow Windows](.github/workflows/build-preview.yml) kiểm tra phụ thuộc theo Cargo.lock, quét RustSec, biên dịch cho x64, thử cài đặt, cập nhật và gỡ cài đặt. CI so sánh danh sách tệp và SHA-256 sau giải nén. `FileLock.zip` chứa `FileLock.exe`, `README.txt` và `FORMAT.md`. Bộ cài, bảng SHA-256 và Cargo.lock được cung cấp riêng trong gói CI.
 
-Chạy sau khi chuẩn bị môi trường theo [README](README.md#biên-dịch).
+Chạy sau khi chuẩn bị môi trường theo [README](README.md#run-from-source).
 
 ```powershell
 cargo +stable test --release --locked --no-fail-fast --target x86_64-pc-windows-msvc -- --test-threads=1
@@ -56,7 +56,7 @@ Chỉ chạy bài sau trong phiên Windows thử nghiệm có thể ghi đè cli
 cargo +stable test --release --locked --target x86_64-pc-windows-msvc --bin FileLock window::center_edit_tests::password_clipboard_roundtrip_on_ci -- --ignored --exact --test-threads=1
 ```
 
-Khi chạy thủ công, bật `benchmark` để đo cả giao dịch hệ thống tệp và mã hóa trong bộ nhớ. Đẩy mã lên main không tự phát hành.
+Khi chạy thủ công, bật `benchmark` để đo cả giao dịch hệ thống tệp và mã hóa trong bộ nhớ. Tùy chọn publish chỉ phát hành từ main sau khi build và kiểm tra phụ thuộc thành công. Đẩy mã lên main không tự phát hành.
 
 ### Mốc kiểm thử trước khi hợp nhất
 

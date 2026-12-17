@@ -2,7 +2,7 @@ FileLock | Hướng dẫn sử dụng trên Windows x64
 
 TRƯỚC KHI DÙNG
 
-Đây là bản thử nghiệm. Giữ một bản sao dữ liệu độc lập và thử khóa, mở khóa trên thư mục mẫu trước. Quá trình khóa có thể xóa thư mục gốc sau khi xác minh. Chừa đủ dung lượng cho dữ liệu tạm và đủ bộ nhớ cho Argon2id (2 GiB ngoài bộ nhớ dùng cho hệ thống và ứng dụng).
+Giữ một bản sao dữ liệu độc lập và thử khóa, mở khóa trên thư mục mẫu trước. Quá trình khóa có thể xóa thư mục gốc sau khi xác minh. Chừa đủ dung lượng cho dữ liệu tạm và đủ bộ nhớ cho Argon2id (2 GiB ngoài bộ nhớ dùng cho hệ thống và ứng dụng).
 
 Chạy FileLock-Setup.exe để cài ngoại tuyến cho tài khoản hiện tại. Với bản di động, giải nén FileLock.zip rồi chạy FileLock.exe. Cả hai đều lưu cấu hình và bản ghi mật khẩu trong %LOCALAPPDATA%\FileLock.
 

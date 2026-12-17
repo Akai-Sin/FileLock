@@ -1,4 +1,4 @@
-name: FileLock Windows preview
+name: FileLock Windows
 on:
   push:
     branches: [main]
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'Publish a GitHub prerelease after tests (experimental, not production)'
+        description: 'Publish FileLock as the latest official release after checks pass'
         type: boolean
         default: false
       benchmark:
@@ -173,7 +173,7 @@ jobs:
           set "FILELOCK_FORCE_FILE_FLUSH="
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: FileLock-Windows-preview
+          name: FileLock-Windows
           path: |
             dist/*.exe
             dist/FileLock.zip
@@ -188,7 +188,7 @@ jobs:
           set "RUSTFLAGS=-C target-feature=+crt-static"
           cargo +stable test --release --locked --target x86_64-pc-windows-msvc --test crypto_benchmark -- --ignored --nocapture --test-threads=1 || exit /b 1
   publish:
-    if: inputs.publish && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
     needs: [build, audit]
     runs-on: windows-2022
     permissions:
@@ -196,14 +196,32 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: FileLock-Windows-preview
+          name: FileLock-Windows
           path: dist
-      - name: Publish unique preview release
+      - name: Verify downloads and publish FileLock
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = "preview-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          gh release create $tag --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --prerelease --latest=false --title 'FileLock Rust Preview' --notes 'Development build with full lock/unlock enabled. Keep independent backups; Windows acceptance and persistent ACL protection may be incomplete. Not a production endorsement.' dist/FileLock.exe dist/FileLock-Setup.exe dist/FileLock.zip dist/SHA256SUMS.txt dist/Cargo.lock
+          Set-Location dist
+          $files = @('FileLock.exe', 'FileLock-Setup.exe', 'FileLock.zip')
+          $sums = Get-Content -LiteralPath SHA256SUMS.txt
+          foreach ($file in $files) {
+            $digest = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+            if ($sums -notcontains "$digest  $file") { throw "Checksum mismatch for $file" }
+          }
+          $notes = @'
+          **Mã hóa thư mục và hồ sơ Chrome trên Windows x64.**
+
+          - **FileLock-Setup.exe** cài đặt ngoại tuyến cho tài khoản Windows hiện tại.
+          - **FileLock.zip** gồm ứng dụng, hướng dẫn tiếng Việt và tài liệu định dạng tệp.
+          - **FileLock.exe** chạy trực tiếp, không cần cài đặt.
+          - **SHA256SUMS.txt** dùng để đối chiếu tệp tải về.
+
+          **Trước khi khóa**, hãy lưu công việc, đóng ứng dụng đang dùng thư mục và giữ một bản sao độc lập. FileLock xóa thư mục gốc sau khi xác minh. Để khôi phục mật khẩu, cần giữ cả mã dự phòng và bản ghi tương ứng trong `%LOCALAPPDATA%\FileLock` ở hai nơi riêng biệt.
+
+          [Hướng dẫn sử dụng](https://github.com/Akai-Sin/FileLock/blob/FileLock/README.txt) · [Phục hồi dữ liệu](https://github.com/Akai-Sin/FileLock/blob/FileLock/MIGRATION.md#phuc-hoi)
+          '@
+          gh release create FileLock --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --latest --title FileLock --notes $notes @files SHA256SUMS.txt
           if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
