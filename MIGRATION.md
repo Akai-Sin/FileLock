@@ -41,7 +41,7 @@ Khi phục hồi, tối đa 16 luồng ghi và 8 luồng băm xử lý dữ li�
 
 ## Kiểm thử và đóng gói
 
-[Workflow Windows](.github/workflows/build-preview.yml) kiểm tra phụ thuộc theo Cargo.lock, quét RustSec, biên dịch cho x64, thử cài đặt, cập nhật và gỡ cài đặt. CI so sánh danh sách tệp và SHA-256 sau giải nén. `FileLock.zip` chứa `FileLock.exe`, `README.txt` và `FORMAT.md`. Bộ cài, bảng SHA-256 và Cargo.lock được cung cấp riêng trong gói CI.
+[Workflow Windows](.github/workflows/build-preview.yml) kiểm tra phụ thuộc theo Cargo.lock, quét RustSec, biên dịch cho x64, thử cài đặt, cập nhật và gỡ cài đặt. CI so sánh danh sách tệp và SHA-256 sau giải nén. `FileLock.zip` chứa mã nguồn của commit phát hành. `FileLock-Portable.zip` chứa `FileLock.exe`, `README.txt` và `FORMAT.md`. Bộ cài, bảng SHA-256 và Cargo.lock được cung cấp riêng trong gói CI.
 
 Chạy sau khi chuẩn bị môi trường theo [README](README.md#run-from-source).
 

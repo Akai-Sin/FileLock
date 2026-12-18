@@ -122,15 +122,15 @@ jobs:
           if ((Get-FileHash $data).Hash -ne $hash) { throw 'Rejected installation modified personal data' }
           Copy-Item Cargo.lock dist/Cargo.lock
           Get-ChildItem dist/*.exe | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash,$_.Name } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
-      - name: Package standalone FileLock.zip
+      - name: Package standalone FileLock-Portable.zip
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Compress-Archive -LiteralPath @('dist/FileLock.exe','README.txt','FORMAT.md') -DestinationPath dist/FileLock.zip
-          '{0}  FileLock.zip' -f (Get-FileHash dist/FileLock.zip -Algorithm SHA256).Hash | Add-Content dist/SHA256SUMS.txt -Encoding ascii
-          Get-FileHash dist/FileLock.zip -Algorithm SHA256
+          Compress-Archive -LiteralPath @('dist/FileLock.exe','README.txt','FORMAT.md') -DestinationPath dist/FileLock-Portable.zip
+          '{0}  FileLock-Portable.zip' -f (Get-FileHash dist/FileLock-Portable.zip -Algorithm SHA256).Hash | Add-Content dist/SHA256SUMS.txt -Encoding ascii
+          Get-FileHash dist/FileLock-Portable.zip -Algorithm SHA256
           $checkDir = Join-Path $env:RUNNER_TEMP "filelock-package-check-$env:GITHUB_RUN_ID"
-          Expand-Archive -LiteralPath dist/FileLock.zip -DestinationPath $checkDir
+          Expand-Archive -LiteralPath dist/FileLock-Portable.zip -DestinationPath $checkDir
           $expected = @('FileLock.exe','README.txt','FORMAT.md')
           $actual = @(Get-ChildItem -LiteralPath $checkDir -File | Select-Object -ExpandProperty Name)
           if (Compare-Object ($expected | Sort-Object) ($actual | Sort-Object)) { throw 'ZIP contents do not match expected package' }
@@ -139,6 +139,12 @@ jobs:
             if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath (Join-Path $checkDir $name) -Algorithm SHA256).Hash) { throw "ZIP checksum mismatch: $name" }
           }
           Remove-Item -LiteralPath $checkDir -Recurse -Force
+      - name: Package source from the exact commit
+        shell: pwsh
+        run: |
+          git archive --format=zip --prefix=FileLock/ --output=dist/FileLock.zip HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Source packaging failed' }
+          '{0}  FileLock.zip' -f (Get-FileHash dist/FileLock.zip -Algorithm SHA256).Hash | Add-Content dist/SHA256SUMS.txt -Encoding ascii
       - name: Run acceptance tests before uploading artifacts
         shell: cmd
         run: |
@@ -176,6 +182,7 @@ jobs:
           name: FileLock-Windows
           path: |
             dist/*.exe
+            dist/FileLock-Portable.zip
             dist/FileLock.zip
             dist/Cargo.lock
             dist/SHA256SUMS.txt
@@ -188,12 +195,12 @@ jobs:
           set "RUSTFLAGS=-C target-feature=+crt-static"
           cargo +stable test --release --locked --target x86_64-pc-windows-msvc --test crypto_benchmark -- --ignored --nocapture --test-threads=1 || exit /b 1
   publish:
-    # One-time publication for this merge only. Other builds require manual dispatch.
+    # One-time publication for this packaging change only. Other builds require manual dispatch.
     if: >-
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'workflow_dispatch' && inputs.publish) ||
-       (github.event_name == 'push' && github.event.before == '4e0d5813ad0bd3b6b7d5abe2626fd2836648be26' &&
-        github.event.head_commit.message == 'Merge activity log fixes and publish FileLock for Windows'))
+       (github.event_name == 'push' && github.event.before == '706b8a49a435961603e22e513b7b32200d1af92b' &&
+        github.event.head_commit.message == 'Separate FileLock source and portable release archives'))
     concurrency: filelock-publish
     needs: [build, audit]
     runs-on: ubuntu-24.04
@@ -212,38 +219,81 @@ jobs:
         run: |
           set -eEuo pipefail
           api="repos/$GH_REPO"
-          files=(FileLock.exe FileLock-Setup.exe FileLock.zip SHA256SUMS.txt)
+          files=(FileLock.exe FileLock-Setup.exe FileLock-Portable.zip FileLock.zip SHA256SUMS.txt)
+          previous_files=(FileLock.exe FileLock-Setup.exe FileLock.zip SHA256SUMS.txt)
           download() {
             mkdir -p "$1"
-            gh release download FileLock --dir "$1" --pattern 'FileLock*.exe' --pattern 'FileLock.zip' --pattern 'SHA256SUMS.txt'
+            gh release download FileLock --dir "$1" --pattern 'FileLock*.exe' --pattern 'FileLock*.zip' --pattern 'SHA256SUMS.txt'
           }
           verify() {
             (
               cd "$1"
-              for file in FileLock.exe FileLock-Setup.exe FileLock.zip; do
+              local portable=FileLock-Portable.zip
+              local packages=(FileLock.exe FileLock-Setup.exe FileLock.zip)
+              if [[ -f "$portable" ]]; then
+                packages+=("$portable")
+                unzip -tq FileLock.zip
+                test "$(unzip -z FileLock.zip | tail -1 | tr -d '\r')" = "$2"
+                unzip -Z1 FileLock.zip > ../source-list.txt
+                for entry in Cargo.toml Cargo.lock src/main.rs README.md; do
+                  grep -Fx "FileLock/$entry" ../source-list.txt
+                done
+              else
+                test "$1" = previous
+                portable=FileLock.zip
+              fi
+              for file in "${packages[@]}"; do
                 digest=$(sha256sum "$file" | cut -d' ' -f1)
                 tr -d '\r' < SHA256SUMS.txt | grep -Fix "$digest  $file"
               done
-              unzip -p FileLock.zip FileLock.exe | cmp - FileLock.exe
+              unzip -p "$portable" FileLock.exe | cmp - FileLock.exe
             )
           }
-          verify dist
+          test -f dist/FileLock-Portable.zip
+          verify dist "$GITHUB_SHA"
           test "$(gh api "$api/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
           old=$(gh api "$api/git/ref/tags/FileLock" --jq .object.sha)
           test "$(gh api "$api/compare/$old...$GITHUB_SHA" --jq .behind_by)" = 0
           test "$(gh api "$api/releases/tags/FileLock" --jq '.draft or .prerelease or (.immutable // false)')" = false
           download previous
-          verify previous
+          verify previous "$old"
+          upload=("${files[@]}")
+          if [[ -f previous/FileLock-Portable.zip ]]; then
+            previous_files=("${files[@]}")
+          else
+            # Migrate the original portable ZIP without replacing either executable.
+            test "$old" = "706b8a49a435961603e22e513b7b32200d1af92b"
+            test "$(gh api "$api/compare/$old...$GITHUB_SHA" --jq '[.files[].filename | select(. != "README.md" and . != "README.txt" and . != "MIGRATION.md" and . != ".github/workflows/build-preview.yml")] | length')" = 0
+            cp previous/*.exe dist/
+            (cd dist && unzip -p FileLock-Portable.zip README.txt > README.txt && unzip -p FileLock-Portable.zip FORMAT.md > FORMAT.md && zip -q new-portable.zip FileLock.exe README.txt FORMAT.md && mv new-portable.zip FileLock-Portable.zip && sha256sum FileLock.exe FileLock-Setup.exe FileLock-Portable.zip FileLock.zip > SHA256SUMS.txt)
+            verify dist "$GITHUB_SHA"
+            upload=(FileLock-Portable.zip FileLock.zip SHA256SUMS.txt)
+            gh release view FileLock --json body --jq .body > old-notes.md
+            sed -e '/Windows x64 portable application/s/FileLock\.zip/FileLock-Portable.zip/g' \
+                -e 's@\[Source code (zip)\](https://github.com/Akai-Sin/FileLock/archive/refs/tags/FileLock.zip)@[FileLock.zip](https://github.com/Akai-Sin/FileLock/releases/download/FileLock/FileLock.zip)@g' \
+                -e 's/the three Windows downloads/the Windows downloads and source archive/g' \
+                -e '/Portable.*Extract/s/FileLock\.zip/FileLock-Portable.zip/g' old-notes.md > notes.md
+            grep -F '[FileLock-Portable.zip]' notes.md
+            grep -F '[FileLock.zip]' notes.md
+          fi
           restore() {
             trap - ERR
             echo 'Restoring previous release files'
-            (cd previous && gh release upload FileLock --clobber "${files[@]}")
+            (cd previous && gh release upload FileLock --clobber "${previous_files[@]}")
+            if [[ -f old-notes.md ]]; then
+              gh release edit FileLock --notes-file old-notes.md
+              gh release delete-asset FileLock FileLock-Portable.zip --yes || true
+            fi
             exit 1
           }
           trap 'if [ "$BASH_SUBSHELL" = 0 ]; then restore; else exit 1; fi' ERR
-          (cd dist && gh release upload FileLock --clobber "${files[@]}")
+          (cd dist && gh release upload FileLock --clobber "${upload[@]}")
           download published
-          verify published
+          verify published "$GITHUB_SHA"
+          if [[ -f notes.md ]]; then
+            gh release edit FileLock --notes-file notes.md
+            gh release view FileLock --json body --jq .body | grep -F '[FileLock-Portable.zip]'
+          fi
           for file in "${files[@]}"; do
             cmp "dist/$file" "published/$file"
           done

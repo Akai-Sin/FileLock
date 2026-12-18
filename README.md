@@ -39,8 +39,9 @@ Choose a file from the [latest Windows x64 release](https://github.com/Akai-Sin/
 | Download | Use |
 | --- | --- |
 | [FileLock-Setup.exe](https://github.com/Akai-Sin/FileLock/releases/latest/download/FileLock-Setup.exe) | Install offline for your Windows account. |
-| [FileLock.zip](https://github.com/Akai-Sin/FileLock/releases/latest/download/FileLock.zip) | Extract the app, Vietnamese guide and archive format reference together. |
+| [FileLock-Portable.zip](https://github.com/Akai-Sin/FileLock/releases/latest/download/FileLock-Portable.zip) | Extract the app, Vietnamese guide and archive format reference together. |
 | [FileLock.exe](https://github.com/Akai-Sin/FileLock/releases/latest/download/FileLock.exe) | Run the standalone application. |
+| [FileLock.zip](https://github.com/Akai-Sin/FileLock/releases/latest/download/FileLock.zip) | Rust source code for the release. GitHub also generates a separate source archive with a tag-based filename. |
 | [SHA256SUMS.txt](https://github.com/Akai-Sin/FileLock/releases/latest/download/SHA256SUMS.txt) | Compare the download with `Get-FileHash .\FileLock.exe -Algorithm SHA256`, substituting the filename you downloaded. |
 
 ## First lock
