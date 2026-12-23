@@ -232,7 +232,7 @@ pub fn clean_cache(profile:&Path)->io::Result<CacheReport>{
             Err(e)=>report.skipped.push(format!("{}: {e}",target.display())),
         }
     }
-    let mut run=||->io::Result<()>{
+    let run=||->io::Result<()>{
         for target in ready{
             check()?;
             let plan=plan_cache(target).map_err(cache_error)?;
