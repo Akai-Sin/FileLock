@@ -594,7 +594,15 @@ impl App{
         if self.busy{return;}
         let profile=self.path(ID_PROFILE);
         if !profile.is_absolute(){self.log("Hãy chọn Chrome Profile hiện có.");return;}
-        let prompt=format!("Dọn các tệp cache có thể tái tạo trong:\n{}\n\nĐóng toàn bộ Chrome trước khi tiếp tục. Không xóa cookies, session, extension storage hoặc Service Worker. Có thể chỉ dọn được một phần.",profile.display());
+        if let Err(e)=chrome::check_cache_ready(&profile){
+            let title=if e.kind()==std::io::ErrorKind::WouldBlock{"Chrome Profile đang được sử dụng"}else{"Không thể kiểm tra Chrome Profile"};
+            let body=format!("{e}\n\nChưa xóa tệp cache nào.\n{}",profile.display());
+            self.log(&body);
+            themed_message(self.hwnd,wide(&body).as_ptr(),wide(title).as_ptr(),MB_OK|MB_ICONWARNING);
+            return;
+        }
+        let scope=if profile.join("Preferences").is_file(){"Chỉ dọn cache của hồ sơ đã chọn"}else{"Dọn cache chung và tất cả hồ sơ trong thư mục này"};
+        let prompt=format!("{scope}?\n{}\n\nGiữ nguyên cookie, phiên đăng nhập, dữ liệu tiện ích và Service Worker.",profile.display());
         if themed_message(self.hwnd,wide(&prompt).as_ptr(),wide("Dọn cache Chrome").as_ptr(),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES{return;}
         self.busy=true;self.active_action=CACHE;self.refresh();
         self.log("Đang kiểm tra phạm vi và dọn cache Chrome…");
@@ -838,8 +846,8 @@ impl App{
                     if e=="Đã hủy do xung đột truy cập."{self.log("Đã hủy khóa do xung đột truy cập.");return;}
                     let title=match action{LOCK=>"Không thể khóa",UNLOCK=>"Không thể mở khóa",CHANGE=>"Không thể hoàn tất đổi mật khẩu",LAUNCH=>"Không thể mở Chrome Profile",CACHE=>"Dừng dọn cache",VERIFY=>"Không thể xác thực tệp .lock",ACK_UNLOCK=>"Không thể lưu nhật ký giao dịch",_=>"Lỗi FileLock"};
                     self.log(&format!("{title}: {e}"));
-                    let body=if action==LOCK||action==UNLOCK{format!("{e}\n\nNếu còn bản .lock-recovery hoặc cả thư mục và tệp mã hóa, hãy giữ lại tất cả để kiểm tra.")}else if action==CACHE{format!("{e}\n\nMột phần cache có thể đã được dọn trước khi dừng.")}else{e};
-                    themed_message(self.hwnd,wide(&body).as_ptr(),wide(title).as_ptr(),MB_OK|MB_ICONERROR);
+                    let body=if action==LOCK||action==UNLOCK{format!("{e}\n\nNếu còn bản .lock-recovery hoặc cả thư mục và tệp mã hóa, hãy giữ lại tất cả để kiểm tra.")}else{e};
+                    themed_message(self.hwnd,wide(&body).as_ptr(),wide(title).as_ptr(),MB_OK|if action==CACHE{MB_ICONWARNING}else{MB_ICONERROR});
                 }
             }
         }

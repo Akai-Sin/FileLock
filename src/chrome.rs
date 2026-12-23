@@ -66,7 +66,7 @@ pub fn launch(profile:&Path,exe:&Path)->io::Result<()> {
 }
 
 // Legacy overlap helper remains for diagnostics/tests. Lock operations use
-// source-file conflict management; cache cleanup still has a conservative global check.
+// source-file conflict management; cache cleanup checks only the selected scope.
 /// Determine whether a selected lock target overlaps the configured Chrome
 /// profile. Use real canonical paths when available, with conservative
 /// component-wise Windows case folding. No process termination.
@@ -101,7 +101,7 @@ fn chrome_closed()->io::Result<()> {
         if Process32FirstW(h,&mut e)==0{return Err(io::Error::last_os_error());}
         loop{
             let n=e.szExeFile.iter().position(|c|*c==0).unwrap_or(e.szExeFile.len());
-            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("chrome.exe"){return Err(invalid("Hãy đóng toàn bộ Chrome (kể cả chạy nền) trước khi dọn cache"));}
+            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("chrome.exe"){return Err(invalid("Hãy đóng Chrome trước khi khóa"));}
             if Process32NextW(h,&mut e)==0{let code=GetLastError();if code==18{break;}return Err(io::Error::from_raw_os_error(code as i32));}
         }
     }Ok(())
@@ -111,10 +111,42 @@ const ROOT_CACHES:&[&str]=&["ShaderCache","GrShaderCache","GraphiteDawnCache","G
 fn profile_name(n:&str)->bool{
     matches!(n,"Default"|"Guest Profile"|"System Profile")||n.strip_prefix("Profile ").is_some_and(|s|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_digit()))
 }
+fn cache_error(e:io::Error)->io::Error {
+    if matches!(e.raw_os_error(),Some(32 | 33)) {
+        io::Error::new(io::ErrorKind::WouldBlock,
+            "Chrome Profile đang được sử dụng. Hãy đóng các cửa sổ và ứng dụng nền dùng hồ sơ này rồi thử lại.")
+    } else { e }
+}
+
+// Chrome can share a browser process across profiles. Probe only files in
+// this profile. Never create missing markers or follow directory junctions.
+fn check_profile_idle(profile:&Path)->io::Result<()> {
+    for name in ["History","Web Data","Favicons","Network/Cookies",
+        "Local Storage/leveldb/LOCK","Session Storage/LOCK","Sync Data/LevelDB/LOCK"] {
+        let file=profile.join(name);
+        let probe=||->io::Result<()> {
+            let _parents=win_fs::pin_parents(file.parent().ok_or_else(||invalid("Thiếu thư mục hồ sơ"))?)?;
+            let _guard=win_fs::pin_exclusive_read(&file)?;
+            Ok(())
+        };
+        match probe() {
+            Ok(())=>{},
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(cache_error(e)),
+        }
+    }
+    Ok(())
+}
+
+pub fn check_cache_ready(profile:&Path)->io::Result<()> {
+    cache_scope(profile).map(|_|()).map_err(cache_error)
+}
+
 fn cache_scope(profile:&Path)->io::Result<(Vec<PathBuf>,Vec<File>)>{
     let (args,mut pins)=profile_args(profile)?;win_fs::guard_user_data(profile)?;
     let mut targets=Vec::new();
     if args.len()==2{
+        check_profile_idle(profile)?;
         for n in PROFILE_CACHES{targets.push(profile.join(n));}
     }else{
         let mut profiles=0;
@@ -127,6 +159,7 @@ fn cache_scope(profile:&Path)->io::Result<(Vec<PathBuf>,Vec<File>)>{
                 Err(e)if e.kind()==io::ErrorKind::NotFound=>continue,
                 Err(e)=>return Err(e)
             }
+            check_profile_idle(&p)?;
             profiles+=1;
             for n in PROFILE_CACHES{targets.push(p.join(n));}
             if profiles>128{return Err(invalid("Quá nhiều Chrome Profile"));}
@@ -177,28 +210,72 @@ fn delete_plan(plan:CachePlan,report:&mut CacheReport,mut recheck:impl FnMut()->
     }Ok(())
 }
 pub fn clean_cache(profile:&Path)->io::Result<CacheReport>{
-    chrome_closed()?;
-    let (targets,_pins)=cache_scope(profile)?;
+    let (targets,_pins)=cache_scope(profile).map_err(cache_error)?;
     let mut report=CacheReport::default();
+    let check=||->io::Result<()>{
+        let (now,_)=cache_scope(profile).map_err(cache_error)?;
+        if now!=targets{return Err(invalid("Phạm vi Chrome Profile đã thay đổi"));}
+        Ok(())
+    };
+    // Probe every cache before deleting anything. Drop each plan to keep
+    // the handle budget per directory, then validate again at deletion.
+    let mut ready=Vec::new();
     for target in &targets{
-        // Recheck scope and running Chrome before every target. A newly
-        // started Chrome can still race a snapshot; exclusive file handles
-        // protect the exact files and prevent deleting replacement paths.
-        let check=||->io::Result<()>{chrome_closed()?;let (now,_)=cache_scope(profile)?;if now!=targets{return Err(invalid("Phạm vi Chrome Profile đã thay đổi"));}Ok(())};
-        if let Err(e)=check(){report.skipped.push(format!("Dừng: {e}"));break;}
         match fs::symlink_metadata(target){
             Err(e)if e.kind()==io::ErrorKind::NotFound=>continue,
-            Err(e)=>{report.skipped.push(format!("{}: {e}",target.display()));continue;},
+            Err(e)=>return Err(cache_error(e)),
             Ok(_)=>{}
         }
-        match plan_cache(target){
-            Ok(plan)=>if let Err(e)=delete_plan(plan,&mut report,check){report.skipped.push(format!("{}: {e}",target.display()));break;},
-            Err(e)=>report.skipped.push(format!("{}: {e}",target.display()))
+        match plan_cache(target).map_err(cache_error){
+            Ok(_)=>ready.push(target),
+            Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return Err(e),
+            Err(e)=>report.skipped.push(format!("{}: {e}",target.display())),
         }
-    }Ok(report)
+    }
+    let mut run=||->io::Result<()>{
+        for target in ready{
+            check()?;
+            let plan=plan_cache(target).map_err(cache_error)?;
+            delete_plan(plan,&mut report,&check)?;
+        }
+        Ok(())
+    };
+    if let Err(e)=run(){
+        return Err(io::Error::new(e.kind(),format!("{e}\nĐã dọn {} tệp trước khi dừng.",report.files)));
+    }
+    Ok(report)
 }
 
 #[cfg(test)]mod tests{use super::*;
+    #[test]
+    fn busy_profile_blocks_only_its_own_scope_before_deletion(){
+        let root=std::env::temp_dir().join(format!("filelock-cache-scope-{}",std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("Local State"),b"{}").unwrap();
+        let a=root.join("Default");
+        let b=root.join("Profile 1");
+        for p in [&a,&b] {
+            fs::create_dir_all(p.join("Cache")).unwrap();
+            fs::write(p.join("Preferences"),b"{}").unwrap();
+            fs::write(p.join("Cache/item"),b"keep").unwrap();
+        }
+        fs::write(b.join("History"),b"history").unwrap();
+        let busy=File::open(b.join("History")).unwrap();
+        assert_eq!(check_cache_ready(&b).unwrap_err().kind(),io::ErrorKind::WouldBlock);
+        assert!(clean_cache(&b).is_err());
+        assert!(clean_cache(&root).is_err());
+        assert_eq!(clean_cache(&a).unwrap().files,1);
+        drop(busy);
+        fs::create_dir(b.join("GPUCache")).unwrap();
+        fs::write(b.join("GPUCache/index"),b"busy").unwrap();
+        let held=File::open(b.join("GPUCache/index")).unwrap();
+        assert_eq!(clean_cache(&b).unwrap_err().kind(),io::ErrorKind::WouldBlock);
+        assert!(b.join("Cache/item").exists());
+        drop(held);
+        assert_eq!(clean_cache(&b).unwrap().files,2);
+        assert_eq!(fs::read(b.join("History")).unwrap(),b"history");
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]fn cache_allowlist_and_exclusive_handles(){
         let mut b=[0;16];openssl::rand::rand_bytes(&mut b).unwrap();
         let root=std::env::temp_dir().join(format!("filelock-cache-{}",b.iter().map(|x|format!("{x:02x}")).collect::<String>()));

@@ -29,7 +29,7 @@
 | **Folder protection** | Check the folder status, lock it with a password, and restore it from a local archive. |
 | **Running apps** | See which processes are running from the folder or its subfolders. Close them and retry, or cancel without forcing them to quit. Windows may restrict process details. |
 | **Password recovery** | Save a backup code when setting or changing a password. Recover the password with the matching local record. |
-| **Chrome profiles** | Choose a profile directory, clear its cache when Chrome is closed, and optionally launch the profile after unlocking. |
+| **Chrome profiles** | Choose a profile directory, clear its cache while unrelated profiles remain open, and optionally launch the profile after unlocking. |
 | **Activity log** | Follow verification progress and investigate interrupted operations before trying again. |
 
 ## Download
