@@ -28,7 +28,7 @@ XÓA ĐÃ LƯU xóa cả bản khôi phục tương ứng trên máy. Mật kh�
 
 CHROME PROFILE
 
-Chọn thư mục hồ sơ và đường dẫn Chrome nếu ứng dụng không tự tìm thấy. Có thể bật tự mở hồ sơ sau khi mở khóa. Đóng mọi cửa sổ dùng hồ sơ trước khi khóa hoặc dọn cache. Nếu tệp đang bận, lưu công việc, đóng ứng dụng liên quan rồi chọn THỬ LẠI.
+Chọn thư mục hồ sơ và đường dẫn Chrome nếu ứng dụng không tự tìm thấy. Có thể bật tự mở hồ sơ sau khi mở khóa. Để dọn riêng một hồ sơ, chọn Default hoặc Profile 1, Profile 2… rồi đóng các cửa sổ và ứng dụng nền dùng hồ sơ đó. Các hồ sơ khác có thể tiếp tục chạy. Chọn thư mục User Data sẽ dọn cả cache chung và các hồ sơ được nhận diện. FileLock cảnh báo khi phát hiện tệp đang được sử dụng. Nếu tệp đang bận, lưu công việc, đóng ứng dụng liên quan rồi chọn THỬ LẠI.
 
 KHI THẤY CẦN KIỂM TRA
 
