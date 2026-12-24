@@ -62,6 +62,23 @@ Khi chạy thủ công, bật `benchmark` để đo cả giao dịch hệ thốn
 
 [CI #112](https://github.com/Akai-Sin/FileLock/actions/runs/49917433417) tại [c26cb67](https://github.com/Akai-Sin/FileLock/commit/c26cb6789ff1f1b694ece64f3676e32e6193547f) đã vượt qua bước build và kiểm tra phụ thuộc. Bài clipboard riêng xác nhận mã mẫu giữ đủ ký tự và dấu gạch nối. SHA-256 của riêng FileLock.exe ở lần chạy đó là `c6d96c00a1bc98616b35e8ce47d677082c5ecd4d3877c619b032a83a49079c3e`. Với build khác, dùng SHA256SUMS.txt của chính lần chạy đó.
 
+### 24-12-2026 · Dọn cache Chrome theo hồ sơ
+
+[PR #2](https://github.com/Akai-Sin/FileLock/pull/2) được chủ sở hữu duyệt và hợp nhất vào `main` tại [c45c469](https://github.com/Akai-Sin/FileLock/commit/c45c469d3ef9e2b053039e1311a5aa2cb96c01b9).
+
+- [Kiểm thử Chrome trên Windows](https://github.com/Akai-Sin/FileLock/actions/runs/51416538325) tại `8179a3620d7d9dae8ce7545d34334cfabde82d8c`: 6 bài `chrome::tests` đạt, 0 lỗi, 0 bỏ qua, 43 bài chính được lọc ra. Bài hồi quy mới xác minh xung đột tệp chỉ chặn hồ sơ tương ứng; phạm vi User Data bị chặn khi phát hiện hồ sơ bận, hồ sơ khác vẫn dọn được; xung đột cache có thể phát hiện trước khi xóa và dữ liệu History được giữ nguyên. Đây là kiểm thử hồ sơ tổng hợp, không phải thử nghiệm giao diện Chrome thực tế.
+- [CI #121](https://github.com/Akai-Sin/FileLock/actions/runs/51516972908) tại commit hợp nhất `c45c469d3ef9e2b053039e1311a5aa2cb96c01b9`: audit phụ thuộc RustSec và build Windows x64 thành công. Bộ kiểm thử chính đạt 123 bài (49 thư viện, 17 giao diện, 17 tương thích, 40 giao dịch thư mục), 0 lỗi, 3 bài bỏ qua (clipboard và 2 benchmark). Bài clipboard chạy riêng đã đạt; 3 bài kiểm thử bộ cài cũng đạt. Kiểm tra cài đặt/cập nhật/gỡ cài đặt, gói portable/source, bản build không có tính năng mặc định đều thành công. Đây là lần build kiểm thử; bước phát hành được bỏ qua.
+- Ngày 24-12-2026, Sin xác nhận bản `FileLock.exe` thử nghiệm của PR #2 hoạt động tốt khi kiểm thử thực tế trên Windows. Không có nhật ký từng bước kiểm thử thủ công; không suy ra những trường hợp cụ thể bên dưới đã được xác minh.
+
+#### Checklist kiểm thử lại trên Windows
+
+Dùng hồ sơ Chrome thử nghiệm và dự phòng dữ liệu trước khi dọn.
+
+1. Mở hồ sơ A, để hồ sơ B không còn cửa sổ hoặc ứng dụng nền. Chọn B, bấm **DỌN CACHE**, xác nhận phạm vi là B. Kiểm tra cache B được dọn và A không bị tác động.
+2. Chọn hồ sơ A đang chạy. Khi có xung đột tệp, popup **Chrome Profile đang được sử dụng** phải xuất hiện trước hộp xác nhận, chưa xóa tệp cache nào. Bấm **OK**, đóng những cửa sổ và ứng dụng nền dùng A, bấm lại **DỌN CACHE**.
+3. Chọn trực tiếp thư mục `User Data`. Kiểm tra hộp xác nhận nêu phạm vi cache chung lẫn các hồ sơ; nếu phát hiện hồ sơ đang bận, thao tác bị chặn trước khi dọn. Bấm hủy nếu không muốn dọn toàn bộ phạm vi.
+4. Kiểm tra dữ liệu ngoài cache (cookie, phiên đăng nhập, dữ liệu tiện ích, Service Worker) còn nguyên. Nếu có xung đột xuất hiện sau khi xác nhận, thao tác có thể dừng khi đã dọn một phần cache; kiểm tra số tệp đã dọn trong thông báo nếu có và nhật ký trước khi thử lại. Không coi việc kiểm tra xung đột tệp là bảo đảm phát hiện mọi trạng thái Chrome đang chạy.
+
 ### Nghiệm thu thủ công còn cần thực hiện
 
 Dùng thư mục mẫu và bản sao riêng. Kiểm thử tự động dừng tiến trình ở các điểm trong giao dịch chỉ mô phỏng gián đoạn phần mềm.
@@ -69,6 +86,6 @@ Dùng thư mục mẫu và bản sao riêng. Kiểm thử tự động dừng ti
 - Kiểm tra dấu •, HIỆN và ẨN, thứ tự Tab, biểu tượng thư mục, ổ khóa và thanh cuộn nhật ký ở nhiều mức DPI.
 - Kiểm tra **Sao chép**, chọn mã bằng chuột, Ctrl+C, Ctrl+V, trường hợp clipboard bận, mã sai và Hủy. Đảm bảo sao chép không tự xác nhận.
 - Khởi động lại, thử mã đúng ở đường dẫn gốc, xác nhận mật khẩu được che và tự xóa sau 60 giây khi chưa chỉnh sửa. Kiểm tra lại sau khi đổi mật khẩu và khóa lại.
-- Kiểm tra Chrome đang dùng hồ sơ, quyền xóa trong Explorer, phục hồi sang thư mục riêng và đối chiếu SHA-256. Không dùng dữ liệu duy nhất để thử Delete hoặc Shift+Delete.
+- Kiểm tra dọn cache Chrome với checklist ở trên; kiểm tra riêng quyền xóa trong Explorer, phục hồi sang thư mục riêng và đối chiếu SHA-256. Không dùng dữ liệu duy nhất để thử Delete hoặc Shift+Delete.
 
 - Chạy ứng dụng từ thư mục con hoặc mở tệp bằng ứng dụng khác. Kiểm tra cảnh báo khi khóa, bấm **THỬ LẠI** khi tiến trình còn chạy rồi **HỦY**. Xác minh nguồn còn nguyên và chưa có tệp .lock mới. Thoát ứng dụng rồi thử khóa lại. Kiểm tra riêng trường hợp ứng dụng khởi động giữa lúc mã hóa.
